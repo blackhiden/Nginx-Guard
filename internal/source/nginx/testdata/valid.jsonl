@@ -1,0 +1,2 @@
+{"time":"2026-12-06T06:00:00.123Z","client_ip":"::ffff:203.0.113.10","peer_ip":"203.0.113.10","server_name":"www.example.invalid","host":"www.example.invalid","method":"GET","uri":"/admin/login?token=redacted","status":404,"request_length":412,"bytes_sent":153,"request_time":"0.014","upstream_status":"-","connection":"8172","connection_requests":"1"}
+{"time":"2026-12-06T06:00:01Z","client_ip":"2001:db8::10","peer_ip":"-","server_name":"-","host":"api.example.invalid","method":"POST","uri":"/v1/items","status":201}

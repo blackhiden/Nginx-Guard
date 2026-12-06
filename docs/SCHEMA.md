@@ -1,0 +1,460 @@
+# nginx-guard Data Schema
+
+**Status:** Draft for brainstorming  
+**Primary persistence:** SQLite  
+**Configuration source:** YAML files under `/etc/nginx-guard/`  
+**Runtime counters:** In-memory, bounded windows  
+**Raw request retention:** Disabled by default
+
+## 1. Data ownership model
+
+The system has three distinct state layers:
+
+| Layer | Owns | Role |
+|---|---|---|
+| YAML configuration | Nginx sources, topology, policies, protected CIDRs, nftables integration | Operator-managed desired configuration |
+| SQLite | Policy snapshots, ban records, decisions, local users, web sessions, audit history, migrations | Durable control-plane and WebUI identity state |
+| nftables | Current kernel set elements and owned chain/table | Live packet enforcement |
+
+The rolling counters used by detection live in memory. Do not persist every request by default. SQLite is not intended to replace Loki, Elasticsearch, ClickHouse, or another log analytics system.
+
+## 2. Schema conventions
+
+- Database file: `/var/lib/nginx-guard/guard.db`.
+- Enable `PRAGMA foreign_keys = ON` for every connection.
+- Use `journal_mode = WAL` and a bounded `busy_timeout`.
+- Store timestamps as UTC Unix epoch milliseconds (`INTEGER`).
+- Store IPs and CIDRs in canonical textual form (`TEXT`), and store IP family separately (`4` or `6`).
+- Use UUID strings for durable entity IDs.
+- Store JSON only for bounded, structured snapshots or before/after audit values.
+- Do not store arbitrary Nginx log lines or raw query strings in the default schema.
+- Use parameterized SQL for every value.
+- Use migrations tracked by `schema_migrations`.
+
+### Foundation implementation status
+
+The foundation includes migration `0001_foundation`, which creates the tables, constraints, and indexes defined in the DDL proposal below. `nginx-guardd` is the only current binary that opens the database. It creates the database directory with mode `0750`, creates or restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, and verifies foreign-key enforcement before applying migrations transactionally.
+
+No repository methods, writes to domain tables, browser authentication, session issuance, retention cleanup, or block recovery are implemented yet. M2 adds bounded in-memory aggregation and recent policy decisions, but deliberately does not write `policy_versions` or `decision_events`: durable policy snapshots and decisions remain M4 repository work. Canonical events, aggregation windows, source counters, and decision records are process-local and bounded; raw log lines are transient parser input and are never inserted into SQLite. The schema exists to validate migration infrastructure without implying that M4 persistence workflows are complete.
+
+## 3. Entity relationship overview
+
+```mermaid
+erDiagram
+    POLICY_VERSIONS ||--o{ DECISION_EVENTS : evaluated_by
+    BAN_ENTRIES ||--o{ DECISION_EVENTS : may_result_in
+    POLICY_VERSIONS ||--o{ BAN_ENTRIES : created_under
+    SCHEMA_MIGRATIONS {
+        integer version PK
+        text name
+        integer applied_at_ms
+    }
+    POLICY_VERSIONS {
+        text id PK
+        integer version
+        text content_hash
+        text document_json
+        integer loaded_at_ms
+        integer active
+    }
+    BAN_ENTRIES {
+        text id PK
+        integer family
+        text cidr
+        text state
+        text origin
+        integer created_at_ms
+        integer expires_at_ms
+    }
+    DECISION_EVENTS {
+        text id PK
+        integer occurred_at_ms
+        text source_ip
+        text action
+        text reason_code
+    }
+    AUDIT_LOG {
+        text id PK
+        integer occurred_at_ms
+        text actor_user_id FK
+        text operation
+        text target_type
+        text target_id
+    }
+    USERS {
+        text id PK
+        text username UK
+        text password_hash
+        text role
+        integer enabled
+    }
+    WEB_SESSIONS {
+        text id PK
+        text user_id FK
+        text token_hash UK
+        integer expires_at_ms
+        integer revoked_at_ms
+    }
+    USERS ||--o{ WEB_SESSIONS : owns
+    USERS ||--o{ AUDIT_LOG : performs
+```
+
+`POLICY_VERSIONS` and `SCHEMA_MIGRATIONS` describe durable configuration and schema history. `BAN_ENTRIES` records desired block state. `DECISION_EVENTS` explains detection outcomes. `USERS` and `WEB_SESSIONS` support authenticated WebUI access. `AUDIT_LOG` records operator and daemon actions.
+
+## 4. SQLite DDL proposal
+
+The following is a starting migration, not a promise that every field is final. Review constraints and indexes against the implementation before shipping.
+
+```sql
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version         INTEGER PRIMARY KEY,
+    name            TEXT NOT NULL,
+    checksum        TEXT NOT NULL,
+    applied_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS policy_versions (
+    id              TEXT PRIMARY KEY,
+    version         INTEGER NOT NULL,
+    content_hash    TEXT NOT NULL UNIQUE,
+    document_json   TEXT NOT NULL CHECK (json_valid(document_json)),
+    loaded_at_ms    INTEGER NOT NULL,
+    active          INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_policy_versions_active
+    ON policy_versions(active)
+    WHERE active = 1;
+
+CREATE TABLE IF NOT EXISTS ban_entries (
+    id                  TEXT PRIMARY KEY,
+    family              INTEGER NOT NULL CHECK (family IN (4, 6)),
+    cidr                TEXT NOT NULL,
+    state               TEXT NOT NULL CHECK (
+                            state IN ('pending', 'active', 'expired', 'revoked', 'failed')
+                        ),
+    origin              TEXT NOT NULL CHECK (
+                            origin IN ('manual', 'automatic', 'import')
+                        ),
+    reason_code         TEXT NOT NULL,
+    reason_text         TEXT NOT NULL,
+    source_id           TEXT,
+    vhost_scope         TEXT,
+    policy_version_id  TEXT REFERENCES policy_versions(id),
+    created_by          TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    applied_at_ms       INTEGER,
+    expires_at_ms       INTEGER,
+    revoked_at_ms       INTEGER,
+    updated_at_ms       INTEGER NOT NULL,
+    nft_sync_error      TEXT,
+    CHECK (expires_at_ms IS NULL OR expires_at_ms >= created_at_ms)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ban_entries_active_cidr
+    ON ban_entries(family, cidr)
+    WHERE state IN ('pending', 'active');
+
+CREATE INDEX IF NOT EXISTS idx_ban_entries_state_expiry
+    ON ban_entries(state, expires_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_ban_entries_created
+    ON ban_entries(created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS decision_events (
+    id                  TEXT PRIMARY KEY,
+    occurred_at_ms      INTEGER NOT NULL,
+    source_id           TEXT NOT NULL,
+    vhost               TEXT,
+    client_ip           TEXT NOT NULL,
+    peer_ip             TEXT,
+    family              INTEGER NOT NULL CHECK (family IN (4, 6)),
+    action              TEXT NOT NULL CHECK (
+                            action IN ('allow', 'observe', 'recommend_block', 'block', 'error')
+                        ),
+    score               REAL NOT NULL DEFAULT 0,
+    reason_code         TEXT NOT NULL,
+    explanation_json    TEXT NOT NULL CHECK (json_valid(explanation_json)),
+    policy_version_id  TEXT REFERENCES policy_versions(id),
+    ban_entry_id        TEXT REFERENCES ban_entries(id),
+    enforcement_result  TEXT NOT NULL DEFAULT 'not_attempted' CHECK (
+                            enforcement_result IN ('not_attempted', 'applied', 'failed', 'skipped')
+                        )
+);
+
+CREATE INDEX IF NOT EXISTS idx_decision_events_time
+    ON decision_events(occurred_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_decision_events_source_time
+    ON decision_events(client_ip, occurred_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_decision_events_action_time
+    ON decision_events(action, occurred_at_ms DESC);
+
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id              TEXT PRIMARY KEY,
+    occurred_at_ms  INTEGER NOT NULL,
+    actor           TEXT NOT NULL,
+    actor_uid       INTEGER,
+    actor_user_id   TEXT REFERENCES users(id),
+    operation       TEXT NOT NULL,
+    target_type     TEXT NOT NULL,
+    target_id       TEXT,
+    reason          TEXT,
+    before_json     TEXT CHECK (before_json IS NULL OR json_valid(before_json)),
+    after_json      TEXT CHECK (after_json IS NULL OR json_valid(after_json)),
+    request_id      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_time
+    ON audit_log(occurred_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_target
+    ON audit_log(target_type, target_id, occurred_at_ms DESC);
+
+-- Local WebUI identities. Roles are intentionally fixed in v1.
+CREATE TABLE IF NOT EXISTS users (
+    id              TEXT PRIMARY KEY,
+    username        TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    password_hash   TEXT NOT NULL,
+    role            TEXT NOT NULL CHECK (role IN ('admin', 'operator', 'viewer')),
+    enabled         INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL,
+    last_login_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_users_enabled_role
+    ON users(enabled, role);
+
+-- Store only a hash of the opaque random session token, never the token itself.
+CREATE TABLE IF NOT EXISTS web_sessions (
+    id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash      TEXT NOT NULL UNIQUE,
+    created_at_ms   INTEGER NOT NULL,
+    last_seen_at_ms INTEGER NOT NULL,
+    expires_at_ms   INTEGER NOT NULL,
+    revoked_at_ms   INTEGER,
+    user_agent      TEXT,
+    remote_addr     TEXT,
+    CHECK (expires_at_ms > created_at_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_sessions_user_expiry
+    ON web_sessions(user_id, expires_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expiry
+    ON web_sessions(expires_at_ms);
+```
+
+### DDL notes
+
+- The partial unique index prevents two simultaneously pending / active entries for the same family and CIDR. If a block is re-applied after expiration, create a new history row.
+- The active policy partial index permits only one active policy snapshot.
+- The database stores the normalized CIDR as text. Application validation must verify that `family` agrees with the parsed CIDR and that host addresses are canonicalized.
+- `users.password_hash` contains an Argon2id password hash with its encoded parameters and salt; never store plaintext passwords.
+- `web_sessions.token_hash` is a cryptographic hash of a high-entropy opaque token. The raw token is returned once to the HTTP adapter and placed only in a protected browser cookie.
+- `users.role` is fixed to `admin`, `operator`, or `viewer` in v1. A separate role-permission schema is unnecessary until custom roles are required.
+- Disable and revoke sessions when a user is disabled, a password is reset, or an administrator explicitly revokes a session. Session expiry must also be enforced by the application, not only by cleanup.
+- Manual permanent blocks may use `expires_at_ms = NULL`, but v1 CLI should default to a required duration. If permanent blocks are disallowed in v1, enforce `expires_at_ms IS NOT NULL` in application logic for all new records.
+- The `source_id` should refer to a stable source identifier from config. A later version may add a normalized `event_sources` table if sources need database-managed lifecycle.
+- SQLite JSON functions are included in standard modern SQLite builds, but the application should check support at startup. If not guaranteed by the target, remove `json_valid` checks and validate JSON in Go.
+- Add triggers or application safeguards to prevent updates to historical audit rows. A database owner can still alter SQLite files, so this is tamper-evident operational history, not cryptographic non-repudiation.
+
+## 5. Configuration schema (YAML)
+
+YAML is the operator-facing configuration. It should be validated into typed Go structs before the daemon starts or reloads configuration.
+
+### Top-level keys
+
+| Key | Type | Required | Description |
+|---|---|---:|---|
+| `version` | integer | Yes | Config schema version |
+| `runtime` | object | Yes | Socket, database, logging, mode |
+| `sources` | array | Yes | Nginx access-log inputs |
+| `ingestion` | object | No | Bounded tailer, queue, record, and recent-event settings |
+| `network` | object | Yes | Protected networks and proxy trust |
+| `aggregation` | object | Yes | Window and memory bounds |
+| `policy` | object | Yes | Rule directories and ban limits |
+| `nftables` | object | Yes | Owned resources and integration mode |
+| `metrics` | object | No | Metrics endpoint and enablement |
+
+### Source record
+
+```yaml
+- id: nginx-main
+  type: file
+  path: /var/log/nginx/nginx-guard.json
+  format: nginx_guard_json
+  topology: direct       # direct | proxied | observe_only
+  enabled: true
+  default_vhost: example.test
+```
+
+Source IDs must be unique. The path must be readable by the daemon. `topology: direct` is an explicit operator assertion that the address used for enforcement is the address visible to the firewall. The doctor command should verify configuration consistency but cannot infer every network topology from logs alone.
+
+### Ingestion record
+
+```yaml
+ingestion:
+  queue_capacity: 4096
+  max_record_bytes: 65536
+  poll_interval: 250ms
+  recent_events: 512
+```
+
+All values are bounded in the parser and validator. `queue_capacity` limits transient raw-record backpressure, `max_record_bytes` limits one complete JSONL line, `poll_interval` bounds polling latency and retry cadence, and `recent_events` limits the canonical in-memory event view. Omitted values use the shown safe defaults. These records are never persisted as raw SQLite events.
+
+### Network record
+
+```yaml
+network:
+  protected_cidrs:
+    - 127.0.0.0/8
+    - ::1/128
+  trusted_proxies: []
+  enforce_client_ip_only_when_peer_matches: true
+```
+
+Protected CIDRs are excluded from automated bans. Trusted proxies are used to validate the source identity chain, not as a reason to block the proxy. In proxied mode the default enforcement action is disabled.
+
+### Aggregation bounds
+
+```yaml
+aggregation:
+  window: 60s
+  cleanup_interval: 10s
+  max_tracked_sources: 100000
+  max_events_per_source_window: 10000
+```
+
+All memory-affecting values require upper bounds and validation. When the cap is reached, the system must use a documented eviction / drop strategy and increment a metric.
+
+### M2 policy and decision bounds
+
+```yaml
+policy:
+  rules_file: /etc/nginx-guard/policies.d/web-abuse-default.yaml
+  recent_decisions: 512
+```
+
+`recent_decisions` defaults to `512` and is limited to `1..5000`. It sizes an in-memory ring buffer only; no M2 decision is stored in SQLite. The policy file is one strict YAML document with a policy ID, version, aggregation limits, default `host` or `vhost` rules, signal thresholds and weights, decision thresholds, and optional lower-case `vhosts` overrides. A missing configured path uses the conservative built-in observe-only policy for M1 configuration compatibility; a present policy file must parse and validate before daemon startup.
+
+## 6. Nginx normalized event schema
+
+The preferred input format is one JSON object per line. The canonical internal event can be represented as:
+
+```json
+{
+  "event_id": "generated-by-agent",
+  "occurred_at_ms": 1796500000000,
+  "source_id": "nginx-main",
+  "client_ip": "203.0.113.20",
+  "peer_ip": "203.0.113.20",
+  "vhost": "www.example.test",
+  "method": "GET",
+  "uri_path": "/admin/login",
+  "status": 404,
+  "request_length": 412,
+  "bytes_sent": 153,
+  "request_time_ms": 14,
+  "upstream_status": "-",
+  "connection_id": "8172",
+  "connection_requests": 1
+}
+```
+
+This is illustrative. The timestamp, IPs, status, and source ID are the fields most important for v1. Optional metrics must not cause the whole event to be rejected. `uri_path` must not include a query string unless the operator explicitly opts into a carefully reviewed field-level capture policy.
+
+The agent may attach additional internal fields such as parser version, ingestion timestamp, event lag, and source file identity. Do not expose raw input lines in normal logs or audit records.
+
+## 7. In-memory aggregation model
+
+The first version should not create SQL rows for every request. M2 maintains bounded data structures keyed by normalized client address and scope:
+
+```text
+host scope:  (normalized_source_ip)
+vhost scope: (vhost, normalized_source_ip)
+```
+
+Host scope deliberately combines a client across configured sources and vhosts. Each decision still records the source and vhost of the triggering event. A vhost override isolates aggregation by vhost.
+
+Per key, keep only the counters needed by active policies, such as:
+
+- total requests in current / previous buckets;
+- counts by status class or selected status codes;
+- unique path hash count or bounded approximate cardinality;
+- selected status counts, method counters, and the largest valid optional Nginx `connection_requests` value;
+- first-seen and last-seen timestamps;
+- current score / cooldown state.
+
+M2 stores timestamp-sorted canonical events per key up to the policy limit, evaluates the half-open interval `(event_time - window, event_time]`, and evicts the least-recently-seen key when key capacity is reached. Inactive keys expire on the configured cleanup interval. Do not retain an unlimited set of URI strings: M2 builds a bounded per-snapshot path set and records only its count. A later design may use a dedicated stream-processing store if scale requires it.
+
+## 8. State transitions
+
+### Ban entry
+
+```text
+pending -> active -> expired
+    |         |
+    |         +------> revoked
+    |
+    +----------------> failed
+```
+
+- `pending`: persisted intent that has not yet been confirmed in nftables.
+- `active`: nftables set update succeeded.
+- `expired`: TTL elapsed or cleanup confirmed the entry is no longer active.
+- `revoked`: operator removed the block.
+- `failed`: application could not apply the intended firewall state; error details are stored.
+
+A firewall write must not be reported as successful until the backend returns success. Reconciliation may transition a failed or pending entry to active after a later successful apply.
+
+### Decision event
+
+Possible actions: `allow`, `observe`, `recommend_block`, `block`, `error`.
+
+A decision is an explanation record, not a packet log. Store only enough data to reproduce the policy outcome and support the operator's investigation.
+
+During M2, `allow`, `observe`, and `recommend_block` are process-local records only. `recommend_block` means weighted signals reached the configured recommendation threshold; it neither creates a ban nor attempts a firewall update. M4 will implement durable `decision_events` through a repository and M5 will add the separately gated automatic-mitigation behavior.
+
+## 9. Retention and privacy
+
+Proposed defaults:
+
+| Data | Default retention | Notes |
+|---|---:|---|
+| Active ban entries | Until expiry / revoke | Required for recovery |
+| Historical ban entries | 90 days | Configurable |
+| Decision events | 30 days | Configurable; can be aggregated later |
+| Audit log | 1 year or operator-defined | Do not silently purge security administration history |
+| Policy snapshots | Keep current + prior versions | Retain enough versions for rollback and audit |
+| Raw Nginx access events | Not persisted | Read from source file only |
+| In-memory counters | Window + cooldown lifetime | Expire automatically |
+
+These are initial operational defaults, not legal retention guidance. Deployments must set retention according to their own privacy and audit requirements.
+
+## 10. Future schema extensions
+
+The following are not required for the single-host v1 WebUI and should be added only when the use case is confirmed:
+
+- `event_sources`: database-managed source configuration and health history.
+- `host_agents`: remote agent inventory for multi-host management.
+- Custom `roles` and `permissions` tables: v1 uses the fixed roles `admin`, `operator`, and `viewer`.
+- `api_tokens`: if non-browser integrations need scoped credentials.
+- `external_enforcement_jobs`: CDN / cloud firewall update queue.
+- `event_aggregates`: durable hourly / daily summaries for dashboards.
+- `threat_intel_sources`: provenance and freshness for imported feeds.
+
+## 11. Migration policy
+
+- Every schema change gets a monotonic migration version.
+- Migrations run before the daemon begins enforcement.
+- Backup the database before migrations that rewrite data.
+- Do not silently drop columns or history.
+- Test migrations against empty, current, and previous supported database versions.
+- Keep downgrade plans documented, but prefer forward corrective migrations over automatic destructive rollback.

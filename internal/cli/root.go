@@ -1,0 +1,691 @@
+// Package cli implements the nginx-guard Unix-socket API client commands.
+package cli
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/nginx-guard/nginx-guard/internal/app"
+	"github.com/nginx-guard/nginx-guard/internal/build"
+	"github.com/nginx-guard/nginx-guard/internal/config"
+	"github.com/nginx-guard/nginx-guard/internal/control"
+	"github.com/nginx-guard/nginx-guard/internal/event"
+	"github.com/nginx-guard/nginx-guard/internal/policy"
+	nginxsource "github.com/nginx-guard/nginx-guard/internal/source/nginx"
+)
+
+const (
+	defaultConfigPath = "/etc/nginx-guard/config.yaml"
+	defaultSocketPath = "/run/nginx-guard/daemon.sock"
+)
+
+// Run executes a CLI command and returns an error suitable for stderr.
+func Run(ctx context.Context, arguments []string, stdout, stderr io.Writer) error {
+	if len(arguments) == 0 {
+		printUsage(stderr)
+		return errors.New("a command is required")
+	}
+
+	switch arguments[0] {
+	case "version":
+		return printVersion(arguments[1:], stdout)
+	case "status":
+		return printStatus(ctx, arguments[1:], stdout)
+	case "doctor":
+		return printDoctor(ctx, arguments[1:], stdout)
+	case "config":
+		return runConfig(arguments[1:], stdout)
+	case "sources":
+		return printSources(ctx, arguments[1:], stdout)
+	case "events":
+		return runEvents(ctx, arguments[1:], stdout)
+	case "policy":
+		return runPolicy(ctx, arguments[1:], stdout)
+	case "decisions":
+		return runDecisions(ctx, arguments[1:], stdout)
+	case "help", "--help", "-h":
+		printUsage(stdout)
+		return nil
+	default:
+		printUsage(stderr)
+		return fmt.Errorf("unknown command %q", arguments[0])
+	}
+}
+
+func runPolicy(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: nginx-guard policy status|test|calibrate")
+	}
+	switch arguments[0] {
+	case "status":
+		return printPolicyStatus(ctx, arguments[1:], stdout)
+	case "test":
+		return testPolicy(ctx, arguments[1:], stdout)
+	case "calibrate":
+		return calibratePolicy(ctx, arguments[1:], stdout)
+	default:
+		return errors.New("usage: nginx-guard policy status|test|calibrate")
+	}
+}
+
+func printPolicyStatus(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("policy status", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.Policy(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		status := response.Policy
+		fmt.Fprintf(writer, "POLICY\t%s v%d\nMODE\t%s\nSCOPE\t%s\nWINDOW\t%dms\nVHOST OVERRIDES\t%d\nTRACKED KEYS\t%d\nEVICTED KEYS\t%d\nDROPPED WINDOW EVENTS\t%d\nDECISION CAPACITY\t%d\n", status.ID, status.Version, status.Mode, status.DefaultScope, status.WindowMS, status.VHostOverrides, status.TrackedKeys, status.EvictedKeysTotal, status.DroppedEvents, status.DecisionCapacity)
+	})
+}
+
+func testPolicy(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("policy test", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	policyPath := flags.String("policy", "", "policy YAML file")
+	policyFile := flags.String("file", "", "policy YAML file")
+	inputPath := flags.String("input", "", "JSONL event input file")
+	sourceID := flags.String("source", "replay", "source ID to attach to replayed events")
+	defaultVHost := flags.String("default-vhost", "", "default vhost when record has none")
+	maxRecordBytes := flags.Int("max-record-bytes", 64<<10, "maximum JSONL record size")
+	limit := flags.Int("limit", 100, "maximum decision results, between 1 and 500")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *policyPath == "" {
+		*policyPath = *policyFile
+	}
+	if *policyPath == "" || *inputPath == "" {
+		return errors.New("policy test --policy (or --file) and --input are required")
+	}
+	if *maxRecordBytes < 1024 || *maxRecordBytes > 1<<20 {
+		return errors.New("policy test --max-record-bytes must be between 1024 and 1048576")
+	}
+	if *limit < 1 || *limit > 500 {
+		return errors.New("policy test --limit must be between 1 and 500")
+	}
+	document, err := policy.LoadFile(*policyPath)
+	if err != nil {
+		return err
+	}
+	evaluator, err := policy.NewEvaluator(document)
+	if err != nil {
+		return err
+	}
+	input, err := os.Open(*inputPath)
+	if err != nil {
+		return fmt.Errorf("open policy test input: %w", err)
+	}
+	defer input.Close()
+	parser, err := nginxsource.NewParser(*sourceID, *defaultVHost)
+	if err != nil {
+		return err
+	}
+	result, err := policy.Replay(ctx, input, parser, *maxRecordBytes, *limit, evaluator)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, result, func(writer io.Writer) {
+		fmt.Fprintf(writer, "records=%d accepted=%d invalid=%d oversized=%d decisions=%d\n", result.Parse.ReadRecords, result.Parse.AcceptedEvents, sumCounters(result.Parse.InvalidByCode), result.Parse.OversizedRecords, len(result.Decisions))
+		printReplayDecisionsText(writer, result.Decisions)
+	})
+}
+
+type calibrationOutput struct {
+	InputSHA256             string                   `json:"input_sha256"`
+	TrafficClassification   string                   `json:"traffic_classification"`
+	Parse                   nginxsource.ReplayResult `json:"parse"`
+	DecisionsTotal          uint64                   `json:"decisions_total"`
+	Actions                 map[string]uint64        `json:"actions"`
+	Reasons                 map[string]uint64        `json:"reasons"`
+	Recommendations         uint64                   `json:"recommendations"`
+	RecommendationRate      float64                  `json:"recommendation_rate"`
+	FalsePositiveCandidates *uint64                  `json:"false_positive_candidates,omitempty"`
+}
+
+func calibratePolicy(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("policy calibrate", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	policyPath := flags.String("policy", "", "policy YAML file")
+	inputPath := flags.String("input", "", "JSONL event input file")
+	sourceID := flags.String("source", "calibration", "source ID to attach to replayed events")
+	defaultVHost := flags.String("default-vhost", "", "default vhost when record has none")
+	maxRecordBytes := flags.Int("max-record-bytes", 64<<10, "maximum JSONL record size")
+	trafficClassification := flags.String("traffic-classification", "unknown", "benign, mixed, or unknown")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *policyPath == "" || *inputPath == "" {
+		return errors.New("policy calibrate --policy and --input are required")
+	}
+	if *maxRecordBytes < 1024 || *maxRecordBytes > 1<<20 {
+		return errors.New("policy calibrate --max-record-bytes must be between 1024 and 1048576")
+	}
+	if !oneOf(*trafficClassification, "benign", "mixed", "unknown") {
+		return errors.New("policy calibrate --traffic-classification must be benign, mixed, or unknown")
+	}
+	document, err := policy.LoadFile(*policyPath)
+	if err != nil {
+		return err
+	}
+	evaluator, err := policy.NewEvaluator(document)
+	if err != nil {
+		return err
+	}
+	input, err := os.Open(*inputPath)
+	if err != nil {
+		return fmt.Errorf("open policy calibration input: %w", err)
+	}
+	defer input.Close()
+	digest := sha256.New()
+	parser, err := nginxsource.NewParser(*sourceID, *defaultVHost)
+	if err != nil {
+		return err
+	}
+	result, err := policy.Calibrate(ctx, io.TeeReader(input, digest), parser, *maxRecordBytes, evaluator)
+	if err != nil {
+		return err
+	}
+	response := calibrationOutput{
+		InputSHA256:           fmt.Sprintf("%x", digest.Sum(nil)),
+		TrafficClassification: *trafficClassification,
+		Parse:                 result.Parse,
+		DecisionsTotal:        result.DecisionsTotal,
+		Actions:               result.Actions,
+		Reasons:               result.Reasons,
+		Recommendations:       result.Recommendations(),
+		RecommendationRate:    result.RecommendationRate(),
+	}
+	if *trafficClassification == "benign" {
+		candidates := response.Recommendations
+		response.FalsePositiveCandidates = &candidates
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		fmt.Fprintf(writer, "input_sha256=%s classification=%s records=%d accepted=%d invalid=%d oversized=%d decisions=%d recommendations=%d recommendation_rate=%.6f\n", response.InputSHA256, response.TrafficClassification, response.Parse.ReadRecords, response.Parse.AcceptedEvents, sumCounters(response.Parse.InvalidByCode), response.Parse.OversizedRecords, response.DecisionsTotal, response.Recommendations, response.RecommendationRate)
+		if response.FalsePositiveCandidates != nil {
+			fmt.Fprintf(writer, "false_positive_candidates=%d\n", *response.FalsePositiveCandidates)
+		} else {
+			fmt.Fprintln(writer, "false_positive_candidates=not_applicable; classify input as benign only after independent review")
+		}
+	})
+}
+
+func runDecisions(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 || arguments[0] != "list" {
+		return errors.New("usage: nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action ACTION] [--limit N] [--output text|json]")
+	}
+	flags := flag.NewFlagSet("decisions list", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	sourceID := flags.String("source", "", "source ID")
+	clientIP := flags.String("client-ip", "", "normalized client IP")
+	vhost := flags.String("vhost", "", "vhost")
+	action := flags.String("action", "", "allow, observe, or recommend_block")
+	limit := flags.Int("limit", 100, "maximum decisions, between 1 and 500")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return err
+	}
+	if *limit < 1 || *limit > 500 {
+		return errors.New("decisions list --limit must be between 1 and 500")
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.Decisions(ctx, app.DecisionFilter{SourceID: *sourceID, ClientIP: *clientIP, VHost: *vhost, Action: *action, Limit: *limit})
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printDecisionSummariesText(writer, response.Decisions)
+	})
+}
+
+func printVersion(arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("version", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, map[string]string{"version": build.Version}, func(writer io.Writer) {
+		fmt.Fprintln(writer, build.Version)
+	})
+}
+
+func printStatus(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("status", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.Status(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printStatusText(writer, response.Status)
+	})
+}
+
+func printDoctor(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	configPath := flags.String("file", defaultConfigPath, "configuration file")
+	socketPath := flags.String("socket", "", "daemon Unix socket; defaults to configuration runtime.socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+
+	configuration, err := config.Load(*configPath)
+	if err != nil {
+		return fmt.Errorf("configuration check: %w", err)
+	}
+	localChecks := localDoctorChecks(configuration)
+	selectedSocket := *socketPath
+	if selectedSocket == "" {
+		selectedSocket = configuration.Runtime.Socket
+	}
+	client, err := control.NewClient(selectedSocket)
+	if err != nil {
+		return err
+	}
+	response, daemonErr := client.Diagnostics(ctx)
+	if daemonErr != nil {
+		response.Diagnostics = app.Diagnostics{Overall: "degraded", Checks: append(localChecks, app.Check{
+			Name:   "daemon",
+			State:  "not_reachable",
+			Detail: "daemon diagnostics are unavailable; local configuration checks completed",
+		})}
+	} else {
+		response.Diagnostics.Checks = append(localChecks, response.Diagnostics.Checks...)
+	}
+
+	if daemonErr == nil && !hasDegradedCheck(response.Diagnostics.Checks) {
+		response.Diagnostics.Overall = "ready"
+	}
+	if daemonErr != nil {
+		response.Diagnostics.Overall = "degraded"
+	}
+
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printDiagnosticsText(writer, response.Diagnostics)
+	})
+}
+
+func runConfig(arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 || arguments[0] != "validate" {
+		return errors.New("usage: nginx-guard config validate [--file PATH] [--output text|json]")
+	}
+	flags := flag.NewFlagSet("config validate", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	configPath := flags.String("file", defaultConfigPath, "configuration file")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return err
+	}
+	configuration, err := config.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	response := map[string]any{
+		"valid":   true,
+		"version": configuration.Version,
+		"mode":    configuration.Runtime.Mode,
+		"sources": len(configuration.Sources),
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		fmt.Fprintf(writer, "configuration valid: version=%d mode=%s sources=%d\n", configuration.Version, configuration.Runtime.Mode, len(configuration.Sources))
+	})
+}
+
+func printSources(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 || (arguments[0] != "list" && arguments[0] != "status") {
+		return errors.New("usage: nginx-guard sources list|status [--socket PATH] [--output text|json]")
+	}
+	flags := flag.NewFlagSet("sources "+arguments[0], flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.Sources(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printSourcesText(writer, response.Sources)
+	})
+}
+
+func runEvents(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: nginx-guard events tail|replay")
+	}
+	switch arguments[0] {
+	case "tail":
+		return printEvents(ctx, arguments[1:], stdout)
+	case "replay":
+		return replayEvents(ctx, arguments[1:], stdout)
+	default:
+		return errors.New("usage: nginx-guard events tail|replay")
+	}
+}
+
+func printEvents(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("events tail", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	sourceID := flags.String("source", "", "source ID")
+	limit := flags.Int("limit", 100, "maximum events, between 1 and 500")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *limit < 1 || *limit > 500 {
+		return errors.New("events tail --limit must be between 1 and 500")
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.Events(ctx, app.EventFilter{SourceID: *sourceID, Limit: *limit})
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printEventsText(writer, response.Events)
+	})
+}
+
+func replayEvents(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("events replay", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	inputPath := flags.String("file", "", "JSONL input file")
+	sourceID := flags.String("source", "replay", "source ID to attach to replayed events")
+	defaultVHost := flags.String("default-vhost", "", "default vhost when the record has none")
+	maxRecordBytes := flags.Int("max-record-bytes", 64<<10, "maximum JSONL record size")
+	limit := flags.Int("limit", 100, "maximum canonical event summaries, between 1 and 500")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *inputPath == "" {
+		return errors.New("events replay --file is required")
+	}
+	if *maxRecordBytes < 1024 || *maxRecordBytes > 1<<20 {
+		return errors.New("events replay --max-record-bytes must be between 1024 and 1048576")
+	}
+	if *limit < 1 || *limit > 500 {
+		return errors.New("events replay --limit must be between 1 and 500")
+	}
+	input, err := os.Open(*inputPath)
+	if err != nil {
+		return fmt.Errorf("open replay input: %w", err)
+	}
+	defer input.Close()
+	parser, err := nginxsource.NewParser(*sourceID, *defaultVHost)
+	if err != nil {
+		return err
+	}
+	var events []app.EventSummary
+	result, err := nginxsource.Replay(ctx, input, parser, *maxRecordBytes, func(value event.Event) error {
+		if len(events) >= *limit {
+			return nil
+		}
+		peerIP := ""
+		if value.PeerIP.IsValid() {
+			peerIP = value.PeerIP.String()
+		}
+		events = append(events, app.EventSummary{
+			OccurredAt:     value.OccurredAt,
+			ReceivedAt:     value.ReceivedAt,
+			SourceID:       value.SourceID,
+			ClientIP:       value.ClientIP.String(),
+			PeerIP:         peerIP,
+			VHost:          value.VHost,
+			Method:         value.Method,
+			URIPath:        value.URIPath,
+			Status:         value.Status,
+			IngestionLagMS: value.IngestionLag.Milliseconds(),
+		})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	response := struct {
+		Result nginxsource.ReplayResult `json:"result"`
+		Events []app.EventSummary       `json:"events"`
+	}{Result: result, Events: events}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		fmt.Fprintf(writer, "records=%d accepted=%d invalid=%d oversized=%d\n", result.ReadRecords, result.AcceptedEvents, sumCounters(result.InvalidByCode), result.OversizedRecords)
+		printEventsText(writer, events)
+	})
+}
+
+func localDoctorChecks(configuration config.Config) []app.Check {
+	checks := []app.Check{{
+		Name:   "configuration",
+		State:  "pass",
+		Detail: "configuration is valid and defaults to observe mode",
+	}}
+	for _, source := range configuration.Sources {
+		if !source.Enabled {
+			checks = append(checks, app.Check{Name: "source:" + source.ID, State: "skipped", Detail: "source is disabled"})
+			continue
+		}
+		info, err := os.Stat(source.Path)
+		if err != nil {
+			checks = append(checks, app.Check{Name: "source:" + source.ID, State: "not_readable", Detail: "configured source path is not currently readable"})
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			checks = append(checks, app.Check{Name: "source:" + source.ID, State: "invalid", Detail: "configured source path is not a regular file"})
+			continue
+		}
+		file, err := os.Open(source.Path)
+		if err != nil {
+			checks = append(checks, app.Check{Name: "source:" + source.ID, State: "not_readable", Detail: "configured source file cannot be opened"})
+			continue
+		}
+		if err := file.Close(); err != nil {
+			checks = append(checks, app.Check{Name: "source:" + source.ID, State: "not_readable", Detail: "configured source file cannot be closed after read check"})
+			continue
+		}
+		checks = append(checks, app.Check{Name: "source:" + source.ID, State: "pass", Detail: "configured source file is readable"})
+	}
+	return checks
+}
+
+func hasDegradedCheck(checks []app.Check) bool {
+	for _, check := range checks {
+		if check.State == "fail" || check.State == "invalid" || check.State == "not_readable" || check.State == "warn" {
+			return true
+		}
+	}
+	return false
+}
+
+func writeOutput(writer io.Writer, format string, value any, printText func(io.Writer)) error {
+	switch format {
+	case "text":
+		printText(writer)
+		return nil
+	case "json":
+		encoder := json.NewEncoder(writer)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(value)
+	default:
+		return fmt.Errorf("unsupported output format %q; use text or json", format)
+	}
+}
+
+func printStatusText(writer io.Writer, status app.Status) {
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(output, "STATE\t%s\n", status.Health.State)
+	fmt.Fprintf(output, "VERSION\t%s\n", status.Version)
+	fmt.Fprintf(output, "MODE\t%s\n", status.Mode)
+	fmt.Fprintf(output, "STARTED\t%s\n", status.StartedAt.Format(time.RFC3339))
+	fmt.Fprintf(output, "DATABASE\t%s\n", status.Health.Database)
+	fmt.Fprintf(output, "INGESTION\t%s\n", status.Health.Ingestion)
+	fmt.Fprintf(output, "QUEUE\tdepth=%d capacity=%d dropped=%d\n", status.Queue.Depth, status.Queue.Capacity, status.Queue.Dropped)
+	fmt.Fprintf(output, "FIREWALL\t%s\n", status.Health.Firewall)
+	fmt.Fprintf(output, "ENFORCEMENT\t%s (%s)\n", status.Enforcement.State, status.Enforcement.Reason)
+	output.Flush()
+}
+
+func printDiagnosticsText(writer io.Writer, diagnostics app.Diagnostics) {
+	fmt.Fprintf(writer, "overall: %s\n", diagnostics.Overall)
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(output, "CHECK\tSTATE\tDETAIL")
+	for _, check := range diagnostics.Checks {
+		fmt.Fprintf(output, "%s\t%s\t%s\n", check.Name, check.State, check.Detail)
+	}
+	output.Flush()
+}
+
+func printSourcesText(writer io.Writer, sources []app.SourceStatus) {
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(output, "ID\tSTATE\tEVENTS\tINVALID\tDROPPED\tREAD ERRORS\tROTATIONS\tDEFAULT VHOST")
+	for _, source := range sources {
+		fmt.Fprintf(output, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n", source.ID, source.State, source.EventsTotal, source.InvalidTotal, source.DroppedTotal, source.ReadErrorsTotal, source.RotationsTotal, source.DefaultVHost)
+	}
+	output.Flush()
+}
+
+func printEventsText(writer io.Writer, events []app.EventSummary) {
+	if len(events) == 0 {
+		fmt.Fprintln(writer, "no recent canonical events")
+		return
+	}
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(output, "OCCURRED\tSOURCE\tCLIENT\tPEER\tVHOST\tMETHOD\tSTATUS\tPATH\tLAG")
+	for _, event := range events {
+		fmt.Fprintf(output, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%dms\n", event.OccurredAt.Format(time.RFC3339), event.SourceID, event.ClientIP, event.PeerIP, event.VHost, event.Method, event.Status, event.URIPath, event.IngestionLagMS)
+	}
+	output.Flush()
+}
+
+func printDecisionSummariesText(writer io.Writer, decisions []app.DecisionSummary) {
+	if len(decisions) == 0 {
+		fmt.Fprintln(writer, "no recent policy decisions")
+		return
+	}
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(output, "OCCURRED\tSOURCE\tCLIENT\tVHOST\tACTION\tSCORE\tREASON\tSIGNALS")
+	for _, decision := range decisions {
+		codes := make([]string, 0, len(decision.Signals))
+		for _, signal := range decision.Signals {
+			codes = append(codes, signal.Code)
+		}
+		fmt.Fprintf(output, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", decision.OccurredAt.Format(time.RFC3339), decision.SourceID, decision.ClientIP, decision.VHost, decision.Action, decision.Score, decision.ReasonCode, strings.Join(codes, ","))
+	}
+	output.Flush()
+}
+
+func printReplayDecisionsText(writer io.Writer, decisions []policy.Decision) {
+	summaries := make([]app.DecisionSummary, 0, len(decisions))
+	for _, decision := range decisions {
+		summaries = append(summaries, app.DecisionSummary{
+			OccurredAt: decision.OccurredAt,
+			SourceID:   decision.SourceID,
+			ClientIP:   decision.ClientIP,
+			VHost:      decision.VHost,
+			Action:     decision.Action,
+			Score:      decision.Score,
+			ReasonCode: decision.ReasonCode,
+			Signals:    decisionSignals(decision),
+		})
+	}
+	printDecisionSummariesText(writer, summaries)
+}
+
+func decisionSignals(decision policy.Decision) []app.SignalSummary {
+	signals := make([]app.SignalSummary, 0, len(decision.Signals))
+	for _, signal := range decision.Signals {
+		signals = append(signals, app.SignalSummary{Code: signal.Code, Description: signal.Description, Observed: signal.Observed, Threshold: signal.Threshold, WindowMS: signal.WindowMS, Weight: signal.Weight})
+	}
+	return signals
+}
+
+func sumCounters(counters map[string]uint64) uint64 {
+	var total uint64
+	for _, count := range counters {
+		total += count
+	}
+	return total
+}
+
+func oneOf(value string, choices ...string) bool {
+	for _, choice := range choices {
+		if value == choice {
+			return true
+		}
+	}
+	return false
+}
+
+func printUsage(writer io.Writer) {
+	fmt.Fprint(writer, strings.TrimSpace(`Usage:
+  nginx-guard version [--output text|json]
+  nginx-guard status [--socket PATH] [--output text|json]
+  nginx-guard doctor [--file PATH] [--socket PATH] [--output text|json]
+  nginx-guard config validate [--file PATH] [--output text|json]
+  nginx-guard sources list [--socket PATH] [--output text|json]
+  nginx-guard sources status [--socket PATH] [--output text|json]
+
+  nginx-guard events tail [--socket PATH] [--source ID] [--limit N] [--output text|json]
+  nginx-guard events replay --file EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
+  nginx-guard policy status [--socket PATH] [--output text|json]
+  nginx-guard policy test --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
+  nginx-guard policy test --file POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
+  nginx-guard policy calibrate --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--traffic-classification benign|mixed|unknown] [--output text|json]
+  nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action ACTION] [--limit N] [--output text|json]
+`)+"\n")
+}
+
+// SocketPathForConfig returns the configured socket path for callers needing it.
+func SocketPathForConfig(path string) (string, error) {
+	configuration, err := config.Load(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(configuration.Runtime.Socket), nil
+}

@@ -1,0 +1,451 @@
+# nginx-guard Specification
+
+**Status:** Draft for brainstorming  
+**Version:** 0.1  
+**Implementation target:** Go daemon + CLI + WebUI, Linux, Nginx, nftables  
+**Initial operating model:** Single host, CLI and authenticated WebUI, local daemon
+
+## 1. Product summary
+
+`nginx-guard` monitors structured Nginx access events, evaluates configurable policies, and mitigates abusive source addresses by maintaining temporary or manual blocks in dedicated nftables sets.
+
+The product is designed for near-real-time mitigation. It does not inspect packets at the HTTP layer and cannot block the request that has already completed and been written to the access log.
+
+## 2. Goals
+
+- Provide a CLI and WebUI to inspect Nginx traffic signals and manage blocks.
+- Support multiple Nginx access logs and virtual hosts on one Linux host.
+- Detect suspicious behavior using transparent, explainable, configurable rules.
+- Support IPv4 and IPv6.
+- Apply expiring blocks through nftables sets rather than one rule per IP.
+- Provide safe dry-run, observe-only, and manual modes before automatic enforcement.
+- Avoid disrupting unrelated firewall rules and trusted infrastructure.
+- Continue operating safely through Nginx log rotation, daemon restart, and temporary nftables errors.
+- Provide a versioned HTTP API and authenticated WebUI in v1, backed by the same application services as the CLI.
+
+## 3. Non-goals
+
+- HTTP challenge pages, CAPTCHA, JavaScript challenges, or bot fingerprinting.
+- URL-level enforcement in nftables.
+- Full WAF functionality or request-body inspection.
+- Automatic CDN / cloud firewall updates in v1.
+- Distributed fleet management in v1.
+- Container or Kubernetes enforcement in v1.
+- Raw packet capture or deep packet inspection.
+- Permanent bans generated automatically.
+
+## 4. Personas
+
+| Persona | Needs |
+|---|---|
+| Linux administrator | Safe installation, firewall visibility, clear recovery, no collateral rule deletion |
+| Nginx administrator | Per-vhost visibility, Nginx-aware signals, log-source diagnostics |
+| Security operator | Explainable decisions, temporary blocks, allowlists, audit trail, WebUI workflows |
+| Platform administrator | Manage local users, roles, sessions, policies, and system settings through the WebUI |
+
+## 5. Operating modes
+
+| Mode | Detect | Recommend | Apply manual block | Apply automatic block |
+|---|---:|---:|---:|---:|
+| `observe` | Yes | Yes | Yes, with explicit CLI action | No |
+| `manual` | Yes | Yes | Yes | No |
+| `enforce` | Yes | Yes | Yes | Yes, only for enabled policy rules |
+
+Fresh installs must default to `observe`. Changing to `enforce` must require an explicit CLI command and be recorded in the audit log.
+
+## 6. Functional requirements
+
+### FR-001: Nginx log sources
+
+- The daemon must support multiple configured access-log paths.
+- Each source must have a unique source ID and optional default vhost / environment metadata.
+- The daemon must support JSON lines with a documented field mapping.
+- The daemon must survive rename-based rotation and `copytruncate` without terminating.
+- Malformed or oversized records must be rejected and counted, not fatal.
+- Each source must expose health state, last-event time, read offset / identity, and error counters.
+
+### FR-002: Event normalization
+
+- Parse IPv4 and IPv6 using a strict IP parser.
+- Canonicalize address representation before aggregation or persistence.
+- Normalize IPv4-mapped IPv6 addresses to IPv4 where semantically correct.
+- Validate status as an integer in the valid HTTP status range.
+- Treat Nginx `-` placeholders and comma/semicolon-separated upstream values safely.
+- Store path without query string by default.
+- Reject a record that cannot provide a valid source address for a source configured as enforceable.
+- Preserve the distinction between the Nginx-observed client address and the network peer address.
+
+### FR-003: Source and topology safety
+
+- Each source must declare its enforcement mode: `direct`, `proxied`, or `observe_only`.
+- Only `direct` sources may be eligible for automatic origin-host IP bans by default.
+- `proxied` sources must be observe-only unless a future integration explicitly targets the proxy / CDN enforcement point.
+- The daemon must support configured trusted proxies and protected CIDRs.
+- Arbitrary forwarded headers must never be used as a trusted IP source by the application.
+- A configuration that enables enforcement for a proxied source without an explicit override must fail validation.
+
+### FR-004: Aggregation
+
+- Aggregate by normalized client IP and configurable host or vhost scope. Host scope combines configured sources and vhosts; a vhost override isolates its key.
+- Support fixed or rolling windows; a rolling window is preferred for v1.
+- Bound the number of tracked address keys and memory per key.
+- Expire inactive source state.
+- Expose event-lag and queue-drop metrics.
+- Avoid blocking log ingestion on slow database or firewall operations.
+
+### FR-005: Detection policies
+
+- Support request-rate, status-code ratio, 404/path-diversity, method, and connection-burst signals.
+- Allow a policy to combine multiple signals using weights and threshold conditions.
+- A single low-confidence signal must not trigger an automatic block by default.
+- Every detection result must explain the contributing signals and thresholds.
+- Policies must be testable against recorded sample events without applying firewall changes.
+- Support per-vhost overrides and global defaults.
+- Do not use 5xx responses as a standalone automatic-ban signal.
+
+### FR-006: Blocks
+
+- Support manual and automatic temporary blocks.
+- Support explicit manual CIDR blocks; automatic blocks default to `/32` and `/128`.
+- Require a reason for manual blocks.
+- Store source, origin, creation time, expiration, reason, and policy reference.
+- Support extending a block with a bounded maximum duration.
+- Support immediate unblock and bulk expiry cleanup.
+- Prevent duplicate active entries for the same normalized CIDR.
+- Do not automatically create permanent bans.
+
+### FR-007: Allowlists and protected addresses
+
+- Support IPv4 and IPv6 addresses and CIDRs.
+- Allowlist / protected entries must be evaluated before automatic ban creation.
+- Protect loopback, configured management networks, trusted proxies, monitoring sources, and configured health checks.
+- The system must refuse an automatic ban that overlaps a protected CIDR.
+- Removing an allowlist entry must not silently create a ban; a new detection or manual action is required.
+- Allowlists must be visible through CLI and included in diagnostic output.
+
+### FR-008: nftables integration
+
+- Use an owned table, sets, and chain with stable names.
+- Support separate IPv4 and IPv6 timeout sets.
+- Prefer batched netlink set-element updates.
+- Create only missing owned objects; never flush the complete ruleset.
+- Check for conflicting tables, chains, hook priorities, or unsupported capabilities before applying.
+- Support a `plan` / `dry-run` mode that makes no kernel changes.
+- Support status inspection and safe reconciliation.
+- Never delete unowned firewall objects.
+- Record operation result and error details.
+
+### FR-009: Persistence
+
+- Use SQLite for durable control-plane state.
+- Enable foreign keys and WAL mode.
+- Store active / historical bans, decisions, policy versions, and audit records.
+- Do not persist every raw Nginx request by default.
+- Use versioned migrations.
+- The database must be backed up before a destructive schema migration.
+
+### FR-010: CLI
+
+The CLI must provide the commands defined in section 7. Mutating commands must return a clear success or failure result and a stable exit code. Commands that modify policy mode, allowlists, blocks, or firewall resources must be audited.
+
+#### Foundation status
+
+The current CLI implements `version`, `config validate`, `status`, `doctor`, `sources list`, `sources status`, bounded `events tail`, offline parser-only `events replay`, `policy status`, deterministic offline `policy test`, offline aggregate `policy calibrate`, and bounded `decisions list`, with text and JSON output. `policy test` reads a strict policy YAML document and JSONL input locally, then runs the production parser, rolling aggregator, signals, and evaluator without contacting the daemon, SQLite, or a firewall. `policy calibrate` uses that same path but retains only aggregate action/reason counts and a SHA-256 input fingerprint; raw input and individual decisions are not printed or persisted. It accepts an operator-supplied `benign`, `mixed`, or `unknown` traffic classification and exposes `false_positive_candidates` only for `benign` input. That classification is evidence supplied by an operator, not an application determination. `decisions list` and `policy status` call the read-only Unix-socket API. `events tail` and `decisions list` are fixed-capacity snapshots, not unbounded streams.
+
+### FR-011: Local control API
+
+- CLI commands should use a local daemon API over a Unix domain socket.
+- The daemon must check Unix socket permissions and peer credentials for privileged operations.
+- The local API must use versioned request / response schemas.
+- The API must never accept raw nftables rule text or arbitrary shell commands.
+- The application service layer must remain independent from the transport.
+
+#### Foundation status
+
+M2 implements read-only `GET /v1/status`, `GET /v1/sources`, bounded `GET /v1/events`, `GET /v1/policy`, bounded `GET /v1/decisions`, and `GET /v1/diagnostics` over a Unix domain socket. `GET /v1/events` accepts optional `source` and `limit`; `GET /v1/decisions` accepts optional `source`, canonical `client_ip`, `vhost`, `action`, and `limit`; limits are capped at 500 and invalid action, address, or unsafe vhost filters return stable invalid-request responses. Socket paths must be absolute, are created with mode `0660`, and stale paths are removed only when verified as Unix sockets. The daemon rejects any non-`observe` mode and `nftables.enabled: true`. No privileged or state-changing local API route exists yet, so peer-credential authorization is deferred until M4 introduces mutations.
+
+### FR-012: Observability
+
+- Provide structured logs.
+- Expose health, source, queue, detection, block, and firewall metrics.
+- Avoid high-cardinality metric labels such as IP, URI, or user-agent.
+- Provide a doctor command that checks configuration, log readability, kernel capabilities, nftables resources, database access, and topology assumptions.
+
+### FR-013: WebUI and HTTP API (v1)
+
+- Deliver the WebUI as part of v1, alongside the CLI; it is not deferred to a later release.
+- Provide a versioned HTTP API backed by the same application services used by the Unix-socket API and CLI.
+- Run the browser-facing HTTP server as a separate unprivileged `nginx-guard-web` process. It must not access SQLite or nftables directly and must not hold `CAP_NET_ADMIN`.
+- Bind to loopback by default. Remote access must use a documented TLS-protected reverse-proxy or secure management deployment.
+- Require authenticated local user accounts and enforce `admin`, `operator`, and `viewer` roles on the server for every protected operation.
+- Use Argon2id password hashes and opaque server-side sessions. Store only session-token hashes. Support logout, expiry, revocation, and invalidation after password reset or user disablement.
+- Set browser cookies to `HttpOnly` and `SameSite`; set `Secure` whenever served over HTTPS. Protect state-changing requests with CSRF tokens and origin validation.
+- Provide an initial administrator bootstrap path that does not ship default credentials.
+- Provide an overview dashboard for daemon health, Nginx source health, event throughput / lag, detection counts, active bans, expiring bans, and firewall status.
+- Provide filtered event / decision views and operator workflows for temporary manual blocks, block revocation, allowlist management, and policy / mode visibility.
+- Require validation and preview before policy or operating-mode changes. Automatic enforcement must remain explicitly opt-in.
+- Provide bounded near-real-time dashboard updates through SSE or polling; do not stream an unbounded raw-request history.
+- Audit login outcomes, account / session administration, policy changes, and every state-changing operation. Never log credentials, session tokens, or CSRF tokens.
+- The frontend must not contain detection or firewall business logic and must communicate only through the versioned HTTP API.
+
+#### Foundation status
+
+M2 includes a loopback-only static WebUI process, typed TypeScript future `/api/v1` contracts for policy status and decision summaries, source-health decision fields, a Decision Explorer route, persisted light/dark theme toggle, and fixture, loading, disconnected, and empty states. Fixtures are visibly labeled and do not claim live daemon telemetry. The `Attempt local API` action is functional but currently reaches no HTTP bridge, so it transitions to a clear disconnected state. Authenticated HTTP-to-daemon forwarding, local accounts, sessions, CSRF controls, role checks, and protected operational routes are deferred to M4.
+
+### M2 policy document
+
+M2 policy files are one strict YAML document. The top-level document contains `id`, positive `version`, `limits.max_tracked_keys`, `limits.max_events_per_key`, `limits.max_paths`, default `rules`, and optional lower-case `vhosts` overrides. Each rule declares a `host` or `vhost` scope, a window between one second and one hour, one or more supported signals, and `observe_score`, `recommendation_score`, and `require_multiple_signals` decision settings. Count signal thresholds and weights are positive; status-ratio thresholds are greater than zero and no more than one; only 401, 403, 404, and 429 ratio signals are accepted. Existing policy files with unknown YAML fields or invalid bounds are rejected before daemon start.
+
+M2 decision actions are `allow`, `observe`, and `recommend_block`. `recommend_block` is informational and has no enforcement effect. Each decision includes policy ID/version, normalized client and optional peer address, source, vhost, scope, score, stable reason code, explanation, and contributing signals with observed value, threshold, window, and weight. It contains no raw log line, query string, cookie, authorization field, request body, or connection identifier.
+
+## 7. CLI command design
+
+Proposed command grammar:
+
+```text
+nginx-guard version
+nginx-guard status
+nginx-guard doctor
+nginx-guard config validate [--file PATH]
+nginx-guard config show [--effective]
+nginx-guard sources list
+nginx-guard sources status
+nginx-guard events tail [--source ID] [--limit N]
+nginx-guard detections list [--since DURATION] [--source-ip IP]
+nginx-guard policy list
+nginx-guard policy test --file POLICY --input EVENTS.jsonl
+nginx-guard policy calibrate --policy POLICY --input EVENTS.jsonl --traffic-classification benign|mixed|unknown
+nginx-guard policy mode show
+nginx-guard policy mode set observe|manual|enforce
+nginx-guard block list [--active|--expired]
+nginx-guard block add IP_OR_CIDR --duration DURATION --reason TEXT
+nginx-guard block remove IP_OR_CIDR [--reason TEXT]
+nginx-guard allow list
+nginx-guard allow add IP_OR_CIDR --reason TEXT
+nginx-guard allow remove IP_OR_CIDR --reason TEXT
+nginx-guard firewall status
+nginx-guard firewall plan
+nginx-guard firewall reconcile [--dry-run]
+nginx-guard audit list [--since DURATION]
+nginx-guard user create --username USER --role admin|operator|viewer
+nginx-guard user list
+nginx-guard user disable USER
+nginx-guard user password reset USER
+```
+
+CLI requirements:
+
+- Read-only commands should work without `CAP_NET_ADMIN` when the daemon is available.
+- The daemon alone performs firewall writes.
+- `block add` must require a duration unless an explicit manual permanent-block capability is introduced later.
+- Commands must show normalized IP/CIDR, expiry, reason, source, and enforcement status.
+- JSON output (`--output json`) should be supported for automation.
+- Destructive or broad CIDR actions must require explicit confirmation unless `--yes` is supplied in a non-interactive workflow.
+
+## 8. Configuration contract
+
+Proposed configuration file: `/etc/nginx-guard/config.yaml`.
+
+Illustrative shape (not a frozen schema):
+
+```yaml
+version: 1
+
+runtime:
+  socket: /run/nginx-guard/daemon.sock
+  database: /var/lib/nginx-guard/guard.db
+  log_level: info
+  mode: observe
+
+sources:
+  - id: nginx-main
+    type: file
+    path: /var/log/nginx/nginx-guard.json
+    format: nginx_guard_json
+    topology: direct
+    enabled: true
+    default_vhost: example.test
+
+ingestion:
+  queue_capacity: 4096
+  max_record_bytes: 65536
+  poll_interval: 250ms
+  recent_events: 512
+
+network:
+  protected_cidrs:
+    - 127.0.0.0/8
+    - ::1/128
+    - 192.0.2.10/32 # replace with an actual management address
+  trusted_proxies: []
+  enforce_client_ip_only_when_peer_matches: true
+
+aggregation:
+  window: 60s
+  cleanup_interval: 10s
+  max_tracked_sources: 100000
+  max_events_per_source_window: 10000
+
+policy:
+  default_action: observe
+  minimum_ban_duration: 1m
+  default_ban_duration: 10m
+  maximum_ban_duration: 24h
+  maximum_active_bans: 50000
+  cooldown: 5m
+  rules_file: /etc/nginx-guard/policies.d/web-abuse-default.yaml
+  recent_decisions: 512
+
+nftables:
+  enabled: true
+  family: inet
+  table: nginx_guard
+  chain: input
+  hook: input
+  priority: -10
+  integration: managed_base_chain
+  ipv4_set: blocked_v4
+  ipv6_set: blocked_v6
+
+metrics:
+  enabled: true
+  listen: 127.0.0.1:9817
+```
+
+The example management CIDR is documentation-only and must be replaced. A production config validator should warn if no management network is protected. The selected hook, priority, and topology must be verified against the host's actual firewall before apply.
+
+## 9. Detection policy example
+
+Illustrative policy file:
+
+```yaml
+id: web-abuse-default
+version: 1
+enabled: true
+scope: host
+
+signals:
+  request_rate:
+    window: 60s
+    threshold: 180
+    weight: 30
+  auth_failures:
+    window: 5m
+    statuses: [401, 403]
+    threshold: 30
+    weight: 25
+  path_scan:
+    window: 2m
+    status: 404
+    unique_path_threshold: 25
+    weight: 25
+  rate_limit_hits:
+    window: 2m
+    status: 429
+    threshold: 20
+    weight: 10
+
+decision:
+  observe_score: 25
+  ban_score: 70
+  action: temporary_block
+  duration: 10m
+  maximum_duration: 2h
+  require_multiple_signals: true
+  cooldown: 5m
+```
+
+These thresholds are examples only. They must be calibrated using observe-mode data from the target environment. Policy validation must reject unknown fields, invalid durations, negative thresholds, and rules that could ban protected addresses.
+
+## 10. Non-functional requirements
+
+### Performance
+
+Initial design targets, to be validated by benchmark rather than assumed:
+
+- Normal event ingestion should not block on firewall writes.
+- The event queue must be bounded.
+- Detection should be amortized over aggregated windows rather than performing a database write per request.
+- Set updates should be batched.
+- Event-to-decision latency target: under a few seconds under normal host load, depending on Nginx log flush configuration.
+- Memory use must be bounded by configured source and window limits.
+
+### Reliability
+
+- Daemon restart must recover active desired blocks from SQLite.
+- nftables restart or table loss must be detected and reconciled.
+- Log rotation must not require daemon restart.
+- Database errors must prevent new automatic enforcement until the state is safe.
+- A queue overflow must be observable and must not cause unbounded memory growth.
+
+### Security
+
+- Privileged operations are daemon-only.
+- Local control API is Unix-socket-only in v1.
+- Input log values are untrusted.
+- No shell interpolation of IPs, CIDRs, paths, or reasons.
+- Firewall rules are produced from typed application data, not operator-supplied expressions.
+- Secrets and query strings are excluded from default event storage.
+- Every policy-mode change and manual firewall operation is audited.
+
+### Compatibility
+
+- Linux only.
+- nftables must be installed and active.
+- IPv4 and IPv6 behavior must be feature-detected.
+- First supported deployment is native Nginx on the host, traffic entering the host input hook.
+- Distribution and kernel support matrix is finalized during prototype validation.
+
+## 11. Safety invariants
+
+The implementation must enforce these invariants:
+
+1. Fresh install starts in `observe` mode.
+2. No automatic block for a source configured as `proxied` or `observe_only`.
+3. No automatic ban for an allowlisted / protected address.
+4. No automatic CIDR broader than the configured maximum prefix size.
+5. No unbounded ban duration or active set size.
+6. No global `flush ruleset` operation.
+7. No deletion of unowned nftables objects.
+8. Firewall failure never gets reported as a successful block.
+9. The operator can inspect the exact intended firewall plan before apply.
+10. A request log's client IP is not assumed to be the kernel-visible packet source without topology validation.
+
+## 12. Acceptance criteria for v1
+
+- Can read at least two configured Nginx JSON access-log sources concurrently.
+- Handles file rotation, malformed JSON, missing optional fields, `-` placeholders, and oversized lines.
+- Correctly parses IPv4 and IPv6 and canonicalizes addresses.
+- Can replay an event fixture and produce deterministic detection decisions.
+- Fresh install remains observe-only and does not change nftables.
+- Can manually add and remove temporary IPv4 and IPv6 blocks.
+- Can apply and expire set elements without creating one firewall rule per address.
+- Can restart daemon and restore active blocks from SQLite.
+- Can inspect nftables drift without deleting unknown resources.
+- Can refuse automatic enforcement when Nginx is behind an unconfigured proxy.
+- Can show an auditable reason for each decision and block.
+- Can run integration tests in a disposable network namespace or VM.
+- CLI status and diagnostics remain useful when enforcement is degraded.
+- WebUI is available with authenticated sessions and all three roles.
+- Dashboard, decision explorer, block / allowlist workflows, and policy / mode views work through the versioned HTTP API.
+- The WebUI process runs without `CAP_NET_ADMIN` and cannot access the database or nftables directly.
+- Browser state-changing actions are protected by CSRF controls and are recorded in the audit log.
+
+## 13. Risks and unresolved product questions
+
+- What distributions and minimum kernel versions must be supported?
+- Is Nginx always directly exposed, or are CDN / proxy deployments common?
+- Is the main goal protection from abusive HTTP clients, scanners, credential stuffing, or volumetric traffic? The control strategy differs.
+- Is a per-vhost policy required, or should a host-level ban affect every vhost?
+- Should local Nginx rate-limit signals be imported, or should the product simply observe the final status codes?
+- What is the expected peak requests per second and number of distinct source IPs?
+- Should persistent manual blocks survive reboot? Proposed answer: yes, via SQLite reconciliation.
+- Should auto-blocks survive reboot? Proposed answer: only while their expiry has not passed.
+- Which frontend framework should be used for the v1 WebUI? Keep this choice independent of the Go backend and HTTP API.
+- Should v1 use SSE or bounded polling for live dashboard updates? Prefer SSE if operational simplicity and reconnect behavior are validated.
+
+## 14. References
+
+- [NGINX access log module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
+- [Linux nftables netlink specification](https://docs.kernel.org/netlink/specs/nftables.html)
+- [Go nftables package](https://pkg.go.dev/github.com/google/nftables)

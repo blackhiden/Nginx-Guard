@@ -1,0 +1,4 @@
+{"time":"2026-12-06T06:00:00Z","client_ip":"203.0.113.10","peer_ip":"203.0.113.10","server_name":"www.example.invalid","method":"GET","uri":"/ok","status":200}
+not-json
+{"time":"2026-12-06T06:00:02Z","client_ip":"203.0.113.11","peer_ip":"203.0.113.11","server_name":"www.example.invalid","method":"GET","uri":"/bad-status","status":99}
+{"time":"2026-12-06T06:00:03Z","client_ip":"203.0.113.12","peer_ip":"203.0.113.12","server_name":"www.example.invalid","method":"GET","uri":"/next","status":204}

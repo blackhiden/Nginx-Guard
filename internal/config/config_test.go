@@ -1,0 +1,156 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+const validConfiguration = `
+version: 1
+runtime:
+  socket: /tmp/nginx-guard/daemon.sock
+  database: /tmp/nginx-guard/guard.db
+  log_level: info
+  mode: observe
+sources:
+  - id: nginx-main
+    type: file
+    path: /tmp/nginx-guard/access.json
+    format: nginx_guard_json
+    topology: direct
+    enabled: true
+    default_vhost: example.invalid
+ingestion:
+  queue_capacity: 128
+  max_record_bytes: 65536
+  poll_interval: 100ms
+  recent_events: 50
+network:
+  protected_cidrs:
+    - 127.0.0.0/8
+    - ::1/128
+  trusted_proxies: []
+  enforce_client_ip_only_when_peer_matches: true
+aggregation:
+  window: 60s
+  cleanup_interval: 10s
+  max_tracked_sources: 100
+  max_events_per_source_window: 1000
+policy:
+  default_action: observe
+  minimum_ban_duration: 1m
+  default_ban_duration: 10m
+  maximum_ban_duration: 24h
+  maximum_active_bans: 500
+  cooldown: 5m
+  rules_file: /tmp/nginx-guard/policies.d
+nftables:
+  enabled: false
+  family: inet
+  table: nginx_guard
+  chain: input
+  hook: input
+  priority: -10
+  integration: managed_base_chain
+  ipv4_set: blocked_v4
+  ipv6_set: blocked_v6
+metrics:
+  enabled: false
+  listen: 127.0.0.1:9817
+`
+
+func TestParseValidConfiguration(t *testing.T) {
+	t.Parallel()
+
+	configuration, err := Parse([]byte(validConfiguration))
+	if err != nil {
+		t.Fatalf("Parse() returned an error: %v", err)
+	}
+	if configuration.Runtime.Mode != ModeObserve {
+		t.Fatalf("Runtime.Mode = %q, want %q", configuration.Runtime.Mode, ModeObserve)
+	}
+}
+
+func TestParseDefaultsModeToObserve(t *testing.T) {
+	t.Parallel()
+
+	configuration, err := Parse([]byte(strings.Replace(validConfiguration, "  mode: observe\n", "", 1)))
+	if err != nil {
+		t.Fatalf("Parse() returned an error: %v", err)
+	}
+	if configuration.Runtime.Mode != ModeObserve {
+		t.Fatalf("Runtime.Mode = %q, want %q", configuration.Runtime.Mode, ModeObserve)
+	}
+}
+
+func TestParseRejectsUnknownFields(t *testing.T) {
+	t.Parallel()
+
+	_, err := Parse([]byte(validConfiguration + "unexpected: value\n"))
+	if err == nil || !strings.Contains(err.Error(), "field unexpected not found") {
+		t.Fatalf("Parse() error = %v, want unknown field error", err)
+	}
+}
+
+func TestParseAppliesIngestionDefaults(t *testing.T) {
+	t.Parallel()
+
+	input := strings.Replace(validConfiguration, `ingestion:
+  queue_capacity: 128
+  max_record_bytes: 65536
+  poll_interval: 100ms
+  recent_events: 50
+`, "", 1)
+	configuration, err := Parse([]byte(input))
+	if err != nil {
+		t.Fatalf("Parse() returned an error: %v", err)
+	}
+	if configuration.Ingestion.QueueCapacity != 4096 || configuration.Ingestion.MaxRecordBytes != 64<<10 || configuration.Ingestion.RecentEvents != 512 {
+		t.Fatalf("unexpected ingestion defaults: %#v", configuration.Ingestion)
+	}
+	if configuration.Policy.RecentDecisions != 512 {
+		t.Fatalf("Policy.RecentDecisions = %d, want 512", configuration.Policy.RecentDecisions)
+	}
+}
+
+func TestParseRejectsUnsafeRecentDecisionBound(t *testing.T) {
+	t.Parallel()
+
+	input := strings.Replace(validConfiguration, "  cooldown: 5m", "  cooldown: 5m\n  recent_decisions: 5001", 1)
+	_, err := Parse([]byte(input))
+	if err == nil || !strings.Contains(err.Error(), "policy.recent_decisions") {
+		t.Fatalf("Parse() error = %v, want recent decision bound error", err)
+	}
+}
+
+func TestParseRejectsUnsafeIngestionBounds(t *testing.T) {
+	t.Parallel()
+
+	input := strings.Replace(validConfiguration, "  queue_capacity: 128", "  queue_capacity: -1", 1)
+	_, err := Parse([]byte(input))
+	if err == nil || !strings.Contains(err.Error(), "ingestion.queue_capacity") {
+		t.Fatalf("Parse() error = %v, want queue capacity validation error", err)
+	}
+}
+
+func TestParseRejectsEnforceModeForProxiedSource(t *testing.T) {
+	t.Parallel()
+
+	input := strings.Replace(validConfiguration, "  mode: observe", "  mode: enforce", 1)
+	input = strings.Replace(input, "    topology: direct", "    topology: proxied", 1)
+
+	_, err := Parse([]byte(input))
+	if err == nil || !strings.Contains(err.Error(), "requires every enabled source") {
+		t.Fatalf("Parse() error = %v, want topology safety error", err)
+	}
+}
+
+func TestParseRejectsNonLoopbackMetricsListener(t *testing.T) {
+	t.Parallel()
+
+	input := strings.Replace(validConfiguration, "  enabled: false\n  listen: 127.0.0.1:9817", "  enabled: true\n  listen: 0.0.0.0:9817", 1)
+	_, err := Parse([]byte(input))
+	if err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("Parse() error = %v, want loopback error", err)
+	}
+}

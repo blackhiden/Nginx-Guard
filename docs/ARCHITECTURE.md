@@ -1,0 +1,454 @@
+# nginx-guard Architecture
+
+**Status:** Brainstorm / proposed architecture  
+**Working name:** `nginx-guard`  
+**Primary implementation language:** Go  
+**Target:** Linux hosts running Nginx and nftables  
+**Interfaces:** CLI and WebUI delivered together in v1  
+**Control plane:** Local daemon API over a Unix domain socket; unprivileged HTTP/WebUI process
+
+## 1. Purpose
+
+`nginx-guard` is a host-level traffic observation and mitigation agent. It consumes structured Nginx request events, identifies suspicious source behavior, evaluates configurable policies, and applies temporary or manual IP/CIDR blocks through nftables.
+
+It is not an HTTP proxy, a WAF, an IDS sensor for arbitrary network protocols, or a replacement for Nginx's native rate limiting. Nginx understands HTTP semantics; nftables enforces network-layer decisions. The agent connects those two layers.
+
+### Core design principles
+
+1. **Observe before enforce.** Initial installation must not create automatic bans.
+2. **Near-real-time, not inline.** A request is normally logged after Nginx has processed it. Detection can block subsequent packets, not retroactively reject the triggering request.
+3. **Fail safe.** Agent failure must not flush the host firewall or make unrelated traffic unavailable.
+4. **Own only what the application creates.** Never flush the global ruleset, an administrator's table, or another firewall manager's chains.
+5. **Make every automatic decision explainable.** Store the policy, signals, score, and resulting action.
+6. **Keep policy separate from enforcement.** Detection logic must not generate arbitrary nftables expressions.
+7. **One application core, multiple clients.** CLI and WebUI use the same application services through versioned APIs; neither contains policy or firewall logic.
+8. **Minimize retained request data.** Do not collect cookies, authorization headers, request bodies, or query strings by default.
+
+## 2. Scope and boundaries
+
+### In scope for the initial product
+
+- Read JSON-formatted Nginx access logs.
+- Handle multiple log files and virtual hosts.
+- Normalize IPv4 and IPv6 addresses.
+- Maintain short-lived bounded per-address rolling windows with host and vhost scope.
+- Evaluate configurable detection policies.
+- Support observe-only, manual enforcement, and automatic enforcement modes.
+- Manage temporary blocks and persistent allowlists.
+- Add and remove elements from dedicated nftables sets.
+- Reconcile daemon state with the managed nftables resources.
+- Expose status, decisions, blocks, configuration validation, and diagnostics through the CLI.
+- Persist policy snapshots, bans, decisions, and audit events in SQLite.
+- Export operational metrics for monitoring.
+- Provide a WebUI in the first release for live status, event and decision visibility, block / allowlist management, policy visibility, and controlled operator actions.
+- Provide authenticated users, role-based authorization, browser sessions, and audited WebUI operations.
+
+### Explicitly out of scope for v1
+
+- Inspecting HTTP request bodies or TLS payloads.
+- Replacing ModSecurity, Coraza, CrowdSec, Fail2ban, or Nginx rate limiting.
+- Blocking by URL, header, user-agent, cookie, or HTTP method directly in nftables. Those are detection signals; nftables ultimately blocks an IP or network.
+- Automatically updating Cloudflare, AWS WAF, or other CDN/firewall APIs.
+- Container-network / Kubernetes enforcement. The first target is Nginx traffic delivered to the host's `input` hook.
+- Multi-host central management.
+- Advanced visual analytics beyond the operational dashboards and filters defined in `SPECIFICATION.md`.
+
+## 3. Language and implementation decision
+
+### Decision: Go
+
+Go is the recommended choice for the daemon, CLI, and WebUI backend. The system is primarily an event-processing and control-plane service: file tailing, bounded queues, rolling counters, policy evaluation, SQLite persistence, metrics, Unix-socket and HTTP APIs, authentication, and netlink operations. Go offers a compact implementation model for this type of Linux service. The frontend remains a separate static client of the versioned HTTP API; its framework can be selected without changing the backend boundaries.
+
+The `github.com/google/nftables` package provides a pure-Go netlink client, batched command submission, set operations, and timeout-aware set elements. Its documentation also warns that the package is early-stage and not an official Google product. Therefore:
+
+- Hide the library behind an internal `Firewall` interface.
+- Pin and review the dependency version.
+- Test create, update, delete, timeout, IPv4, IPv6, restart, and drift-recovery behavior in disposable network namespaces or VMs.
+- Do not expose library data types outside the nftables adapter.
+- Keep a diagnostic path using the `nft` executable for inspection and test comparison.
+
+Rust remains a valid alternative if the project later requires a Rust-only stack or has a strong preference for compile-time memory guarantees. Current Rust options include a JSON API abstraction (`nftables` crate) and lower-level netlink implementations such as `rustables`; their API, dependency, and licensing trade-offs should be re-evaluated before choosing them. Do not mix languages in v1 merely to gain a small performance advantage: the kernel performs the packet filtering, while userspace mainly processes events and updates sets.
+
+## 4. High-level architecture
+
+```mermaid
+flowchart TD
+    N[Nginx workers] --> L[JSON access log]
+    L --> T[File tailer]
+    T --> P[Parser and normalizer]
+    P --> Q[Bounded event queue]
+    Q --> A[Bounded scope aggregator]
+    A --> D[Detection engine]
+    D --> E[Policy evaluator]
+    E --> B[Ban manager]
+    B --> R[Firewall reconciler]
+    R --> F[nftables managed table and sets]
+    B --> DB[(SQLite state and audit)]
+    E --> DB
+    CLI[CLI] --> U[Unix socket API]
+    U --> S[Application services]
+    WEB[WebUI browser] --> HTTP[Unprivileged HTTP server]
+    HTTP --> U
+    S --> DB
+    S --> B
+    S --> R
+    S --> M[Metrics and health]
+```
+
+### Main runtime components
+
+| Component | Responsibility | Must not do |
+|---|---|---|
+| Nginx log source | Read configured access-log files | Change Nginx configuration automatically in v1 |
+| Parser | Decode JSON and validate field types | Assume untrusted input is well-formed |
+| Normalizer | Parse IPs, canonicalize fields, map vhost/source metadata | Trust arbitrary forwarded headers |
+| Event queue | Bound memory and isolate ingestion from evaluation | Grow without limit under load |
+| Aggregator | Maintain rolling counters by source and scope | Persist every raw request by default |
+| Detector | Produce signals such as rate, status ratios, scan patterns | Directly change nftables |
+| Policy evaluator | Turn signals into a decision and explanation | Generate firewall expressions |
+| Ban manager | Apply exemptions, duration caps, deduplication, and state transitions | Block protected networks |
+| Firewall adapter | Apply only approved set element changes | Flush unrelated firewall resources |
+| Reconciler | Compare desired state with managed kernel state | Delete unknown tables, chains, or sets |
+| Control API | Serve versioned local operations over the Unix socket | Accept raw firewall expressions or arbitrary shell commands |
+| Web server | Serve static UI and authenticated HTTP API; proxy application calls to the daemon socket | Access SQLite or nftables directly; hold `CAP_NET_ADMIN` |
+| CLI | Present operator commands and results through the local API | Require `CAP_NET_ADMIN` itself |
+
+## 5. Nginx event ingestion
+
+### Recommended initial integration
+
+Use a dedicated JSON access log. Nginx's `log_format` supports JSON escaping, and access-log buffering supports a configurable `flush` interval. A low flush interval reduces detection delay but increases log writes. An initial target of approximately one second is a tunable starting point, not a hard real-time guarantee.
+
+Example configuration (adapt paths, permissions, and variables to the installed Nginx build):
+
+```nginx
+http {
+    log_format nginx_guard escape=json
+        '{'
+          '"time":"$time_iso8601",'
+          '"client_ip":"$remote_addr",'
+          '"peer_ip":"$realip_remote_addr",'
+          '"server_name":"$server_name",'
+          '"host":"$host",'
+          '"method":"$request_method",'
+          '"uri":"$uri",'
+          '"status":$status,'
+          '"request_length":$request_length,'
+          '"bytes_sent":$bytes_sent,'
+          '"request_time":"$request_time",'
+          '"upstream_status":"$upstream_status",'
+          '"connection":"$connection",'
+          '"connection_requests":"$connection_requests"'
+        '}';
+
+    server {
+        access_log /var/log/nginx/nginx-guard.json nginx_guard
+                   buffer=32k flush=1s;
+    }
+}
+```
+
+Notes:
+
+- `$uri` is used instead of `$request_uri` to avoid recording query strings by default. Query strings often contain tokens or personal data.
+- `$request_time` and upstream-related values are strings because Nginx may emit `-` or multiple values.
+- `$remote_addr` is the normalized client address when the real-IP module is configured. `$realip_remote_addr` can retain the original peer address when real-IP rewriting is in use. The parser must accept `-` for unavailable fields.
+- Do not add cookies, `Authorization`, request bodies, or arbitrary headers to this log.
+- File permissions must allow the dedicated agent account to read the file without granting it write access to Nginx configuration or logs.
+- Validate the final format with `nginx -t` and sample log records before enabling the source.
+
+### Source interface
+
+The initial source is a file tailer. Design the source abstraction so that syslog, journald, a Unix datagram socket, or a future Nginx module can be added without changing detection logic.
+
+File tailer requirements:
+
+- Track file identity and offset, not only filename.
+- Support rename-based rotation and reopen behavior.
+- Detect truncation / `copytruncate` and recover safely.
+- Preserve incomplete trailing lines until the next read.
+- Enforce a maximum line size.
+- Use polling as a fallback if filesystem notifications are lost.
+- Count malformed JSON, dropped events, read errors, and rotation events.
+- Use a bounded channel and explicit backpressure policy.
+- Never let a malformed line terminate the daemon.
+
+### Trusting client addresses
+
+This is a deployment gate, not a minor implementation detail.
+
+- If Nginx is directly exposed to the client, `$remote_addr` normally corresponds to the source IP that reaches the host's input hook (subject to NAT).
+- If Nginx is behind a CDN, load balancer, or reverse proxy, `$remote_addr` may be rewritten to the client IP while the kernel sees the proxy's IP.
+- `X-Forwarded-For` and similar headers are attacker-controlled unless Nginx is configured to trust only known proxy addresses.
+- If the host sees only a CDN/proxy source address, do not install automatic blocks for the logged client IP in the origin's nftables input chain. That will not block that client and risks blocking shared proxy infrastructure.
+- In proxied deployments, enforcement belongs at the upstream edge/CDN/WAF, or at a network device that actually sees the client's source address. The origin agent should default to observe-only until the topology is verified.
+
+## 6. Detection and policy pipeline
+
+### Event pipeline
+
+1. **Parse:** decode JSON and reject invalid or oversized records.
+2. **Normalize:** parse IP addresses with `net/netip`, canonicalize IPv4-mapped IPv6, normalize hostnames, and classify missing values.
+3. **Scope:** map the event to a configured Nginx source, vhost, listener, and enforcement zone.
+4. **Exempt:** ignore explicitly trusted addresses, health checks, monitoring sources, and configured internal networks.
+5. **Aggregate:** update bounded rolling windows keyed by normalized client IP in host or vhost policy scope.
+6. **Detect:** calculate independent signals.
+7. **Evaluate:** apply thresholds, confidence, suppression, and allowlist rules.
+8. **Decide:** observe, allow, or request a temporary block.
+9. **Persist:** store the decision and audit metadata.
+10. **Enforce:** submit a bounded set update to nftables and record success or failure.
+
+### Candidate detection signals
+
+| Signal | Example use | Caution |
+|---|---|---|
+| Request rate | Detect unusually high requests per source in a rolling window | NAT gateways can aggregate many legitimate users |
+| 401 / 403 ratio | Repeated authentication failures or forbidden-resource probing | Legitimate clients can have stale credentials |
+| 404 rate and path diversity | Identify path scanning and enumeration | Broken links and crawlers can generate 404s |
+| 429 frequency | Identify clients repeatedly exceeding Nginx limits | Prefer Nginx rate limiting for immediate control |
+| Method anomalies | Unusual methods or method bursts | Method is a signal, not a standalone ban reason |
+| Request size | Identify unusually large headers / request lines where logged | Nginx rejection may occur before a useful access event |
+| Request duration | Detect abnormal behavior for investigation | Slow requests can be caused by the application or upstream |
+| Connection reuse / burst | Identify request floods over keep-alive connections | Not sufficient as a sole ban condition |
+| Sensitive path categories | Detect repeated probes of well-known admin or secret paths | Store path category, not query strings or full secret-bearing URLs |
+
+Avoid automatic bans based on one 404, one 5xx response, a missing user-agent, or a single request. Server-side 5xx responses often indicate an application or upstream problem rather than hostile clients.
+
+### Scoring model
+
+Start with transparent weighted rules rather than opaque machine learning. Every signal should include:
+
+- signal identifier;
+- observed count / ratio;
+- window duration;
+- threshold;
+- score contribution;
+- policy identifier;
+- reason displayed to the operator.
+
+Example concept (values are illustrative and must be calibrated with real traffic):
+
+```text
+score = 0
+if requests_per_minute exceeds threshold:       score += 30
+if 401/403 ratio exceeds threshold:              score += 25
+if 404 path diversity exceeds threshold:         score += 20
+if repeated Nginx 429 responses:                 score += 10
+if source is allowlisted or trusted proxy:       decision = ALLOW
+if score >= observe_threshold:                   decision = LOG
+if score >= ban_threshold and not exempt:        decision = TEMPORARY_BLOCK
+```
+
+A policy should support an observe threshold and a higher enforcement threshold. Repeated bans should have bounded escalation and a maximum duration. Add cooldown and deduplication to avoid writing the same block continuously.
+
+### Policy modes
+
+- `observe`: calculate and record decisions but never update nftables.
+- `manual`: automatic detection creates recommendations; an operator explicitly blocks.
+- `enforce`: approved policy rules can create temporary automatic blocks.
+
+The default for a fresh installation is `observe`.
+
+## 7. nftables enforcement design
+
+### Dedicated resources
+
+Use a dedicated `inet` table, provisionally named `nginx_guard`, and separate IPv4 / IPv6 sets. Do not modify the system's default `filter` table or flush the whole ruleset.
+
+Conceptual ruleset:
+
+```nft
+ table inet nginx_guard {
+     set allow_v4 {
+         type ipv4_addr
+         flags interval
+     }
+
+     set allow_v6 {
+         type ipv6_addr
+         flags interval
+     }
+
+     set blocked_v4 {
+         type ipv4_addr
+         flags timeout
+         timeout 1h
+     }
+
+     set blocked_v6 {
+         type ipv6_addr
+         flags timeout
+         timeout 1h
+     }
+
+     chain input {
+         type filter hook input priority -10; policy accept;
+         ip  saddr @allow_v4   accept
+         ip  saddr @blocked_v4 drop
+         ip6 saddr @allow_v6   accept
+         ip6 saddr @blocked_v6 drop
+     }
+ }
+```
+
+This is a design sketch, not an installation-ready ruleset. The installer / doctor command must check kernel support, table ownership, hook availability, existing base chains, and priority conflicts. The priority is configurable and must be selected after inspecting the host's firewall. A `policy accept` in this dedicated chain does not make the host firewall globally permissive; other base chains and existing rules still apply.
+
+### Enforcement rules
+
+- Prefer timeout-aware set elements over generating one rule per IP.
+- Use a dedicated base chain only when the operator approves the integration and the hook / priority is safe for the host.
+- Offer a manual-jump integration mode for complex environments where the administrator wants to add the jump to an existing chain.
+- Never remove objects the agent cannot prove it owns.
+- Mark managed resources with stable names and comments / userdata where supported.
+- Apply batches atomically through nftables netlink transactions.
+- Keep the number of active elements bounded and configurable.
+- Use exact host addresses (`/32` and `/128`) for automatic bans initially. Wider prefixes require manual action or an explicit advanced policy.
+- Normalize IPv4-mapped IPv6 addresses before selecting the set.
+- Keep IPv4 and IPv6 behavior symmetric and test both.
+- Validate all addresses and CIDRs before persistence or enforcement.
+- Exempt local management access, loopback, health checks, trusted proxies, and explicitly protected networks.
+
+### Reconciliation and ownership
+
+SQLite holds desired ban state and audit information. nftables is the live enforcement surface. At startup and periodically:
+
+1. Inspect only the configured `inet nginx_guard` resources.
+2. Verify their structural signature and ownership markers.
+3. Compare active desired blocks with current set elements.
+4. Add missing elements and remove only expired / revoked elements owned by the application.
+5. Report unknown or modified objects as drift; do not silently destroy them.
+6. If the table or chain is owned by another application, stop enforcement and report a conflict.
+
+Batched set updates are required for burst handling. If a backend cannot guarantee a safe batch, it must fail rather than partially applying a plan without reporting the state.
+
+### Failure behavior
+
+- A daemon crash must not flush nftables.
+- Existing timed set elements remain in the kernel until their timeout expires.
+- On daemon restart, restore desired active blocks from SQLite and reconcile.
+- If the database is unavailable, keep the existing kernel state, disable new automatic blocks, and raise a health error.
+- If nftables is unavailable or permissions are insufficient, continue observing where safe but report enforcement as degraded.
+- Uninstall must remove only verified `nginx_guard` resources after explicit confirmation.
+- A separate emergency-disable command may remove the application's jump / owned chain, but must not flush a general firewall table.
+
+## 8. Process and privilege model
+
+Run one long-lived daemon. The CLI should not need `CAP_NET_ADMIN`; it sends requests to the daemon over a Unix domain socket.
+
+Recommended deployment:
+
+- Dedicated system account: `nginx-guard`.
+- Daemon access to read Nginx access logs through a read-only group.
+- `CAP_NET_ADMIN` granted only to the daemon service, using systemd capability restrictions where practical.
+- Unix socket under `/run/nginx-guard/daemon.sock` with restrictive ownership and mode (for example, `0660`).
+- Peer credential checks (`SO_PEERCRED` on Linux) in addition to filesystem permissions for privileged commands.
+- Configuration under `/etc/nginx-guard/` and state under `/var/lib/nginx-guard/`.
+- No public-facing listener in v1; the separate WebUI HTTP process binds to loopback by default.
+- Structured logs to journald / stderr.
+
+The exact systemd sandbox directives and capability set must be validated on target distributions. Avoid granting the CLI, WebUI process, Nginx worker, or log parser direct firewall capabilities.
+
+## 9. Persistence and state
+
+Use SQLite in WAL mode for small, durable control-plane state. It stores active / historical bans, decisions, policy snapshots, migration state, and audit events. It is not the raw access-log warehouse.
+
+High-frequency rolling counters stay in memory in v1. Raw request events are not persisted by default. This reduces disk writes and privacy exposure. If long-term analytics becomes a requirement, add a dedicated event backend or an opt-in retention feature rather than silently turning SQLite into a high-volume log store.
+
+State model:
+
+- YAML configuration is the operator-managed desired policy configuration.
+- SQLite stores policy versions / hashes, decisions, active ban records, and audit history.
+- nftables sets are the live kernel enforcement representation.
+- The daemon reconciler keeps SQLite desired state and nftables state aligned.
+
+## 10. Control plane and WebUI (v1)
+
+The CLI and WebUI are both part of the first release. They are clients of the same application services and must not implement detection, policy evaluation, ban-state transitions, or firewall operations independently.
+
+The WebUI is developed incrementally alongside the daemon and CLI: establish the frontend foundation during M1, build read-only operational views during M2, integrate authentication and production APIs during M4, and complete operator workflows during M5. It is not a post-v1 enhancement.
+
+### Process boundary
+
+Run the privileged `nginx-guardd` daemon with only the capabilities required for nftables operations. It exposes a versioned JSON control API over a permission-restricted Unix domain socket. The CLI connects directly to that socket.
+
+Run `nginx-guard-web` as a separate, unprivileged process. It serves the WebUI static assets, exposes a versioned HTTP API, authenticates browser sessions through the daemon's application services, and forwards authorized operations over the Unix socket. It must not open the SQLite database or interact with netlink / nftables directly. The daemon validates the web process peer credentials and the authenticated user / role for each operation.
+
+This keeps the browser-facing attack surface outside the process that holds `CAP_NET_ADMIN`. The HTTP listener binds to loopback by default. Remote administration should use a TLS-terminating reverse proxy or another explicitly configured secure management path; do not expose plaintext HTTP to an untrusted network.
+
+### Foundation implementation status
+
+The current M1 implementation includes the three documented Go entry points, strict YAML configuration validation, daemon lifecycle management, structured JSON logging, daemon-owned SQLite connection and migration infrastructure, structured Nginx JSON parsing, polling file tailers, bounded queueing, and a read-only `v1` Unix-socket API for status, sources, recent canonical events, and diagnostics. The CLI calls that local API for daemon state and validates configuration locally.
+
+Each enabled file source has a polling tailer. It begins at the live end-of-file so startup does not replay an unbounded historical log; offline JSONL replay is the explicit historical-inspection path. The tailer identifies files by device and inode, preserves partial lines, detects rename rotation and truncation, bounds record size, reports temporary read failures, and continues until cancellation. Complete lines are offered to a fixed-capacity nonblocking queue. One parser worker normalizes accepted records into a bounded in-memory recent-event buffer. Queue drops, parser failures, reader failures, rotations, truncations, offsets, and last-event timestamps are exposed through source health. Raw access-log lines are never persisted or returned by the API.
+
+`nginx-guard-web` currently serves static assets and a public loopback-only liveness endpoint. The frontend contains typed M2 contracts and clearly labeled fixture previews for source health, policy status, recommendation summaries, and a Decision Explorer. It can attempt the future `/api/v1` routes, but it has no browser-to-daemon forwarding, authentication, session handling, or operational mutation endpoints yet. The WebUI process does not open SQLite or interact with nftables.
+
+M2 accepts only `observe` mode, rejects `nftables.enabled: true`, and has no firewall adapter, netlink dependency, or command execution path. Consequently it does not inspect, plan, or modify host nftables state. Accepted canonical events enter an in-memory policy evaluator with bounded per-address windows, bounded event and path retention, deterministic key eviction, periodic inactive-key cleanup, weighted signals, and a fixed-capacity recent-decision ring. Each outcome is `allow`, `observe`, or `recommend_block`; all are informational and never invoke mitigation. Raw log lines, query strings, and connection identifiers are not retained. The parser retains only a valid optional Nginx `connection_requests` count for the documented burst signal.
+
+The M2 control API adds read-only `GET /v1/policy` and bounded/filter-validated `GET /v1/decisions`. The offline `policy test` CLI parses JSONL through the production parser and evaluates the strict policy YAML with the same aggregation and evaluator. The offline `policy calibrate` path uses those same components but emits only aggregate action/reason counts and an input SHA-256 fingerprint for an operator-reviewed traffic sample. Both commands are deterministic for input timestamps and write no SQLite records. Although the M1 migration already contains proposed durable policy and decision tables, M2 deliberately does not use them: repositories and durable decisions remain M4 work.
+
+### Initial WebUI scope
+
+1. Overview dashboard: daemon health, Nginx source health, event throughput / lag, detection counts, active and expiring blocks, and firewall status.
+2. Traffic and decision explorer: filter recent decisions by time, source IP, vhost, action, and reason; raw access-log lines are not stored by default.
+3. Blocks and allowlists: search, inspect, add temporary manual blocks, revoke blocks, and manage protected entries subject to permissions.
+4. Policy and mode: view active policy and operating mode; show validation / preview before permitted policy changes. Automatic enforcement remains explicitly opt-in.
+5. System views: source configuration status, diagnostics, audit history, and user / session administration for authorized administrators.
+6. Near-real-time refresh: use Server-Sent Events (SSE) or bounded polling for dashboard updates. Do not stream unbounded raw request data.
+
+### Authentication and authorization
+
+- Use local accounts with password hashes (Argon2id recommended), not plaintext or reversible passwords.
+- Use server-side sessions with opaque random tokens; persist only token hashes. Browser cookies must be `HttpOnly`, `SameSite`, and `Secure` when served over HTTPS.
+- Protect state-changing browser requests against CSRF and validate the `Origin` where appropriate.
+- Provide at least `admin`, `operator`, and `viewer` roles. `viewer` is read-only; `operator` can perform bounded block / allowlist operations; `admin` can manage users, sessions, policy, and enforcement mode.
+- Create the initial administrator through a local CLI bootstrap command or a one-time local setup flow. Do not ship default credentials.
+- Record login outcomes, user-management actions, policy changes, and all state-changing operations in the audit log. Never log passwords, session tokens, or CSRF tokens.
+- Bind to loopback by default, apply request-size and rate limits, and do not expose shell or raw nftables endpoints.
+
+The HTTP API is a transport adapter only. It should call the same application services as the Unix-socket API and must not connect directly to nftables or the database. Multi-host control remains out of scope for v1.
+
+## 11. Observability
+
+Expose Prometheus-compatible metrics or an equivalent scrape endpoint over a protected local interface:
+
+- `nginx_guard_events_total{source,vhost}`
+- `nginx_guard_events_invalid_total{source,reason}`
+- `nginx_guard_queue_dropped_total`
+- `nginx_guard_detection_signals_total{signal}`
+- `nginx_guard_decisions_total{action,reason}`
+- `nginx_guard_active_bans{family}`
+- `nginx_guard_firewall_operations_total{operation,result}`
+- `nginx_guard_firewall_reconcile_errors_total`
+- `nginx_guard_event_lag_seconds`
+- `nginx_guard_source_last_event_timestamp_seconds`
+
+Avoid labels containing IP addresses, full URIs, user-agent strings, or other unbounded values. Those belong in bounded/audited records, not Prometheus labels.
+
+## 12. Deployment modes
+
+| Mode | Nginx topology | Enforcement target | v1 support |
+|---|---|---|---|
+| Direct host | Client connects to this Nginx host | Host `input` hook | Primary target |
+| Local reverse proxy | Local proxy forwards to Nginx | Usually proxy host / upstream layer | Observe-only on Nginx host unless source identity is available at the enforcement point |
+| CDN / remote load balancer | Client connects to CDN / LB | CDN / edge firewall | Observe-only at origin; external integration is future work |
+| Container Nginx | Traffic may traverse `forward` / bridge hooks | Namespace / host forward path | Future design |
+
+## 13. Architecture decisions to validate in a prototype
+
+1. Confirm which Nginx variables expose the actual client and peer IP for every supported deployment topology.
+2. Confirm the selected netlink library can safely create tables/chains/sets and update timeout elements on supported kernels.
+3. Test base-chain priority interactions with firewalld, UFW, and hand-managed nftables rules.
+4. Measure end-to-end delay from Nginx log write to active set element under normal and burst load.
+5. Measure memory use of rolling windows at expected request rates and unique source counts.
+6. Test daemon crash, reboot, database failure, file rotation, and firewall restart recovery.
+7. Verify whether `input` is correct for the actual Nginx deployment; containerized or bridged deployments may require a different hook.
+
+## 14. External references
+
+- [NGINX access log module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
+- [NGINX logging guide](https://docs.nginx.com/nginx/admin-guide/monitoring/logging/)
+- [Linux nftables netlink specification](https://docs.kernel.org/netlink/specs/nftables.html)
+- [Go nftables package](https://pkg.go.dev/github.com/google/nftables)
+- [Rust nftables JSON API crate](https://docs.rs/nftables/latest/nftables/)
+- [Rust rustables crate](https://docs.rs/crate/rustables/latest)

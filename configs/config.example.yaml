@@ -1,0 +1,61 @@
+version: 1
+
+runtime:
+  socket: /run/nginx-guard/daemon.sock
+  database: /var/lib/nginx-guard/guard.db
+  log_level: info
+  mode: observe
+
+sources:
+  - id: nginx-main
+    type: file
+    path: /var/log/nginx/nginx-guard.json
+    format: nginx_guard_json
+    topology: direct
+    enabled: true
+    default_vhost: example.invalid
+
+ingestion:
+  queue_capacity: 4096
+  max_record_bytes: 65536
+  poll_interval: 250ms
+  recent_events: 512
+
+network:
+  protected_cidrs:
+    - 127.0.0.0/8
+    - ::1/128
+  trusted_proxies: []
+  enforce_client_ip_only_when_peer_matches: true
+
+aggregation:
+  window: 60s
+  cleanup_interval: 10s
+  max_tracked_sources: 100000
+  max_events_per_source_window: 10000
+
+policy:
+  default_action: observe
+  minimum_ban_duration: 1m
+  default_ban_duration: 10m
+  maximum_ban_duration: 24h
+  maximum_active_bans: 50000
+  cooldown: 5m
+  # Missing policy files use the built-in observe-only M2 policy.
+  rules_file: /etc/nginx-guard/policies.d/web-abuse-default.yaml
+  recent_decisions: 512
+
+nftables:
+  enabled: false
+  family: inet
+  table: nginx_guard
+  chain: input
+  hook: input
+  priority: -10
+  integration: managed_base_chain
+  ipv4_set: blocked_v4
+  ipv6_set: blocked_v6
+
+metrics:
+  enabled: false
+  listen: 127.0.0.1:9817

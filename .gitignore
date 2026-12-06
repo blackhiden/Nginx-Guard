@@ -1,0 +1,11 @@
+bin/
+coverage/
+*.db
+*.db-shm
+*.db-wal
+*.test
+web/node_modules/
+web/dist/
+web/coverage/
+session.md
+.agents

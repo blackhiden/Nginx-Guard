@@ -1,0 +1,44 @@
+id: web-abuse-default
+version: 1
+
+limits:
+  max_tracked_keys: 100000
+  max_events_per_key: 10000
+  max_paths: 256
+
+rules:
+  scope: host
+  window: 60s
+  signals:
+    request_rate:
+      threshold: 180
+      weight: 30
+    status_ratios:
+      - status: 401
+        threshold: 0.50
+        weight: 25
+      - status: 403
+        threshold: 0.50
+        weight: 25
+      - status: 404
+        threshold: 0.50
+        weight: 25
+      - status: 429
+        threshold: 0.25
+        weight: 10
+    path_diversity:
+      threshold: 25
+      weight: 25
+  decision:
+    observe_score: 25
+    recommendation_score: 70
+    require_multiple_signals: true
+
+# Optional per-vhost overrides use an independent vhost aggregation key.
+# vhosts:
+#   api.example.invalid:
+#     scope: vhost
+#     window: 60s
+#     signals:
+#       request_rate: {threshold: 120, weight: 30}
+#     decision: {observe_score: 30, recommendation_score: 70, require_multiple_signals: true}

@@ -1,0 +1,462 @@
+# nginx-guard Code Graph
+
+**Status:** M2 detection and read-only-view implementation plus proposed later map
+**Language:** Go  
+**Layout:** Daemon, CLI, and unprivileged WebUI process with explicit boundaries; avoid premature microservices  
+**Audience:** Developers and coding agents navigating the repository
+
+## 1. Repository structure
+
+### Implemented foundation
+
+```text
+nginx-guard/
+├── cmd/
+│   ├── nginx-guard/                 # Unix-socket CLI client
+│   ├── nginx-guardd/                # Observe-only daemon
+│   └── nginx-guard-web/             # Loopback static-asset server
+├── configs/config.example.yaml       # Safe observe-only example
+├── internal/
+│   ├── aggregate/                    # Bounded rolling per-address windows and expiry
+│   ├── app/                          # Lifecycle, ingestion composition, health, recent events/decisions
+│   ├── build/                        # Version metadata
+│   ├── cli/                          # Thin CLI presentation adapter
+│   ├── config/                       # Strict YAML decoding and semantic validation
+│   ├── control/                      # Read-only v1 Unix-socket JSON API and client
+│   ├── detect/                       # Pure request/status/path/method/connection signals
+│   ├── event/                        # Canonical event type, address normalization, bounded buffer
+│   ├── logging/                      # Structured JSON logging
+│   ├── pipeline/                     # Bounded nonblocking raw-record queue
+│   ├── policy/                       # Strict policy YAML, evaluator, decision buffer, replay
+│   ├── source/                       # Source contracts and Nginx JSON/tailer implementation
+│   ├── store/sqlite/                 # Driver, pragmas, embedded versioned migration
+│   └── web/                          # Loopback static-asset server
+├── web/                              # Vite TypeScript fixture UI and typed API client
+├── README.md
+├── CONTRIBUTING.md
+├── CHANGELOG.md
+├── session.md
+├── go.mod
+└── Makefile
+```
+
+M2 implements a polling Nginx file tailer, strict parser, parser-only JSONL replay, bounded raw-record pipeline, bounded in-memory aggregation, pure detection, strict YAML policy validation, deterministic policy replay, aggregate policy calibration, and fixed-capacity recent decisions. The database migration establishes the later durable schema, but M2 adds no repository methods or domain-table writes; user/session flows remain M4. `policy calibrate` aggregates action/reason counts and an input fingerprint without retaining individual decisions or raw input. The read-only local API exposes `GET /v1/status`, `GET /v1/sources`, `GET /v1/events`, `GET /v1/policy`, `GET /v1/decisions`, and `GET /v1/diagnostics`; it accepts no firewall expressions, shell text, or mutations.
+
+### Planned layout
+
+```text
+nginx-guard/
+├── AGENTS.md                       # Repository-wide instructions for coding agents
+├── cmd/
+│   ├── nginx-guard/
+│   │   └── main.go                 # CLI entry point
+│   ├── nginx-guardd/
+│   │   └── main.go                 # Privileged daemon entry point
+│   └── nginx-guard-web/
+│       └── main.go                 # Unprivileged WebUI / HTTP entry point
+├── internal/
+│   ├── app/
+│   │   ├── daemon.go               # Lifecycle and dependency wiring
+│   │   └── health.go               # Readiness / liveness status
+│   ├── config/
+│   │   ├── config.go               # Typed config model
+│   │   ├── load.go                 # YAML loading
+│   │   ├── validate.go             # Semantic validation
+│   │   └── reload.go               # Safe config reload (planned)
+│   ├── source/
+│   │   ├── source.go               # EventSource interface
+│   │   └── nginx/
+│   │       ├── file_tailer.go       # Rotation-aware tailer
+│   │       ├── json_parser.go       # Nginx JSON parser
+│   │       └── fixtures/            # Sample log fixtures
+│   ├── event/
+│   │   ├── model.go                 # Canonical event type
+│   │   ├── normalize.go             # IP / field normalization
+│   │   └── validate.go              # Input validation
+│   ├── pipeline/
+│   │   ├── queue.go                 # Bounded ingestion queue
+│   │   ├── worker.go                # Event processing workers
+│   │   └── backpressure.go          # Queue overflow behavior
+│   ├── aggregate/
+│   │   ├── aggregator.go            # Source / vhost counters
+│   │   ├── window.go                # Rolling time buckets
+│   │   ├── cardinality.go           # Bounded path diversity
+│   │   └── cleanup.go               # Expire inactive keys
+│   ├── detect/
+│   │   ├── detector.go              # Signal generation interface
+│   │   ├── rate.go                  # Request-rate detector
+│   │   ├── status_ratio.go          # 401/403/404/429 signals
+│   │   ├── path_scan.go             # Path diversity signal
+│   │   └── connection_burst.go      # Connection pattern signal
+│   ├── policy/
+│   │   ├── model.go                 # Policy schema
+│   │   ├── evaluator.go             # Weighted / threshold evaluation
+│   │   ├── explanation.go           # Decision explanation model
+│   │   └── test_runner.go           # Offline replay / policy test
+│   ├── mitigation/
+│   │   ├── manager.go               # Ban / allowlist state transitions
+│   │   ├── protection.go            # Protected networks and proxy safety
+│   │   ├── duration.go              # Duration caps and escalation
+│   │   └── reconcile.go             # Desired-state reconciliation
+│   ├── firewall/
+│   │   ├── firewall.go              # Firewall interface and shared types
+│   │   ├── plan.go                  # Typed firewall plan
+│   │   └── nftables/
+│   │       ├── backend.go            # Netlink adapter
+│   │       ├── resources.go          # Table / chain / set definitions
+│   │       ├── sets.go               # Set element operations
+│   │       ├── inspect.go            # Managed state inspection
+│   │       └── ownership.go          # Ownership verification
+│   ├── store/
+│   │   └── sqlite/
+│   │       ├── db.go                 # Connection and pragmas
+│   │       ├── migrations/
+│   │       ├── bans.go               # Ban repository
+│   │       ├── decisions.go          # Decision repository
+│   │       ├── policies.go           # Policy snapshots
+│   │       ├── users.go              # Local user accounts and roles
+│   │       ├── sessions.go           # Hashed browser sessions
+│   │       └── audit.go              # Audit repository
+│   ├── auth/
+│   │   ├── service.go                # Login, password verification, sessions
+│   │   ├── roles.go                  # Admin / operator / viewer permissions
+│   │   └── tokens.go                 # Opaque session token generation / hashing
+│   ├── control/
+│   │   ├── server.go                 # Unix domain socket server
+│   │   ├── routes.go                 # Versioned local API routes
+│   │   ├── authz.go                  # Peer credentials and user authorization
+│   │   └── dto.go                    # Transport request / response types
+│   ├── web/
+│   │   ├── server.go                 # Unprivileged HTTP server and static assets
+│   │   ├── routes.go                 # Versioned HTTP API and UI routes
+│   │   ├── client.go                 # Unix-socket client for daemon API
+│   │   ├── session.go                # Cookie and session middleware
+│   │   ├── csrf.go                   # CSRF / Origin validation
+│   │   └── stream.go                 # SSE or bounded live updates
+│   ├── cli/
+│   │   ├── root.go                   # Root command and flags
+│   │   ├── client.go                 # Unix socket API client
+│   │   ├── status.go
+│   │   ├── sources.go
+│   │   ├── policy.go
+│   │   ├── blocks.go
+│   │   ├── allowlist.go
+│   │   └── firewall.go
+│   ├── metrics/
+│   │   ├── metrics.go
+│   │   └── http.go
+│   └── logging/
+│       └── logging.go
+│   ├── web/
+│   │   ├── src/                          # Implemented Vite TypeScript WebUI source
+│   │   ├── package.json                  # Frontend build metadata
+│   │   └── vite.config.ts                # Vite build and Vitest configuration
+├── configs/
+│   ├── config.example.yaml
+│   └── policies.d/
+│       └── web-abuse-default.example.yaml
+├── deploy/
+│   ├── systemd/
+│   │   ├── nginx-guardd.service
+│   │   └── nginx-guard.tmpfiles
+│   └── nginx/
+│       └── access-log.example.conf
+├── docs/
+│   ├── PRD.md
+│   ├── ARCHITECTURE.md
+│   ├── CODE_GRAPH.md
+│   ├── ROADMAP.md
+│   ├── SCHEMA.md
+│   ├── SPECIFICATION.md
+│   └── DESIGN.md
+├── testdata/
+│   ├── nginx-access-valid.jsonl
+│   ├── nginx-access-invalid.jsonl
+│   └── policy-replay/
+├── tests/
+│   ├── integration/
+│   └── networkns/
+├── go.mod
+├── go.sum
+├── Makefile
+└── README.md
+```
+
+This is a target layout, not a requirement to create every package immediately. Start with a vertical slice and add packages when the boundary is needed.
+
+## 2. Dependency direction
+
+The application should follow this dependency direction:
+
+```mermaid
+flowchart TD
+    CLI[CLI adapter] --> CTRL[Unix socket API adapter]
+    WEB[WebUI / HTTP adapter] --> WCLIENT[Unix socket client]
+    WCLIENT --> CTRL
+    CTRL --> APP[Application services]
+    APP --> POLICY[Policy and detection]
+    APP --> MIT[Mitigation service]
+    APP --> REPO[Repository interfaces]
+    APP --> FW[Firewall interface]
+    SOURCE[Nginx source adapter] --> EVENT[Canonical event model]
+    EVENT --> PIPE[Pipeline]
+    PIPE --> AGG[Aggregator]
+    AGG --> DET[Detection]
+    DET --> POLICY
+    MIT --> REPO
+    MIT --> FW
+    AUTH[Authentication and authorization] --> APP
+    SQLITE[SQLite adapter] -. implements .-> REPO
+    NFT[Nftables adapter] -. implements .-> FW
+```
+
+Rules:
+
+- `internal/policy` must not import `internal/firewall`.
+- `internal/detect` must not import SQLite or nftables packages.
+- `internal/mitigation` may depend on domain interfaces but not on CLI types.
+- `internal/cli` must call the local API; it must not open the database or netlink socket directly.
+- `internal/web` is an unprivileged HTTP / static-asset adapter; it talks to the daemon over the Unix socket and never accesses SQLite or nftables directly.
+- `internal/auth` owns password verification, session lifecycle, and role checks; browser session tokens are stored hashed.
+- The WebUI frontend must consume the versioned HTTP API and must not duplicate policy or enforcement logic.
+- The nftables library is imported only from `internal/firewall/nftables`.
+- Database driver and SQL statements stay inside `internal/store/sqlite`.
+- The Nginx parser returns canonical events and knows nothing about policy.
+- The control API returns typed application results and never accepts arbitrary command text.
+
+## 3. Core interfaces
+
+Illustrative Go interfaces; adjust names and method signatures during implementation.
+
+```go
+package source
+
+type EventSource interface {
+    Run(ctx context.Context, out chan<- event.Event) error
+    Name() string
+}
+```
+
+```go
+package firewall
+
+type Firewall interface {
+    Ensure(ctx context.Context, plan Plan) error
+    AddElements(ctx context.Context, elements []BlockElement) error
+    RemoveElements(ctx context.Context, elements []BlockElement) error
+    ListElements(ctx context.Context) ([]BlockElement, error)
+    Inspect(ctx context.Context) (Status, error)
+}
+```
+
+```go
+package store
+
+type BanRepository interface {
+    CreatePending(ctx context.Context, ban Ban) error
+    MarkApplied(ctx context.Context, id string, appliedAt time.Time) error
+    MarkFailed(ctx context.Context, id string, reason string) error
+    Revoke(ctx context.Context, id string, at time.Time) error
+    ListDesiredActive(ctx context.Context, at time.Time) ([]Ban, error)
+}
+```
+
+```go
+package policy
+
+type Evaluator interface {
+    Evaluate(ctx context.Context, snapshot aggregate.Snapshot) (Decision, error)
+}
+```
+
+```go
+package control
+
+type BlockService interface {
+    Add(ctx context.Context, request AddBlockRequest) (BlockResponse, error)
+    Remove(ctx context.Context, request RemoveBlockRequest) error
+    List(ctx context.Context, filter BlockFilter) ([]BlockResponse, error)
+}
+```
+
+Interfaces should be introduced at real boundaries, not for every struct. Avoid an over-generalized plugin framework in v1.
+
+## 4. Runtime sequence: event to block
+
+```mermaid
+sequenceDiagram
+    participant N as Nginx
+    participant F as File tailer
+    participant P as Parser / normalizer
+    participant A as Aggregator
+    participant D as Detector / policy
+    participant M as Ban manager
+    participant DB as SQLite
+    participant FW as nftables adapter
+
+    N->>F: Append JSON access record
+    F->>P: Complete log line
+    P->>P: Validate and normalize
+    P->>A: Canonical event
+    A->>D: Updated rolling snapshot
+    D->>M: Decision with explanation
+    M->>DB: Persist decision / pending ban
+    M->>FW: Add IP to timeout set
+    FW-->>M: Netlink result
+    M->>DB: Mark active or failed
+```
+
+If the decision is observe-only or the source is not enforceable, the flow stops after the decision is persisted. The detection worker must not block waiting for a slow firewall operation; enforcement requests should be sent through a bounded worker queue.
+
+## 5. Runtime sequence: CLI action
+
+```mermaid
+sequenceDiagram
+    participant U as Operator
+    participant C as CLI
+    participant S as Unix socket API
+    participant A as Application service
+    participant DB as SQLite
+    participant FW as nftables adapter
+
+    U->>C: nginx-guard block add 203.0.113.20/32
+    C->>S: Versioned local API request
+    S->>S: Check peer credentials and request shape
+    S->>A: AddBlock request
+    A->>A: Validate CIDR, protected ranges, duration
+    A->>DB: Persist pending block
+    A->>FW: Add set element with timeout
+    FW-->>A: Apply result
+    A->>DB: Mark active / failed + audit
+    A-->>S: Typed response
+    S-->>C: JSON response
+    C-->>U: Human-readable result
+```
+
+## 6. Package responsibilities in detail
+
+### `source` and `event`
+
+The source layer owns file reading and source-specific decoding. The event layer owns the canonical event type, IP parsing, timestamp parsing, and input validation. Do not let arbitrary log fields flow into policy as untyped maps.
+
+### `pipeline` and `aggregate`
+
+The pipeline owns bounded channels, worker lifecycles, cancellation, and backpressure metrics. The aggregator owns keyed, timestamp-sorted rolling event windows, bounded path sets, deterministic least-recent key eviction, and periodic inactive-key expiry. It is deterministic under event replay for the same event timestamps and policy.
+
+### `detect` and `policy`
+
+A detector computes a pure signal. The evaluator combines signals under a strictly loaded policy. A decision contains stable reason codes, observed values, thresholds, windows, weights, and operator-readable explanations. The evaluator has no transport, store, or firewall dependency. Offline calibration invokes the same parser/evaluator path and returns only aggregate action/reason counts. M2 decisions are retained only in a bounded in-memory buffer; M4 adds the durable repository boundary.
+
+### `mitigation`
+
+This is the only application domain service that turns a decision into a desired ban. It checks topology, allowlists, protected networks, duration caps, duplicate entries, max active bans, and escalation rules before calling persistence and the firewall interface.
+
+### `firewall`
+
+Represent intended changes as typed plans. The nftables adapter translates those plans into netlink operations. No other package should construct nftables expressions, set data types, chain priorities, or raw netlink messages.
+
+### `store`
+
+Use repository methods with context and transactions. Keep write operations serialized or otherwise bounded to avoid SQLite lock contention. Database failures must be returned to callers and reflected in health status.
+
+### `control` and `cli`
+
+The control API is the only privileged control surface. Validate the caller's peer UID / group and authorize each operation. The CLI is a thin presentation layer that invokes API methods.
+
+## 7. Configuration and data flow
+
+```mermaid
+flowchart LR
+    YAML[config.yaml + policies.d] --> LOAD[Config loader]
+    LOAD --> VALIDATE[Schema and semantic validation]
+    VALIDATE --> APP[Application services]
+    APP --> SNAP[Immutable policy snapshot]
+    SNAP --> EVAL[Policy evaluator]
+    APP --> SQLITE[(SQLite)]
+    APP --> NFT[nftables adapter]
+```
+
+Configuration reload should be transactional at the application level:
+
+1. Read candidate config.
+2. Parse and validate it completely.
+3. Validate source paths, topology, and firewall plan.
+4. Build a new immutable runtime snapshot.
+5. Swap the active snapshot only after validation succeeds.
+6. Keep the previous snapshot if reload fails.
+7. Audit the config hash and reload result.
+
+Do not mutate the active policy object field-by-field while workers are evaluating it.
+
+## 8. Error boundaries
+
+| Failure | Required behavior |
+|---|---|
+| Invalid log JSON | Count and skip; continue reading |
+| Log file rotated | Reopen new file and preserve correct offset behavior |
+| Queue full | Apply bounded drop/backpressure policy and increment metrics |
+| Aggregator capacity reached | Evict according to documented policy; count it |
+| Policy invalid | Reject reload; keep previous valid policy |
+| SQLite unavailable | Disable new automatic enforcement; keep current kernel state |
+| nftables unavailable | Mark enforcement degraded; continue safe observation |
+| Unknown nftables table / ownership mismatch | Refuse mutation and report conflict |
+| Unix socket permission denied | Reject request; do not fall back to direct CLI firewall access |
+| Daemon shutdown | Cancel workers cleanly; do not flush firewall state |
+
+## 9. Testing graph
+
+| Layer | Test type | Key cases |
+|---|---|---|
+| JSON parser | Unit + fuzz | Invalid JSON, huge lines, missing fields, escaped values |
+| Normalizer | Unit + fuzz | IPv4, IPv6, mapped IPv6, malformed IP, `-` values |
+| Tailer | Integration | Rename rotation, `copytruncate`, partial line, deleted file |
+| Aggregator | Unit + benchmark | Window boundaries, time ordering, key cap, expiry |
+| Detector / policy | Unit + replay | Threshold edges, multiple signals, deterministic explanation |
+| Mitigation | Unit | Allowlist precedence, proxy mode, duration caps, duplicate blocks |
+| SQLite | Integration | Migration, foreign keys, WAL, crash / restart recovery |
+| nftables adapter | Network namespace / VM | Create, list, update, timeout, remove, drift, IPv6 |
+| Control API | Integration | Peer UID checks, invalid request, socket permissions |
+| End-to-end | Disposable VM | Event -> decision -> set element -> expiry -> restart recovery |
+
+Do not run destructive firewall integration tests against the developer's active host firewall. Use an isolated network namespace or disposable VM.
+
+## 10. Build and engineering conventions
+
+- Keep the daemon, CLI, and unprivileged WebUI server as separate binaries built from the same Go module.
+- Prefer the Go standard library where it is sufficient.
+- Pin dependencies and review updates to the nftables netlink library.
+- Use `context.Context` for all long-running operations and repository / firewall calls.
+- Use `net/netip` for IP and prefix types.
+- Use structured logging with stable reason codes.
+- Keep exported identifiers documented and package APIs small.
+- Keep parser and parser-to-evaluator replay benchmarks reproducible before optimizing. Record host-specific benchmark evidence separately from production capacity claims.
+- Run `go test ./...`, `go vet ./...`, formatting, static analysis, race tests, and integration tests in CI.
+- Start the WebUI foundation during early implementation, then complete its authenticated operational workflows by v1. Keep it as a separate frontend consuming the versioned HTTP API, with framework choice independent of the Go application core.
+
+## 11. Suggested implementation order
+
+1. Define canonical event, config, policy, ban, and decision types.
+2. Implement config parsing and validation.
+3. Implement parser fixtures and event replay CLI.
+4. Implement the rotation-aware tailer and bounded pipeline.
+5. Implement in-memory aggregation and observe-only signals.
+6. Add SQLite migrations and repository layer.
+7. Implement the firewall interface and nftables inspection / plan mode.
+8. Implement a disposable-network-namespace integration backend.
+9. Implement manual block / unblock through the daemon API.
+10. Add automated policy enforcement behind explicit opt-in.
+11. Harden service permissions and systemd packaging.
+
+## 12. Guardrails for coding agents
+
+- Read root `AGENTS.md` first, then the relevant project documents before planning or changing implementation.
+- Read `PRD.md`, `ARCHITECTURE.md`, `CODE_GRAPH.md`, `SPECIFICATION.md`, `SCHEMA.md`, and `ROADMAP.md` before changing product scope, system boundaries, package structure, behavior, or persistent data.
+- Follow more specific nested `AGENTS.md` files where present, provided they do not weaken root security invariants.
+- WebUI is part of v1: do not defer it to a later milestone or implement business logic in the frontend.
+- Do not introduce direct nftables imports outside `internal/firewall/nftables`.
+- Do not let the CLI manipulate SQLite or netlink directly.
+- Do not change nftables resources outside the owned table / chain / sets.
+- Do not silently switch from observe to enforce.
+- Do not add raw request-body, cookie, authorization-header, or query-string capture.
+- Add or update tests when modifying parsing, detection, policy, state transitions, or firewall operations.
+- Update `SCHEMA.md` for persistent-data changes and `CODE_GRAPH.md` for package-boundary changes.
