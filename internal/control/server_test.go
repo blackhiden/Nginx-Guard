@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nginx-guard/nginx-guard/internal/app"
+	"github.com/nginx-guard/nginx-guard/internal/firewall"
 )
 
 type stubService struct{}
@@ -36,6 +37,14 @@ func (stubService) Decisions(context.Context, app.DecisionFilter) ([]app.Decisio
 
 func (stubService) Diagnostics(context.Context) (app.Diagnostics, error) {
 	return app.Diagnostics{Overall: "ready"}, nil
+}
+
+func (stubService) FirewallStatus(context.Context) firewall.Status {
+	return firewall.DisabledStatus()
+}
+
+func (stubService) FirewallPlan(context.Context) firewall.PlanResult {
+	return firewall.PlanResult{}
 }
 
 func TestHandlerServesVersionedReadOnlyEndpoints(t *testing.T) {
@@ -106,6 +115,24 @@ func TestHandlerServesVersionedReadOnlyEndpoints(t *testing.T) {
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid decision action response = %d, want %d", response.StatusCode, http.StatusBadRequest)
 	}
+
+	response, err = http.Get(server.URL + firewallPath + "/status")
+	if err != nil {
+		t.Fatalf("GET firewall status: %v", err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("firewall status response = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+
+	response, err = http.Get(server.URL + firewallPath + "/plan")
+	if err != nil {
+		t.Fatalf("GET firewall plan: %v", err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("firewall plan response = %d, want %d", response.StatusCode, http.StatusOK)
+	}
 }
 
 func TestUnixClientCallsControlServer(t *testing.T) {
@@ -154,6 +181,10 @@ func TestUnixClientCallsControlServer(t *testing.T) {
 	decisions, err := client.Decisions(context.Background(), app.DecisionFilter{Action: "observe", Limit: 1})
 	if err != nil || len(decisions.Decisions) != 1 || decisions.Decisions[0].ReasonCode != "observe_threshold_met" {
 		t.Fatalf("Decisions() = %#v, %v", decisions, err)
+	}
+	firewallStatus, err := client.FirewallStatus(context.Background())
+	if err != nil || firewallStatus.Firewall.State != "disabled" {
+		t.Fatalf("FirewallStatus() = %#v, %v", firewallStatus, err)
 	}
 }
 

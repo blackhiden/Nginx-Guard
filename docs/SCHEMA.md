@@ -344,6 +344,23 @@ policy:
 
 `recent_decisions` defaults to `512` and is limited to `1..5000`. It sizes an in-memory ring buffer only; no M2 decision is stored in SQLite. The policy file is one strict YAML document with a policy ID, version, aggregation limits, default `host` or `vhost` rules, signal thresholds and weights, decision thresholds, and optional lower-case `vhosts` overrides. A missing configured path uses the conservative built-in observe-only policy for M1 configuration compatibility; a present policy file must parse and validate before daemon startup.
 
+### M3 nftables foundation record
+
+```yaml
+nftables:
+  enabled: false
+  family: inet
+  table: nginx_guard
+  chain: input
+  hook: input
+  priority: -10
+  integration: managed_base_chain # managed_base_chain | manual_jump
+  ipv4_set: blocked_v4
+  ipv6_set: blocked_v6
+```
+
+`enabled: true` authorizes daemon-owned read-only netlink inspection and dry-run planning only. It does not create a table, add a jump, add an element, or otherwise change kernel firewall state. M3 requires `family: inet`, `table: nginx_guard`, distinct nonempty IPv4/IPv6 set names, a priority from `-1000` through `1000`, and positive policy defaults for the timeout and active-element cap. `managed_base_chain` is constrained to `hook: input`; `manual_jump` omits hook/priority behavior from the typed plan and requires an operator-managed external jump in a later approved workflow. This configuration stores no raw nftables syntax and adds no SQLite schema or persistent state.
+
 ## 6. Nginx normalized event schema
 
 The preferred input format is one JSON object per line. The canonical internal event can be represented as:

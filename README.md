@@ -1,12 +1,12 @@
 # nginx-guard
 
-`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It is currently at an **M2 observe-only detection** stage. The repository includes three separately runnable binaries:
+`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It currently includes **M3 read-only nftables inspection and dry-run foundation planning**. The repository includes three separately runnable binaries:
 
 - `nginx-guardd`: daemon that owns application state and will be the only process permitted to control nftables.
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
 - `nginx-guard-web`: loopback-only unprivileged server for the WebUI static assets.
 
-Automatic enforcement, manual blocks, durable decision storage, and authentication are not implemented yet. The daemon observes configured structured Nginx JSON log files, evaluates bounded policies in `observe` mode, and never changes nftables.
+Automatic enforcement, manual blocks, durable decision storage, and authentication are not implemented yet. The daemon observes configured structured Nginx JSON log files, evaluates bounded policies in `observe` mode, and does not expose any nftables mutation command.
 
 ## Quick start
 
@@ -28,6 +28,8 @@ go run ./cmd/nginx-guard doctor --socket /tmp/nginx-guard/daemon.sock --file /tm
 go run ./cmd/nginx-guard events tail --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard policy status --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard decisions list --socket /tmp/nginx-guard/daemon.sock
+go run ./cmd/nginx-guard firewall status --socket /tmp/nginx-guard/daemon.sock
+go run ./cmd/nginx-guard firewall plan --socket /tmp/nginx-guard/daemon.sock
 ```
 
 Start the WebUI after building it:
@@ -54,9 +56,19 @@ nginx-guard policy status [--socket PATH] [--output text|json]
 nginx-guard policy test --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
 nginx-guard policy calibrate --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--traffic-classification benign|mixed|unknown] [--output text|json]
 nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action allow|observe|recommend_block] [--limit N] [--output text|json]
+nginx-guard firewall status [--socket PATH] [--output text|json]
+nginx-guard firewall plan [--socket PATH] [--output text|json]
 ```
 
 `events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate.
+
+## M3 firewall inspection and planning
+
+- Set `nftables.enabled: true` only to let the privileged daemon inspect nftables through netlink. It remains safe when disabled: `firewall status` reports `disabled` and `firewall plan` still returns the validated dry-run plan.
+- `firewall status` reads table, chain, set, and element metadata for the configured `inet nginx_guard` table. It reports structural ownership candidates, ownership conflicts, base-chain hook/priority collisions, known `firewalld` or UFW table indicators, timeout-set observations, and direct-source eligibility. It never claims that structural matching authorizes mutation.
+- `firewall plan` prints typed IPv4 and IPv6 timeout-set definitions, their exact family-guarded source-address set-lookup/drop rules, and the selected `managed_base_chain` or `manual_jump` integration. Its JSON result always contains `dry_run: true` and `mutation_allowed: false`.
+- M3 has no CLI/API route for provisioning, blocking, unblocking, reconciliation, flushing, replacing, or deleting firewall objects. The adapter contains no flush/delete/set-element mutation API. Its isolated test-only foundation provisioner creates only an absent `inet nginx_guard` table, its bounded timeout sets, configured chain, and fixed typed set-lookup/drop rules in a private network namespace.
+- The plan remains review-required when no enabled source has `topology: direct`; `proxied` and `observe_only` sources are never eligible for host input-hook enforcement.
 
 ## M2 detection behavior
 
@@ -80,7 +92,9 @@ nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vho
 
 - Fresh configuration defaults to `observe` mode.
 - The daemon starts only in `observe` mode during this milestone.
-- No command shells out to `nft`, imports an nftables library, or modifies firewall resources.
+- Only `internal/firewall/nftables` imports the pinned `github.com/google/nftables` library. CLI and WebUI remain Unix-socket/API clients and do not access netlink.
+- Firewall status and plan are read-only/dry-run. No user-facing command can provision, flush, replace, delete, block, or unblock nftables resources.
+- The production adapter does not shell out to `nft`; the executable is used only by the fixed-argument, disposable-network-namespace integration test.
 - SQLite is opened only by `nginx-guardd`; CLI and WebUI are transport clients.
 - M2 policy decisions are in-memory only. The existing SQLite `decision_events` schema remains unused until M4 repository work.
 - The WebUI server accepts loopback addresses only and does not provide unauthenticated operational endpoints.
@@ -88,7 +102,7 @@ nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vho
 
 ## Validation status
 
-`docs/VALIDATION.md` records the reproducible M0/M2 validation evidence and deployment gates. It includes parser/evaluator benchmark measurements, an isolated Nginx structured-log test, and an isolated nftables timeout-set/batch compatibility test. It also records why the current development host is **not eligible for enforcement**: its host firewall cannot be inspected without privilege, its installed Nginx configuration is inactive/invalid, and no trusted client-to-peer mapping or real structured observe-mode traffic is available.
+`docs/VALIDATION.md` records the reproducible M0/M2/M3 validation evidence and deployment gates. It includes parser/evaluator benchmark measurements, isolated Nginx structured-log tests, and isolated nftables foundation/timeout-set checks. It also records why the current development host is **not eligible for enforcement**: its host firewall cannot be inspected without privilege, its installed Nginx configuration is inactive/invalid, and no trusted client-to-peer mapping or real structured observe-mode traffic is available.
 
 Before considering a deployment for automatic enforcement, run `policy calibrate` over independently reviewed normal traffic and preserve the result in the deployment's protected evidence store. Do not commit access logs or host-specific evidence to this repository.
 

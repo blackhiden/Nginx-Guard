@@ -13,6 +13,8 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/build"
 	"github.com/nginx-guard/nginx-guard/internal/config"
 	"github.com/nginx-guard/nginx-guard/internal/event"
+	"github.com/nginx-guard/nginx-guard/internal/firewall"
+	firenftables "github.com/nginx-guard/nginx-guard/internal/firewall/nftables"
 	"github.com/nginx-guard/nginx-guard/internal/pipeline"
 	"github.com/nginx-guard/nginx-guard/internal/policy"
 	"github.com/nginx-guard/nginx-guard/internal/source"
@@ -29,6 +31,9 @@ type Daemon struct {
 	events        *event.Buffer
 	evaluator     *policy.Evaluator
 	decisions     *policy.Buffer
+	firewallPlan  firewall.Plan
+	firewall      firewall.Inspector
+	firewallOn    bool
 
 	mu             sync.RWMutex
 	sources        map[string]source.Health
@@ -53,8 +58,9 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 	if configuration.Runtime.Mode != config.ModeObserve {
 		return nil, fmt.Errorf("unsupported runtime mode %q: this foundation supports observe mode only", configuration.Runtime.Mode)
 	}
-	if configuration.NFTables.Enabled {
-		return nil, fmt.Errorf("nftables.enabled is unsupported: this foundation has no firewall adapter")
+	firewallPlan, err := buildFirewallPlan(configuration)
+	if err != nil {
+		return nil, fmt.Errorf("build firewall plan: %w", err)
 	}
 
 	database, err := store.Open(ctx, configuration.Runtime.Database)
@@ -77,7 +83,7 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 	if decisionCapacity <= 0 {
 		decisionCapacity = 512
 	}
-	return &Daemon{
+	daemon := &Daemon{
 		configuration:  configuration,
 		database:       database,
 		startedAt:      time.Now().UTC(),
@@ -85,9 +91,15 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		events:         event.NewBuffer(configuration.Ingestion.RecentEvents),
 		evaluator:      evaluator,
 		decisions:      policy.NewBuffer(decisionCapacity),
+		firewallPlan:   firewallPlan,
+		firewallOn:     configuration.NFTables.Enabled,
 		sources:        initialSourceHealth(configuration.Sources),
 		sourceCounters: initialSourceCounters(configuration.Sources),
-	}, nil
+	}
+	if configuration.NFTables.Enabled {
+		daemon.firewall = firenftables.NewAdapter()
+	}
+	return daemon, nil
 }
 
 // Start begins observe-only source ingestion and returns after workers are running.
@@ -172,6 +184,7 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 	if daemon.ingestionState() == "degraded" {
 		serviceState = "degraded"
 	}
+	firewallStatus := daemon.FirewallStatus(ctx)
 	return Status{
 		Version:   build.Version,
 		StartedAt: daemon.startedAt,
@@ -180,7 +193,7 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 			State:     serviceState,
 			Database:  "ready",
 			Ingestion: daemon.ingestionState(),
-			Firewall:  "not_configured",
+			Firewall:  firewallStatus.State,
 		},
 		Queue: QueueStatus{
 			Depth:    daemon.queue.Depth(),
@@ -189,9 +202,26 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 		},
 		Enforcement: EnforcementStatus{
 			State:  "unavailable",
-			Reason: "observe-only foundation does not include a firewall adapter",
+			Reason: "M3 provides inspection and dry-run planning only; no firewall mutation is available",
 		},
 	}, nil
+}
+
+// FirewallStatus inspects the configured dedicated table without modifying nftables.
+func (daemon *Daemon) FirewallStatus(ctx context.Context) firewall.Status {
+	if !daemon.firewallOn || daemon.firewall == nil {
+		return firewall.DisabledStatus()
+	}
+	status, err := daemon.firewall.Inspect(ctx, daemon.firewallPlan)
+	if err != nil {
+		return firewall.UnavailableStatus()
+	}
+	return status
+}
+
+// FirewallPlan returns the typed M3 dry-run plan and its read-only preflight result.
+func (daemon *Daemon) FirewallPlan(ctx context.Context) firewall.PlanResult {
+	return firewall.PlanResult{Plan: daemon.firewallPlan, Preflight: daemon.FirewallStatus(ctx)}
 }
 
 // Sources returns configured source state without reading log files.
@@ -335,14 +365,15 @@ func (daemon *Daemon) Decisions(_ context.Context, filter DecisionFilter) ([]Dec
 	return summaries, nil
 }
 
-// Diagnostics reports current foundation checks without inspecting or changing firewall state.
+// Diagnostics reports current foundation checks without changing firewall state.
 func (daemon *Daemon) Diagnostics(ctx context.Context) (Diagnostics, error) {
+	firewallStatus := daemon.FirewallStatus(ctx)
 	checks := []Check{
 		{Name: "configuration", State: "pass", Detail: "configuration was strictly validated before startup"},
 		{Name: "operating_mode", State: "pass", Detail: "daemon is running in observe mode"},
 		{Name: "database", State: "pass", Detail: "SQLite migrations and foreign-key enforcement are ready"},
 		{Name: "ingestion", State: daemon.ingestionDiagnosticState(), Detail: daemon.ingestionDiagnosticDetail()},
-		{Name: "firewall", State: "not_run", Detail: "firewall inspection is intentionally deferred to M3"},
+		{Name: "firewall", State: firewallDiagnosticState(firewallStatus.State), Detail: firewallStatus.Table.Detail},
 	}
 	if err := daemon.database.PingContext(ctx); err != nil {
 		checks[2] = Check{Name: "database", State: "fail", Detail: "database health check failed"}
@@ -540,4 +571,74 @@ func optionalTime(value time.Time) *time.Time {
 	}
 	copyValue := value
 	return &copyValue
+}
+
+func eligibleDirectSources(sources []config.SourceConfig) int {
+	count := 0
+	for _, source := range sources {
+		if source.Enabled && source.Topology == "direct" {
+			count++
+		}
+	}
+	return count
+}
+
+func ineligibleSources(sources []config.SourceConfig) int {
+	count := 0
+	for _, source := range sources {
+		if source.Enabled && source.Topology != "direct" {
+			count++
+		}
+	}
+	return count
+}
+
+func firewallDiagnosticState(state string) string {
+	switch state {
+	case "ready":
+		return "pass"
+	case "review_required", "disabled":
+		return "pending"
+	case "conflict", "unavailable":
+		return "warn"
+	default:
+		return "pending"
+	}
+}
+
+func buildFirewallPlan(configuration config.Config) (firewall.Plan, error) {
+	nftables := configuration.NFTables
+	if !nftables.Enabled && nftables.Table == "" && nftables.Chain == "" && nftables.Integration == "" && nftables.IPv4Set == "" && nftables.IPv6Set == "" {
+		nftables = config.NFTablesConfig{
+			Family:      "inet",
+			Table:       firewall.DedicatedTableName,
+			Chain:       "input",
+			Hook:        string(firewall.HookInput),
+			Priority:    -10,
+			Integration: string(firewall.IntegrationManagedBaseChain),
+			IPv4Set:     "blocked_v4",
+			IPv6Set:     "blocked_v6",
+		}
+	}
+	defaultTimeout := configuration.Policy.DefaultBanDuration
+	if defaultTimeout <= 0 {
+		defaultTimeout = 10 * time.Minute
+	}
+	maximumElements := configuration.Policy.MaximumActiveBans
+	if maximumElements <= 0 {
+		maximumElements = 1
+	}
+	return firewall.NewPlan(firewall.PlanInput{
+		TableName:             nftables.Table,
+		ChainName:             nftables.Chain,
+		Integration:           firewall.IntegrationMode(nftables.Integration),
+		Hook:                  firewall.Hook(nftables.Hook),
+		Priority:              nftables.Priority,
+		IPv4SetName:           nftables.IPv4Set,
+		IPv6SetName:           nftables.IPv6Set,
+		DefaultTimeout:        defaultTimeout,
+		MaximumElements:       maximumElements,
+		EligibleDirectSources: eligibleDirectSources(configuration.Sources),
+		IneligibleSourceCount: ineligibleSources(configuration.Sources),
+	})
 }

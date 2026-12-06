@@ -13,6 +13,7 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/app"
 	"github.com/nginx-guard/nginx-guard/internal/config"
 	"github.com/nginx-guard/nginx-guard/internal/control"
+	"github.com/nginx-guard/nginx-guard/internal/firewall"
 )
 
 func TestConfigValidateUsesLocalConfiguration(t *testing.T) {
@@ -36,7 +37,7 @@ func TestConfigValidateUsesLocalConfiguration(t *testing.T) {
 func TestRunRejectsUnknownCommand(t *testing.T) {
 	t.Parallel()
 
-	if err := Run(context.Background(), []string{"firewall", "plan"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+	if err := Run(context.Background(), []string{"unknown"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
 		t.Fatal("Run() succeeded for unknown command")
 	}
 }
@@ -190,6 +191,41 @@ func TestDecisionsListUsesLocalControlAPI(t *testing.T) {
 	}
 }
 
+func TestFirewallCommandsUseLocalControlAPI(t *testing.T) {
+	t.Parallel()
+	socketPath := filepath.Join(t.TempDir(), "daemon.sock")
+	server, err := control.NewServer(socketPath, cliStubService{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve() }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if shutdownErr := server.Shutdown(ctx); shutdownErr != nil {
+			t.Errorf("Shutdown() returned %v", shutdownErr)
+		}
+		if serveErr := <-done; serveErr != nil {
+			t.Errorf("Serve() returned %v", serveErr)
+		}
+	})
+	var stdout bytes.Buffer
+	if err := Run(context.Background(), []string{"firewall", "status", "--socket", socketPath}, &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("firewall status returned %v", err)
+	}
+	if !strings.Contains(stdout.String(), "MUTATION ALLOWED  false") {
+		t.Fatalf("firewall status output = %q", stdout.String())
+	}
+	stdout.Reset()
+	if err := Run(context.Background(), []string{"firewall", "plan", "--socket", socketPath}, &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("firewall plan returned %v", err)
+	}
+	if !strings.Contains(stdout.String(), "DRY RUN") || !strings.Contains(stdout.String(), "RULE") || !strings.Contains(stdout.String(), "PREFLIGHT") {
+		t.Fatalf("firewall plan output = %q", stdout.String())
+	}
+}
+
 type cliStubService struct{}
 
 func (cliStubService) Status(context.Context) (app.Status, error)          { return app.Status{}, nil }
@@ -205,6 +241,13 @@ func (cliStubService) Decisions(context.Context, app.DecisionFilter) ([]app.Deci
 }
 func (cliStubService) Diagnostics(context.Context) (app.Diagnostics, error) {
 	return app.Diagnostics{}, nil
+}
+func (cliStubService) FirewallStatus(context.Context) firewall.Status {
+	return firewall.DisabledStatus()
+}
+func (cliStubService) FirewallPlan(context.Context) firewall.PlanResult {
+	plan, _ := firewall.NewPlan(firewall.PlanInput{TableName: firewall.DedicatedTableName, ChainName: "input", Integration: firewall.IntegrationManualJump, IPv4SetName: "blocked_v4", IPv6SetName: "blocked_v6", DefaultTimeout: time.Minute, MaximumElements: 1})
+	return firewall.PlanResult{Plan: plan, Preflight: firewall.DisabledStatus()}
 }
 
 func TestLocalDoctorChecksUnreadableSourceAsDegraded(t *testing.T) {

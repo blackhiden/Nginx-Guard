@@ -12,7 +12,10 @@ function apiResponse(path: string): Response {
           firewall: "not_configured",
         },
         queue: { depth: 0, capacity: 4096, dropped: 0 },
-        enforcement: { state: "unavailable", reason: "No firewall adapter." },
+        enforcement: {
+          state: "unavailable",
+          reason: "M3 permits inspection and dry-run planning only.",
+        },
       },
     },
     "/api/v1/sources": { sources: [] },

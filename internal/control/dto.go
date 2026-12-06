@@ -3,6 +3,8 @@ package control
 
 import "github.com/nginx-guard/nginx-guard/internal/app"
 
+import "github.com/nginx-guard/nginx-guard/internal/firewall"
+
 const (
 	// APIVersion identifies the local control API contract.
 	APIVersion    = "v1"
@@ -12,6 +14,7 @@ const (
 	policyPath    = "/v1/policy"
 	decisionsPath = "/v1/decisions"
 	doctorPath    = "/v1/diagnostics"
+	firewallPath  = "/v1/firewall"
 )
 
 // ErrorResponse is a stable, non-sensitive local API error payload.
@@ -48,4 +51,14 @@ type DecisionsResponse struct {
 // DiagnosticsResponse returns daemon diagnostics through the local API.
 type DiagnosticsResponse struct {
 	Diagnostics app.Diagnostics `json:"diagnostics"`
+}
+
+// FirewallStatusResponse returns read-only nftables inspection through the local API.
+type FirewallStatusResponse struct {
+	Firewall firewall.Status `json:"firewall"`
+}
+
+// FirewallPlanResponse returns the typed dry-run firewall plan and its preflight result.
+type FirewallPlanResponse struct {
+	Result firewall.PlanResult `json:"result"`
 }

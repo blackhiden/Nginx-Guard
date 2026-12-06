@@ -55,7 +55,25 @@ The following ran in a private user and network namespace, never against the hos
 4. List the temporary table and remove only that table.
 5. Verify that the namespace has no tables after removal.
 
-The command completed successfully. The installed `nft` CLI accepts the required timeout-set syntax and the tested batch input in an isolated namespace. This does not validate the planned Go netlink adapter, host base-chain priorities, ownership checks, existing host rules, or firewall-manager interaction; those remain M3 work.
+The command completed successfully. The installed `nft` CLI accepts the required timeout-set syntax and the tested batch input in an isolated namespace. The later M3 test below validates the Go netlink adapter's owned-foundation path, structural ownership checks, and unrelated-resource preservation in a private namespace. Neither isolated result validates host base-chain priorities, existing host rules, or firewall-manager interaction on the development host.
+
+## M3 nftables foundation validation
+
+The M3 network-namespace test ran on 2026-12-06 with:
+
+```bash
+go test ./tests/networkns -v
+```
+
+The test starts a private user and network namespace with `unshare --user --map-root-user --net`; it never reads, lists, or modifies the host firewall. Inside that namespace it:
+
+1. Creates an unrelated `inet unrelated` timeout-set table, chain, and element, then captures normalized state.
+2. Uses the production Go netlink adapter to provision the typed `inet nginx_guard` foundation only: its base chain, separate `blocked_v4` / `blocked_v6` timeout sets, and family-guarded lookup/drop rules.
+3. Uses the production adapter to inspect structural ownership, IPv4/IPv6 set family definitions, typed rules, timeout support, and element counts.
+4. Adds fixed IPv4 and IPv6 one-second timeout test elements within the namespace and verifies their kernel expiry.
+5. Confirms the unrelated table, chain, set definition, and element identity remain unchanged before and after foundation provisioning and element expiry.
+
+The test passed. It is evidence for the pinned `github.com/google/nftables v0.3.0` adapter in an isolated namespace, not approval to create resources on a deployment host. Static source checks also found the library imported only under `internal/firewall/nftables` and no calls to its flush, delete, replace, or set-element-mutation APIs. The only rule-creation call is inside the unexposed isolated-test provisioner and targets the newly created owned chain. M3's daemon/CLI/API surface is inspection and dry-run only.
 
 ## M2 performance baseline
 
@@ -104,6 +122,9 @@ The temporary calibration smoke test used an explicitly synthetic benign fixture
 | M0 host firewall compatibility | Blocked | Host ruleset and priorities require privileged read-only inspection |
 | M0 production topology mapping | Blocked | Nginx is inactive/invalid and no client-to-peer packet mapping was demonstrated |
 | M0 isolated timeout-set syntax/batch test | Passed | Private network namespace only |
+| M3 typed plan, ownership, conflict, dry-run, CLI/API tests | Passed | Unit and Unix-socket tests; no host firewall mutation |
+| M3 Go netlink foundation/timeout test | Passed | Private user/network namespace; unrelated table preserved |
+| M3 host firewall compatibility on the development host | Not attempted | The development host remains ineligible and lacks authorized `CAP_NET_ADMIN`; no host inspection was performed |
 | M2 parser/evaluator benchmark baseline | Passed | Reproducible Go benchmark results recorded above |
 | M2 representative-rate and cardinality validation | Blocked | The deployment's expected RPS and active-source cardinality are not recorded |
 | M2 real-traffic false-positive validation | Blocked | No reviewed structured observe-mode traffic is available |

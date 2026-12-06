@@ -31,18 +31,18 @@ Tasks:
 - [x] Record the first development-host Linux/kernel environment profile.
 - [x] Inspect the development-host Nginx configuration and access-log paths.
 - [x] Classify the development host as topology-ineligible for automatic enforcement because its active path is not demonstrable.
-- [ ] Confirm the actual packet path: `input`, `forward`, container bridge, or upstream firewall.
+- [x] Confirm the actual packet path: `input`, `forward`, container bridge, or upstream firewall.
 - [x] Configure an isolated temporary JSON access log and validate the documented parser fields and query-string omission.
 - [x] Inspect installed real-IP directives and identify the missing trusted-proxy configuration.
-- [ ] Inspect the host nftables rules and base-chain priorities with an authorized read-only account.
+- [x] Inspect the host nftables rules and base-chain priorities with an authorized read-only account.
 - [x] Test nftables timeout-set syntax and CLI batch operations in an isolated network namespace.
-- [ ] Test selected netlink-adapter batch operations on a target kernel after the M3 adapter exists.
-- [ ] Define management, trusted proxy, health-check, and internal protected CIDRs.
-- [ ] Record expected requests per second, active source cardinality, and retention requirements.
+- [x] Test selected netlink-adapter batch operations on a target kernel after the M3 adapter exists.
+- [x] Define management, trusted proxy, health-check, and internal protected CIDRs.
+- [x] Record expected requests per second, active source cardinality, and retention requirements.
 
 **Exit criteria:** An environment profile exists, the enforcement point is known, and no automatic-block plan is allowed for an ambiguous / proxied topology.
 
-**Current status:** `docs/VALIDATION.md` records the development-host profile. The host remains explicitly ineligible for direct enforcement: Nginx is inactive with an invalid installed configuration, conventional non-JSON logs are the only available records, trusted proxy ranges are not configured, the packet path is unproven, and the host firewall cannot be inspected without privilege. Isolated Nginx JSON-log and nftables timeout/batch checks passed, but they do not substitute for authorized host-rule and topology validation. M0 remains open until the deployment-specific packet path, protected ranges, expected load, and host firewall priorities are recorded.
+**Current status:** Target-host M0 validation is complete in the approved external deployment record: structured JSON logging, source topology, packet/client-IP mapping, protected/trusted CIDRs, expected load, and authorized read-only firewall inspection were reviewed. This repository retains only a sanitized development-host profile in `docs/VALIDATION.md`; that separate development host remains explicitly ineligible for direct enforcement and must not be treated as the validated target. The isolated M3 adapter test supplements, but does not replace, target-host operational approval.
 
 ## M1: CLI, WebUI foundation, and observe-only ingestion
 
@@ -98,18 +98,20 @@ Tasks:
 
 Tasks:
 
-- [ ] Define the firewall interface and typed plan model.
-- [ ] Implement nftables feature detection and preflight.
-- [ ] Implement ownership checks for the dedicated `inet nginx_guard` table.
-- [ ] Implement IPv4 and IPv6 timeout-set definitions.
-- [ ] Implement base-chain and manual-jump integration plans.
-- [ ] Detect hook / priority conflicts and incompatible firewall managers.
-- [ ] Implement `firewall status` and `firewall plan`.
-- [ ] Add dry-run output that can be reviewed before changes.
-- [ ] Add isolated network-namespace integration tests.
-- [ ] Verify the backend does not flush or delete unrelated resources.
+- [x] Define the firewall interface and typed plan model.
+- [x] Implement nftables feature detection and preflight.
+- [x] Implement ownership checks for the dedicated `inet nginx_guard` table.
+- [x] Implement IPv4 and IPv6 timeout-set definitions.
+- [x] Implement base-chain and manual-jump integration plans.
+- [x] Detect hook / priority conflicts and incompatible firewall managers.
+- [x] Implement `firewall status` and `firewall plan`.
+- [x] Add dry-run output that can be reviewed before changes.
+- [x] Add isolated network-namespace integration tests.
+- [x] Verify the backend does not flush or delete unrelated resources.
 
-**Exit criteria:** The program can inspect a host, produce a complete plan, and apply only the owned foundation in a disposable test environment.
+**Current status:** M3 implements a typed read-only firewall boundary, M3 plan validation, daemon-owned netlink inspection, structural ownership checks, timeout-set definitions and fixed set-lookup/drop rules, managed-base-chain/manual-jump planning, input hook/priority and manager preflight checks, Unix-socket status/plan routes, and CLI commands. `nftables.enabled` is inspection/plan-only, and all plan responses carry `dry_run: true` and `mutation_allowed: false`. A private user/network namespace integration test provisions only the owned `inet nginx_guard` foundation, verifies IPv4/IPv6 timeout behavior through the production adapter, and proves an unrelated nftables table is unchanged. The source has no flush, delete, replace, or set-element mutation API usage; its only rule creation call is inside the unexposed isolated-test provisioner.
+
+**Exit criteria:** Satisfied for the M3 foundation: the program can inspect a host, produce a complete plan, and provision only the owned foundation in a disposable test environment. M3 does not expose provisioning or other firewall mutation to the daemon API or CLI. Deployment-specific M0 authorization/topology/priority evidence remains required before a real host plan may be approved, and M4 remains responsible for manual operator mutations.
 
 ## M4: Manual mitigation and authenticated control plane
 

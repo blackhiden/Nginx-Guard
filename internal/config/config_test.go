@@ -154,3 +154,38 @@ func TestParseRejectsNonLoopbackMetricsListener(t *testing.T) {
 		t.Fatalf("Parse() error = %v, want loopback error", err)
 	}
 }
+
+func TestParseRestrictsM3FoundationTableAndIntegration(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "unowned table",
+			input: strings.Replace(validConfiguration, "  table: nginx_guard", "  table: filter", 1),
+			want:  "nftables.table",
+		},
+		{
+			name:  "manual jump duplicate sets",
+			input: strings.Replace(strings.Replace(validConfiguration, "  integration: managed_base_chain", "  integration: manual_jump", 1), "  ipv6_set: blocked_v6", "  ipv6_set: blocked_v4", 1),
+			want:  "must differ",
+		},
+		{
+			name:  "managed base wrong hook",
+			input: strings.Replace(validConfiguration, "  hook: input", "  hook: forward", 1),
+			want:  "requires nftables.hook input",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(test.input))
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Parse() error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}

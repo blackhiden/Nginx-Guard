@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nginx-guard/nginx-guard/internal/app"
+	"github.com/nginx-guard/nginx-guard/internal/firewall"
 )
 
 // ReadService defines the read-only application services used by this foundation.
@@ -25,6 +26,8 @@ type ReadService interface {
 	PolicyStatus(context.Context) (app.PolicyStatus, error)
 	Decisions(context.Context, app.DecisionFilter) ([]app.DecisionSummary, error)
 	Diagnostics(context.Context) (app.Diagnostics, error)
+	FirewallStatus(context.Context) firewall.Status
+	FirewallPlan(context.Context) firewall.PlanResult
 }
 
 // Server serves the versioned daemon control API on a Unix domain socket.
@@ -112,6 +115,12 @@ func newHandler(service ReadService) http.Handler {
 	mux.HandleFunc(doctorPath, getOnly(func(request *http.Request) (any, error) {
 		diagnostics, err := service.Diagnostics(request.Context())
 		return DiagnosticsResponse{Diagnostics: diagnostics}, err
+	}))
+	mux.HandleFunc(firewallPath+"/status", getOnly(func(request *http.Request) (any, error) {
+		return FirewallStatusResponse{Firewall: service.FirewallStatus(request.Context())}, nil
+	}))
+	mux.HandleFunc(firewallPath+"/plan", getOnly(func(request *http.Request) (any, error) {
+		return FirewallPlanResponse{Result: service.FirewallPlan(request.Context())}, nil
 	}))
 	return mux
 }

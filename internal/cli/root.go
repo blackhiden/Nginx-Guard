@@ -20,6 +20,7 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/config"
 	"github.com/nginx-guard/nginx-guard/internal/control"
 	"github.com/nginx-guard/nginx-guard/internal/event"
+	"github.com/nginx-guard/nginx-guard/internal/firewall"
 	"github.com/nginx-guard/nginx-guard/internal/policy"
 	nginxsource "github.com/nginx-guard/nginx-guard/internal/source/nginx"
 )
@@ -53,6 +54,8 @@ func Run(ctx context.Context, arguments []string, stdout, stderr io.Writer) erro
 		return runPolicy(ctx, arguments[1:], stdout)
 	case "decisions":
 		return runDecisions(ctx, arguments[1:], stdout)
+	case "firewall":
+		return runFirewall(ctx, arguments[1:], stdout)
 	case "help", "--help", "-h":
 		printUsage(stdout)
 		return nil
@@ -60,6 +63,73 @@ func Run(ctx context.Context, arguments []string, stdout, stderr io.Writer) erro
 		printUsage(stderr)
 		return fmt.Errorf("unknown command %q", arguments[0])
 	}
+}
+
+func runFirewall(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: nginx-guard firewall status|plan [--socket PATH] [--output text|json]")
+	}
+	switch arguments[0] {
+	case "status":
+		return printFirewallStatus(ctx, arguments[1:], stdout)
+	case "plan":
+		return printFirewallPlan(ctx, arguments[1:], stdout)
+	default:
+		return errors.New("usage: nginx-guard firewall status|plan [--socket PATH] [--output text|json]")
+	}
+}
+
+func printFirewallStatus(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("firewall status", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.FirewallStatus(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printFirewallStatusText(writer, response.Firewall)
+	})
+}
+
+func printFirewallPlan(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("firewall plan", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.FirewallPlan(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		fmt.Fprintf(writer, "DRY RUN\t%t\nMUTATION ALLOWED\t%t\nTABLE\t%s %s\nINTEGRATION\t%s\nCHAIN\t%s\n", response.Result.Plan.DryRun, response.Result.Plan.MutationAllowed, response.Result.Plan.Table.Family, response.Result.Plan.Table.Name, response.Result.Plan.Integration.Mode, response.Result.Plan.Integration.Chain)
+		if response.Result.Plan.Integration.Priority != nil {
+			fmt.Fprintf(writer, "HOOK\t%s\nPRIORITY\t%d\n", response.Result.Plan.Integration.Hook, *response.Result.Plan.Integration.Priority)
+		}
+		for _, set := range response.Result.Plan.Sets {
+			fmt.Fprintf(writer, "SET\t%s family=%s timeout=%dms maximum_elements=%d\n", set.Name, set.AddressFamily, set.DefaultTimeoutMS, set.MaximumElements)
+		}
+		for _, rule := range response.Result.Plan.Rules {
+			fmt.Fprintf(writer, "RULE\tsource_family=%s set=%s action=%s\n", rule.AddressFamily, rule.SetName, rule.Action)
+		}
+		fmt.Fprintln(writer, "PREFLIGHT")
+		printFirewallStatusText(writer, response.Result.Preflight)
+	})
 }
 
 func runPolicy(ctx context.Context, arguments []string, stdout io.Writer) error {
@@ -581,6 +651,35 @@ func printDiagnosticsText(writer io.Writer, diagnostics app.Diagnostics) {
 	output.Flush()
 }
 
+func printFirewallStatusText(writer io.Writer, status firewall.Status) {
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(output, "STATE\t%s\n", status.State)
+	fmt.Fprintf(output, "READ ONLY\t%t\n", status.ReadOnly)
+	fmt.Fprintf(output, "MUTATION ALLOWED\t%t\n", status.MutationAllowed)
+	fmt.Fprintf(output, "NETLINK\t%s\n", status.Features.Netlink)
+	fmt.Fprintf(output, "INET FAMILY\t%s\n", status.Features.INetFamily)
+	fmt.Fprintf(output, "TIMEOUT SETS\t%s\n", status.Features.TimeoutSets)
+	fmt.Fprintf(output, "TABLE\t%s\n", status.Table.Detail)
+	fmt.Fprintf(output, "OWNERSHIP\t%s\n", status.Table.Ownership)
+	for _, chain := range status.Table.Chains {
+		priority := ""
+		if chain.Priority != nil {
+			priority = fmt.Sprintf("%d", *chain.Priority)
+		}
+		fmt.Fprintf(output, "CHAIN\t%s base=%t hook=%s priority=%s type=%s\n", chain.Name, chain.Base, chain.Hook, priority, chain.Type)
+		for _, rule := range chain.Rules {
+			fmt.Fprintf(output, "RULE\tsource_family=%s set=%s action=%s\n", rule.AddressFamily, rule.SetName, rule.Action)
+		}
+	}
+	for _, set := range status.Table.Sets {
+		fmt.Fprintf(output, "SET\t%s family=%s timeout=%t default_timeout=%dms elements=%d\n", set.Name, set.AddressFamily, set.HasTimeout, set.DefaultTimeoutMS, set.ElementCount)
+	}
+	for _, conflict := range status.Conflicts {
+		fmt.Fprintf(output, "CONFLICT\t%s severity=%s detail=%s\n", conflict.Code, conflict.Severity, conflict.Detail)
+	}
+	output.Flush()
+}
+
 func printSourcesText(writer io.Writer, sources []app.SourceStatus) {
 	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(output, "ID\tSTATE\tEVENTS\tINVALID\tDROPPED\tREAD ERRORS\tROTATIONS\tDEFAULT VHOST")
@@ -678,6 +777,8 @@ func printUsage(writer io.Writer) {
   nginx-guard policy test --file POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
   nginx-guard policy calibrate --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--traffic-classification benign|mixed|unknown] [--output text|json]
   nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action ACTION] [--limit N] [--output text|json]
+  nginx-guard firewall status [--socket PATH] [--output text|json]
+  nginx-guard firewall plan [--socket PATH] [--output text|json]
 `)+"\n")
 }
 

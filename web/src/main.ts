@@ -363,7 +363,7 @@ function systemView(): string {
       <div>
         <p class="eyebrow">DIAGNOSTICS</p>
         <h1 id="system-title">Current safety posture.</h1>
-        <p class="lede">Checks are read-only. Firewall preflight and host integration remain deliberately deferred to M3.</p>
+        <p class="lede">Checks are read-only. Firewall inspection and dry-run planning are available through the daemon; browser forwarding remains deferred.</p>
       </div>
       <button class="primary-button" type="button" data-action="load-api">Attempt local API</button>
     </section>

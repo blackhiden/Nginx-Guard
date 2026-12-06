@@ -1,6 +1,6 @@
 # nginx-guard Code Graph
 
-**Status:** M2 detection and read-only-view implementation plus proposed later map
+**Status:** M3 firewall inspection and dry-run planning implementation plus proposed later map
 **Language:** Go  
 **Layout:** Daemon, CLI, and unprivileged WebUI process with explicit boundaries; avoid premature microservices  
 **Audience:** Developers and coding agents navigating the repository
@@ -25,6 +25,8 @@ nginx-guard/
 │   ├── control/                      # Read-only v1 Unix-socket JSON API and client
 │   ├── detect/                       # Pure request/status/path/method/connection signals
 │   ├── event/                        # Canonical event type, address normalization, bounded buffer
+│   ├── firewall/                     # Typed firewall plans, preflight, ownership and status contracts
+│   │   └── nftables/                 # Read-only netlink adapter; only nftables-library import site
 │   ├── logging/                      # Structured JSON logging
 │   ├── pipeline/                     # Bounded nonblocking raw-record queue
 │   ├── policy/                       # Strict policy YAML, evaluator, decision buffer, replay
@@ -40,7 +42,9 @@ nginx-guard/
 └── Makefile
 ```
 
-M2 implements a polling Nginx file tailer, strict parser, parser-only JSONL replay, bounded raw-record pipeline, bounded in-memory aggregation, pure detection, strict YAML policy validation, deterministic policy replay, aggregate policy calibration, and fixed-capacity recent decisions. The database migration establishes the later durable schema, but M2 adds no repository methods or domain-table writes; user/session flows remain M4. `policy calibrate` aggregates action/reason counts and an input fingerprint without retaining individual decisions or raw input. The read-only local API exposes `GET /v1/status`, `GET /v1/sources`, `GET /v1/events`, `GET /v1/policy`, `GET /v1/decisions`, and `GET /v1/diagnostics`; it accepts no firewall expressions, shell text, or mutations.
+M2 implements a polling Nginx file tailer, strict parser, parser-only JSONL replay, bounded raw-record pipeline, bounded in-memory aggregation, pure detection, strict YAML policy validation, deterministic policy replay, aggregate policy calibration, and fixed-capacity recent decisions. The database migration establishes the later durable schema, but M2 adds no repository methods or domain-table writes; user/session flows remain M4. `policy calibrate` aggregates action/reason counts and an input fingerprint without retaining individual decisions or raw input.
+
+M3 adds `internal/firewall`, which owns typed dry-run plans, IPv4/IPv6 timeout-set and family-guarded lookup/drop-rule definitions, structural ownership classification, and preflight conflict logic. `internal/firewall/nftables` is the only library-import site and issues only netlink inspection requests during normal daemon operation. The read-only local API additionally exposes `GET /v1/firewall/status` and `GET /v1/firewall/plan`; it accepts no firewall expressions, shell text, or mutations. A network-namespace integration test exercises an internal, unexposed foundation provisioner against the owned table only and proves that an unrelated table, chain, and set remain unchanged.
 
 ### Planned layout
 
@@ -99,14 +103,11 @@ nginx-guard/
 │   │   ├── duration.go              # Duration caps and escalation
 │   │   └── reconcile.go             # Desired-state reconciliation
 │   ├── firewall/
-│   │   ├── firewall.go              # Firewall interface and shared types
-│   │   ├── plan.go                  # Typed firewall plan
+│   │   ├── firewall.go              # Read-only inspection and internal provisioner interfaces
+│   │   ├── plan.go                  # Typed M3 dry-run plan and set definitions
+│   │   ├── status.go                # Ownership and preflight conflict model
 │   │   └── nftables/
-│   │       ├── backend.go            # Netlink adapter
-│   │       ├── resources.go          # Table / chain / set definitions
-│   │       ├── sets.go               # Set element operations
-│   │       ├── inspect.go            # Managed state inspection
-│   │       └── ownership.go          # Ownership verification
+│   │       └── backend.go            # Netlink inspection and isolated-test provisioner
 │   ├── store/
 │   │   └── sqlite/
 │   │       ├── db.go                 # Connection and pragmas
@@ -240,12 +241,8 @@ type EventSource interface {
 ```go
 package firewall
 
-type Firewall interface {
-    Ensure(ctx context.Context, plan Plan) error
-    AddElements(ctx context.Context, elements []BlockElement) error
-    RemoveElements(ctx context.Context, elements []BlockElement) error
-    ListElements(ctx context.Context) ([]BlockElement, error)
-    Inspect(ctx context.Context) (Status, error)
+type Inspector interface {
+    Inspect(ctx context.Context, plan Plan) (Status, error)
 }
 ```
 
@@ -353,7 +350,7 @@ This is the only application domain service that turns a decision into a desired
 
 ### `firewall`
 
-Represent intended changes as typed plans. The nftables adapter translates those plans into netlink operations. No other package should construct nftables expressions, set data types, chain priorities, or raw netlink messages.
+Represent intended changes as typed plans. In M3, the nftables adapter translates plans only into read-only netlink inspection and an internal isolated-test foundation provisioner. No other package should construct nftables expressions, set data types, chain priorities, or raw netlink messages. The CLI/API have no mutation contract.
 
 ### `store`
 

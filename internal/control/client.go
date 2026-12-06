@@ -93,6 +93,18 @@ func (client *Client) Diagnostics(ctx context.Context) (DiagnosticsResponse, err
 	return response, client.get(ctx, doctorPath, &response)
 }
 
+// FirewallStatus retrieves read-only firewall inspection results.
+func (client *Client) FirewallStatus(ctx context.Context) (FirewallStatusResponse, error) {
+	var response FirewallStatusResponse
+	return response, client.get(ctx, firewallPath+"/status", &response)
+}
+
+// FirewallPlan retrieves the typed dry-run firewall plan and its preflight result.
+func (client *Client) FirewallPlan(ctx context.Context) (FirewallPlanResponse, error) {
+	var response FirewallPlanResponse
+	return response, client.get(ctx, firewallPath+"/plan", &response)
+}
+
 func (client *Client) get(ctx context.Context, path string, destination any) error {
 	parsedPath, err := url.Parse(path)
 	if err != nil {

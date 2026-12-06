@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"path/filepath"
 	"time"
+
+	"github.com/nginx-guard/nginx-guard/internal/firewall"
 )
 
 const (
@@ -196,8 +198,17 @@ func validateNFTables(nftables NFTablesConfig) error {
 	if nftables.Table == "" || nftables.Chain == "" || nftables.Hook == "" || nftables.IPv4Set == "" || nftables.IPv6Set == "" {
 		validationErrors = append(validationErrors, errors.New("nftables table, chain, hook, ipv4_set, and ipv6_set are required"))
 	}
+	if nftables.Table != firewall.DedicatedTableName {
+		validationErrors = append(validationErrors, fmt.Errorf("nftables.table must be %q", firewall.DedicatedTableName))
+	}
+	if nftables.IPv4Set == nftables.IPv6Set {
+		validationErrors = append(validationErrors, errors.New("nftables.ipv4_set and nftables.ipv6_set must differ"))
+	}
 	if !oneOf(nftables.Integration, "managed_base_chain", "manual_jump") {
 		validationErrors = append(validationErrors, fmt.Errorf("nftables.integration %q is unsupported", nftables.Integration))
+	}
+	if nftables.Integration == string(firewall.IntegrationManagedBaseChain) && nftables.Hook != string(firewall.HookInput) {
+		validationErrors = append(validationErrors, errors.New("managed_base_chain integration requires nftables.hook input"))
 	}
 	if nftables.Priority < -1000 || nftables.Priority > 1000 {
 		validationErrors = append(validationErrors, errors.New("nftables.priority must be between -1000 and 1000"))
