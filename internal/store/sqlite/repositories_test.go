@@ -1,0 +1,187 @@
+package sqlite
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/nginx-guard/nginx-guard/internal/store"
+)
+
+func TestRepositoriesPersistBanStateAndAuditAtomically(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	database, err := Open(context, filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repositories := NewRepositories(database)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	ban := store.Ban{
+		ID:         "ban-1",
+		Family:     4,
+		CIDR:       "203.0.113.8/32",
+		Origin:     store.BanOriginManual,
+		ReasonCode: "manual_operator_request",
+		ReasonText: "validated incident response",
+		CreatedBy:  "local:1000",
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(time.Hour),
+		UpdatedAt:  now,
+	}
+	if err := repositories.Bans.CreatePending(context, ban, audit("audit-pending", now, "block.create.pending", ban.ID)); err != nil {
+		t.Fatalf("CreatePending() returned an error: %v", err)
+	}
+	if err := repositories.Bans.CreatePending(context, ban, audit("audit-duplicate", now, "block.create.pending", ban.ID)); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate CreatePending() error = %v, want conflict", err)
+	}
+	if err := repositories.Bans.MarkActive(context, ban.ID, now.Add(time.Second), audit("audit-active", now, "block.create.active", ban.ID)); err != nil {
+		t.Fatalf("MarkActive() returned an error: %v", err)
+	}
+	current, err := repositories.Bans.FindCurrent(context, ban.Family, ban.CIDR)
+	if err != nil {
+		t.Fatalf("FindCurrent() returned an error: %v", err)
+	}
+	if current.State != store.BanStateActive || current.AppliedAt.IsZero() {
+		t.Fatalf("current ban = %#v, want active with application time", current)
+	}
+	if err := repositories.Bans.MarkRevoked(context, ban.ID, now.Add(2*time.Second), audit("audit-revoked", now, "block.remove.revoked", ban.ID)); err != nil {
+		t.Fatalf("MarkRevoked() returned an error: %v", err)
+	}
+	if _, err := repositories.Bans.FindCurrent(context, ban.Family, ban.CIDR); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("FindCurrent() after revoke error = %v, want not found", err)
+	}
+
+	var auditCount int
+	if err := database.QueryRow("SELECT COUNT(*) FROM audit_log WHERE target_id = ?", ban.ID).Scan(&auditCount); err != nil {
+		t.Fatalf("count ban audits: %v", err)
+	}
+	if auditCount != 3 {
+		t.Fatalf("ban audit count = %d, want 3", auditCount)
+	}
+}
+
+func TestBanRepositoryEnforcesActiveLimitWithPendingInsertAtomically(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	database, err := Open(context, filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repositories := NewRepositories(database)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	first := store.Ban{ID: "ban-first", Family: 4, CIDR: "203.0.113.8/32", Origin: store.BanOriginManual, ReasonCode: "manual_operator_request", ReasonText: "incident", CreatedBy: "local:1000", CreatedAt: now, ExpiresAt: now.Add(time.Hour), UpdatedAt: now}
+	if err := repositories.Bans.CreatePendingWithinLimit(context, first, 1, audit("audit-first", now, "block.create.pending", first.ID)); err != nil {
+		t.Fatalf("CreatePendingWithinLimit(first) returned an error: %v", err)
+	}
+	second := first
+	second.ID = "ban-second"
+	second.CIDR = "203.0.113.9/32"
+	if err := repositories.Bans.CreatePendingWithinLimit(context, second, 1, audit("audit-second", now, "block.create.pending", second.ID)); !errors.Is(err, store.ErrCapacity) {
+		t.Fatalf("CreatePendingWithinLimit(second) error = %v, want capacity", err)
+	}
+	var bans, audits int
+	if err := database.QueryRow("SELECT COUNT(*) FROM ban_entries").Scan(&bans); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.QueryRow("SELECT COUNT(*) FROM audit_log").Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if bans != 1 || audits != 1 {
+		t.Fatalf("rows after capacity rejection: bans=%d audits=%d, want one each", bans, audits)
+	}
+}
+
+func TestRepositoriesPersistAllowlistsAndSessionsWithoutPlainTokens(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	database, err := Open(context, filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repositories := NewRepositories(database)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	user := store.User{ID: "user-1", Username: "operator", PasswordHash: "$argon2id$encoded-hash", Role: store.RoleOperator, Enabled: true, CreatedAt: now, UpdatedAt: now}
+	if err := repositories.Users.Create(context, user, audit("audit-user", now, "user.create", user.ID)); err != nil {
+		t.Fatalf("Users.Create() returned an error: %v", err)
+	}
+	session := store.Session{ID: "session-1", UserID: user.ID, TokenHash: "session-token-sha256", CSRFHash: "csrf-token-sha256", CreatedAt: now, LastSeenAt: now, ExpiresAt: now.Add(time.Hour)}
+	if err := repositories.Sessions.Create(context, session, audit("audit-login", now, "auth.login.success", user.ID)); err != nil {
+		t.Fatalf("Sessions.Create() returned an error: %v", err)
+	}
+	identity, err := repositories.Sessions.FindActiveByTokenHash(context, session.TokenHash, now)
+	if err != nil {
+		t.Fatalf("FindActiveByTokenHash() returned an error: %v", err)
+	}
+	if identity.User.PasswordHash != user.PasswordHash || identity.Session.TokenHash != session.TokenHash || identity.Session.CSRFHash != session.CSRFHash {
+		t.Fatalf("session identity = %#v", identity)
+	}
+	var storedToken, storedCSRF string
+	if err := database.QueryRow("SELECT token_hash, csrf_hash FROM web_sessions WHERE id = ?", session.ID).Scan(&storedToken, &storedCSRF); err != nil {
+		t.Fatalf("read stored hashes: %v", err)
+	}
+	if storedToken != session.TokenHash || storedCSRF != session.CSRFHash || storedToken == "raw-session-token" || storedCSRF == "raw-csrf-token" {
+		t.Fatalf("stored session values = %q, %q", storedToken, storedCSRF)
+	}
+	if err := repositories.Users.DisableAndRevoke(context, user.ID, now.Add(time.Minute), audit("audit-disable", now, "user.disable", user.ID)); err != nil {
+		t.Fatalf("DisableAndRevoke() returned an error: %v", err)
+	}
+	if _, err := repositories.Sessions.FindActiveByTokenHash(context, session.TokenHash, now.Add(2*time.Minute)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("disabled session lookup error = %v, want not found", err)
+	}
+
+	allow := store.AllowEntry{ID: "allow-1", Family: 6, CIDR: "2001:db8::9/128", Reason: "verified monitor", CreatedBy: "local:1000", CreatedAt: now}
+	if err := repositories.Allows.Create(context, allow, audit("audit-allow", now, "allow.create", allow.ID)); err != nil {
+		t.Fatalf("Allows.Create() returned an error: %v", err)
+	}
+	entries, err := repositories.Allows.List(context)
+	if err != nil || len(entries) != 1 || entries[0].CIDR != allow.CIDR {
+		t.Fatalf("Allows.List() = %#v, %v", entries, err)
+	}
+	if err := repositories.Allows.Remove(context, allow.Family, allow.CIDR, audit("audit-allow-remove", now, "allow.remove", allow.ID)); err != nil {
+		t.Fatalf("Allows.Remove() returned an error: %v", err)
+	}
+}
+
+func TestPolicyDecisionAndFirewallAuthorizationRepositories(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	database, err := Open(context, filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repositories := NewRepositories(database)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	snapshot, err := repositories.Policies.Activate(context, store.PolicySnapshot{ID: "policy-1", Version: 1, ContentHash: "hash-1", DocumentJSON: `{"id":"policy"}`, LoadedAt: now})
+	if err != nil {
+		t.Fatalf("Policies.Activate() returned an error: %v", err)
+	}
+	if !snapshot.Active {
+		t.Fatalf("policy snapshot = %#v, want active", snapshot)
+	}
+	if err := repositories.Decisions.Create(context, store.DecisionEvent{ID: "decision-1", OccurredAt: now, SourceID: "nginx", ClientIP: "203.0.113.7", Family: 4, Action: "observe", ReasonCode: "test", ExplanationJSON: `{}`, PolicyVersionID: snapshot.ID, EnforcementResult: "not_attempted"}); err != nil {
+		t.Fatalf("Decisions.Create() returned an error: %v", err)
+	}
+	authorization := store.FirewallAuthorization{PlanFingerprint: "plan-sha256", TableFamily: "inet", TableName: "nginx_guard", AuthorizedBy: "local:1000", AuthorizedAt: now}
+	if err := repositories.Firewalls.Authorize(context, authorization, audit("audit-authorize", now, "firewall.authorize", authorization.PlanFingerprint)); err != nil {
+		t.Fatalf("Firewalls.Authorize() returned an error: %v", err)
+	}
+	authorized, err := repositories.Firewalls.IsAuthorized(context, authorization.PlanFingerprint)
+	if err != nil || !authorized {
+		t.Fatalf("IsAuthorized() = %t, %v", authorized, err)
+	}
+}
+
+func audit(id string, at time.Time, operation, targetID string) store.AuditRecord {
+	return store.AuditRecord{ID: id, OccurredAt: at, Actor: "local:1000", Operation: operation, TargetType: "test", TargetID: targetID}
+}

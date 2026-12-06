@@ -2,6 +2,50 @@ package app
 
 import "time"
 
+// Block is the transport-safe manual mitigation record returned to adapters.
+type Block struct {
+	ID         string     `json:"id"`
+	Family     int        `json:"family"`
+	Target     string     `json:"target"`
+	State      string     `json:"state"`
+	Origin     string     `json:"origin"`
+	ReasonCode string     `json:"reason_code"`
+	Reason     string     `json:"reason"`
+	CreatedBy  string     `json:"created_by"`
+	CreatedAt  time.Time  `json:"created_at"`
+	AppliedAt  *time.Time `json:"applied_at,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	SyncError  string     `json:"sync_error,omitempty"`
+}
+
+// BlockFilter constrains durable manual block history.
+type BlockFilter struct {
+	States []string
+	Limit  int
+}
+
+// AllowEntry is the transport-safe representation of one address exemption.
+type AllowEntry struct {
+	ID        string    `json:"id"`
+	Family    int       `json:"family"`
+	Target    string    `json:"target"`
+	Reason    string    `json:"reason"`
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// User is a transport-safe local account summary that never contains a password hash.
+type User struct {
+	ID          string     `json:"id"`
+	Username    string     `json:"username"`
+	Role        string     `json:"role"`
+	Enabled     bool       `json:"enabled"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+	LastLoginAt *time.Time `json:"last_login_at,omitempty"`
+}
+
 // Status summarizes daemon state without exposing implementation internals.
 type Status struct {
 	Version     string            `json:"version"`

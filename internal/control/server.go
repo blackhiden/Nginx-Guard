@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,8 +16,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nginx-guard/nginx-guard/internal/app"
+	"github.com/nginx-guard/nginx-guard/internal/auth"
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
+	"github.com/nginx-guard/nginx-guard/internal/mitigation"
+	"github.com/nginx-guard/nginx-guard/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 // ReadService defines the read-only application services used by this foundation.
@@ -30,6 +37,41 @@ type ReadService interface {
 	FirewallPlan(context.Context) firewall.PlanResult
 }
 
+// MutationService defines daemon-owned application operations exposed through typed M4 routes.
+type MutationService interface {
+	BootstrapAdmin(context.Context, string, string, string, string) (app.User, error)
+	CreateUser(context.Context, string, string, string, string, string) (app.User, error)
+	Users(context.Context) ([]app.User, error)
+	DisableUser(context.Context, string, string, string) error
+	ResetUserPassword(context.Context, string, string, string, string) error
+	Login(context.Context, string, string, string, string, string) (auth.SessionCredentials, error)
+	BrowserPrincipal(context.Context, string) (auth.Principal, error)
+	ValidateBrowserCSRF(context.Context, string, string) error
+	Logout(context.Context, auth.Principal, string) error
+	AuthorizeFirewallPlan(context.Context, mitigation.Actor, string) (string, error)
+	ProvisionFirewallFoundation(context.Context, mitigation.Actor, string, string) error
+	EmergencyDisableFirewall(context.Context, mitigation.Actor, string) error
+	AddBlock(context.Context, mitigation.AddRequest) (app.Block, error)
+	RemoveBlock(context.Context, mitigation.RemoveRequest) (app.Block, error)
+	Blocks(context.Context, app.BlockFilter) ([]app.Block, error)
+	AddAllow(context.Context, mitigation.AllowRequest) (app.AllowEntry, error)
+	RemoveAllow(context.Context, mitigation.AllowRequest) error
+	Allows(context.Context) ([]app.AllowEntry, error)
+}
+
+// PeerPolicy restricts privileged local control to explicit Unix peer UIDs.
+type PeerPolicy struct {
+	ControlUIDs []int
+	WebUIDs     []int
+}
+
+type peer struct {
+	UID int
+	PID int
+}
+
+type peerContextKey struct{}
+
 // Server serves the versioned daemon control API on a Unix domain socket.
 type Server struct {
 	socketPath string
@@ -38,7 +80,7 @@ type Server struct {
 }
 
 // NewServer starts a read-only control server. The caller must call Shutdown.
-func NewServer(socketPath string, service ReadService) (*Server, error) {
+func NewServer(socketPath string, service ReadService, policies ...PeerPolicy) (*Server, error) {
 	if err := prepareSocketPath(socketPath); err != nil {
 		return nil, err
 	}
@@ -52,11 +94,22 @@ func NewServer(socketPath string, service ReadService) (*Server, error) {
 		return nil, fmt.Errorf("set control socket permissions: %w", err)
 	}
 
+	policy := PeerPolicy{}
+	if len(policies) > 0 {
+		policy = policies[0]
+	}
 	return &Server{
 		socketPath: socketPath,
 		listener:   listener,
 		httpServer: &http.Server{
-			Handler:           newHandler(service),
+			Handler: newHandler(service, policy),
+			ConnContext: func(ctx context.Context, connection net.Conn) context.Context {
+				value, err := peerForConnection(connection)
+				if err != nil {
+					return ctx
+				}
+				return context.WithValue(ctx, peerContextKey{}, value)
+			},
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       10 * time.Second,
 			WriteTimeout:      10 * time.Second,
@@ -82,7 +135,11 @@ func (server *Server) Shutdown(ctx context.Context) error {
 	return errors.Join(shutdownError, removeError)
 }
 
-func newHandler(service ReadService) http.Handler {
+func newHandler(service ReadService, policies ...PeerPolicy) http.Handler {
+	policy := PeerPolicy{}
+	if len(policies) > 0 {
+		policy = policies[0]
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(statusPath, getOnly(func(request *http.Request) (any, error) {
 		status, err := service.Status(request.Context())
@@ -120,8 +177,16 @@ func newHandler(service ReadService) http.Handler {
 		return FirewallStatusResponse{Firewall: service.FirewallStatus(request.Context())}, nil
 	}))
 	mux.HandleFunc(firewallPath+"/plan", getOnly(func(request *http.Request) (any, error) {
-		return FirewallPlanResponse{Result: service.FirewallPlan(request.Context())}, nil
+		result := service.FirewallPlan(request.Context())
+		fingerprint, err := result.Plan.Fingerprint()
+		if err != nil {
+			return nil, err
+		}
+		return FirewallPlanResponse{Result: result, PlanFingerprint: fingerprint}, nil
 	}))
+	if mutations, ok := service.(MutationService); ok {
+		registerMutationRoutes(mux, mutations, policy)
+	}
 	return mux
 }
 
@@ -171,6 +236,15 @@ type requestError struct {
 	err error
 }
 
+type apiError struct {
+	status int
+	code   string
+}
+
+func (errorValue *apiError) Error() string {
+	return errorValue.code
+}
+
 func (errorValue *requestError) Error() string {
 	return errorValue.err.Error()
 }
@@ -187,6 +261,11 @@ func getOnly(operation func(*http.Request) (any, error)) http.HandlerFunc {
 		}
 		response, err := operation(request)
 		if err != nil {
+			var APIError *apiError
+			if errors.As(err, &APIError) {
+				writeError(writer, APIError.status, APIError.code, stableMessage(APIError.code))
+				return
+			}
 			var invalidRequest *requestError
 			if errors.As(err, &invalidRequest) {
 				writeError(writer, http.StatusBadRequest, "invalid_request", "the request is not valid")
@@ -196,6 +275,525 @@ func getOnly(operation func(*http.Request) (any, error)) http.HandlerFunc {
 			return
 		}
 		writeJSON(writer, http.StatusOK, response)
+	}
+}
+
+func registerMutationRoutes(mux *http.ServeMux, service MutationService, policy PeerPolicy) {
+	mux.HandleFunc(blocksPath, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodGet:
+			if _, err := authorizeRead(request, service, policy); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			filter, err := parseBlockFilter(request)
+			if err == nil {
+				blocks, serviceErr := service.Blocks(request.Context(), filter)
+				if serviceErr != nil {
+					err = serviceErr
+				} else {
+					writeJSON(writer, http.StatusOK, BlocksResponse{Blocks: blocks})
+					return
+				}
+			}
+			writeOperationError(writer, err)
+		case http.MethodPost:
+			actor, err := authorizeMutation(request, service, policy, auth.PermissionManageBlocks)
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			var body BlockAddRequest
+			if err := decodeJSON(request, &body); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			block, err := service.AddBlock(request.Context(), mitigation.AddRequest{Target: body.Target, Duration: time.Duration(body.DurationMS) * time.Millisecond, Reason: body.Reason, Actor: actor, RequestID: requestID(request)})
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusCreated, BlockResponse{Block: block})
+		case http.MethodDelete:
+			actor, err := authorizeMutation(request, service, policy, auth.PermissionManageBlocks)
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			var body BlockRemoveRequest
+			if err := decodeJSON(request, &body); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			block, err := service.RemoveBlock(request.Context(), mitigation.RemoveRequest{Target: body.Target, Reason: body.Reason, Actor: actor, RequestID: requestID(request)})
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusOK, BlockResponse{Block: block})
+		default:
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+		}
+	})
+	mux.HandleFunc(allowsPath, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodGet:
+			if _, err := authorizeRead(request, service, policy); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			allows, err := service.Allows(request.Context())
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusOK, AllowsResponse{Allows: allows})
+		case http.MethodPost, http.MethodDelete:
+			actor, err := authorizeMutation(request, service, policy, auth.PermissionManageAllowlists)
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			var body AllowRequest
+			if err := decodeJSON(request, &body); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			requestValue := mitigation.AllowRequest{Target: body.Target, Reason: body.Reason, Actor: actor, RequestID: requestID(request)}
+			if request.Method == http.MethodPost {
+				entry, err := service.AddAllow(request.Context(), requestValue)
+				if err != nil {
+					writeOperationError(writer, err)
+					return
+				}
+				writeJSON(writer, http.StatusCreated, AllowResponse{Allow: entry})
+				return
+			}
+			if err := service.RemoveAllow(request.Context(), requestValue); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusNoContent, nil)
+		default:
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+		}
+	})
+	mux.HandleFunc(firewallPath+"/authorize", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		actor, err := authorizeMutation(request, service, policy, auth.PermissionAuthorizeFirewall)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		fingerprint, err := service.AuthorizeFirewallPlan(request.Context(), actor, requestID(request))
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, FirewallAuthorizationResponse{PlanFingerprint: fingerprint})
+	})
+	mux.HandleFunc(firewallPath+"/provision", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		actor, err := authorizeMutation(request, service, policy, auth.PermissionAuthorizeFirewall)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		var body FirewallProvisionRequest
+		if err := decodeJSON(request, &body); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		if err := service.ProvisionFirewallFoundation(request.Context(), actor, body.PlanFingerprint, requestID(request)); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusNoContent, nil)
+	})
+	mux.HandleFunc(firewallPath+"/emergency-disable", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		actor, err := authorizeMutation(request, service, policy, auth.PermissionAuthorizeFirewall)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		if err := service.EmergencyDisableFirewall(request.Context(), actor, requestID(request)); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusNoContent, nil)
+	})
+	registerUserRoutes(mux, service, policy)
+	registerAuthRoutes(mux, service, policy)
+}
+
+func registerUserRoutes(mux *http.ServeMux, service MutationService, policy PeerPolicy) {
+	mux.HandleFunc(usersPath+"/bootstrap", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		actor, err := authorizeDirectControlPeer(request, policy)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		var body UserBootstrapRequest
+		if err := decodeJSON(request, &body); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		user, err := service.BootstrapAdmin(request.Context(), body.Username, body.Password, actor.ID, requestID(request))
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusCreated, UserResponse{User: user})
+	})
+	mux.HandleFunc(usersPath, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodGet:
+			if _, err := authorizePermission(request, service, policy, auth.PermissionManageUsers, false); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			users, err := service.Users(request.Context())
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusOK, UsersResponse{Users: users})
+		case http.MethodPost:
+			actor, err := authorizeMutation(request, service, policy, auth.PermissionManageUsers)
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			var body UserCreateRequest
+			if err := decodeJSON(request, &body); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			user, err := service.CreateUser(request.Context(), body.Username, body.Password, body.Role, actor.ID, requestID(request))
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusCreated, UserResponse{User: user})
+		default:
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+		}
+	})
+	mux.HandleFunc(usersPath+"/", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		actor, err := authorizeMutation(request, service, policy, auth.PermissionManageUsers)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		userID, operation, err := parseUserOperation(request.URL.Path)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		switch operation {
+		case "disable":
+			if err := service.DisableUser(request.Context(), userID, actor.ID, requestID(request)); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusNoContent, nil)
+		case "password":
+			var body PasswordResetRequest
+			if err := decodeJSON(request, &body); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			if err := service.ResetUserPassword(request.Context(), userID, body.Password, actor.ID, requestID(request)); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusNoContent, nil)
+		}
+	})
+}
+
+func registerAuthRoutes(mux *http.ServeMux, service MutationService, policy PeerPolicy) {
+	mux.HandleFunc(authPath+"/login", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		if !isWebPeer(request, policy) {
+			writeError(writer, http.StatusForbidden, "forbidden", stableMessage("forbidden"))
+			return
+		}
+		var body LoginRequest
+		if err := decodeJSON(request, &body); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		credentials, err := service.Login(request.Context(), body.Username, body.Password, "", request.UserAgent(), requestID(request))
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, LoginResponse{Token: credentials.Token, CSRFToken: credentials.CSRFToken, ExpiresAt: credentials.ExpiresAt.Format(time.RFC3339), Principal: principalResponse(credentials.Principal)})
+	})
+	mux.HandleFunc(authPath+"/session", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		principal, err := browserPrincipal(request, service, policy)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, SessionResponse{Principal: principalResponse(principal)})
+	})
+	mux.HandleFunc(authPath+"/logout", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		principal, err := browserPrincipal(request, service, policy)
+		if err == nil {
+			err = service.ValidateBrowserCSRF(request.Context(), principal.SessionID, request.Header.Get(CSRFHeader))
+		}
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		if err := service.Logout(request.Context(), principal, requestID(request)); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusNoContent, nil)
+	})
+}
+
+func parseBlockFilter(request *http.Request) (app.BlockFilter, error) {
+	filter := app.BlockFilter{Limit: 100}
+	if value := request.URL.Query().Get("limit"); value != "" {
+		limit, err := strconv.Atoi(value)
+		if err != nil || limit < 1 || limit > 500 {
+			return app.BlockFilter{}, &requestError{err: errors.New("block limit must be between 1 and 500")}
+		}
+		filter.Limit = limit
+	}
+	for _, state := range request.URL.Query()["state"] {
+		if state != store.BanStatePending && state != store.BanStateActive && state != store.BanStateExpired && state != store.BanStateRevoked && state != store.BanStateFailed {
+			return app.BlockFilter{}, &requestError{err: errors.New("block state is invalid")}
+		}
+		filter.States = append(filter.States, state)
+	}
+	return filter, nil
+}
+
+func parseUserOperation(path string) (string, string, error) {
+	segments := strings.Split(strings.TrimPrefix(path, usersPath+"/"), "/")
+	if len(segments) != 2 || segments[0] == "" || (segments[1] != "disable" && segments[1] != "password") || len(segments[0]) > 128 || strings.ContainsAny(segments[0], "\r\n\x00") {
+		return "", "", &requestError{err: errors.New("user operation path is invalid")}
+	}
+	return segments[0], segments[1], nil
+}
+
+func authorizeRead(request *http.Request, service MutationService, policy PeerPolicy) (mitigation.Actor, error) {
+	peer, ok := request.Context().Value(peerContextKey{}).(peer)
+	if !ok {
+		return mitigation.Actor{}, &apiError{status: http.StatusForbidden, code: "peer_unauthorized"}
+	}
+	if containsUID(policy.ControlUIDs, peer.UID) {
+		return localActor(peer), nil
+	}
+	principal, err := browserPrincipal(request, service, policy)
+	if err != nil {
+		return mitigation.Actor{}, err
+	}
+	if err := auth.Authorize(principal, auth.PermissionRead); err != nil {
+		return mitigation.Actor{}, err
+	}
+	return browserActor(principal), nil
+}
+
+func authorizeMutation(request *http.Request, service MutationService, policy PeerPolicy, permission auth.Permission) (mitigation.Actor, error) {
+	return authorizePermission(request, service, policy, permission, true)
+}
+
+func authorizePermission(request *http.Request, service MutationService, policy PeerPolicy, permission auth.Permission, requireCSRF bool) (mitigation.Actor, error) {
+	peer, ok := request.Context().Value(peerContextKey{}).(peer)
+	if !ok {
+		return mitigation.Actor{}, &apiError{status: http.StatusForbidden, code: "peer_unauthorized"}
+	}
+	if containsUID(policy.ControlUIDs, peer.UID) {
+		return localActor(peer), nil
+	}
+	principal, err := browserPrincipal(request, service, policy)
+	if err != nil {
+		return mitigation.Actor{}, err
+	}
+	if requireCSRF {
+		if err := service.ValidateBrowserCSRF(request.Context(), principal.SessionID, request.Header.Get(CSRFHeader)); err != nil {
+			return mitigation.Actor{}, err
+		}
+	}
+	if err := auth.Authorize(principal, permission); err != nil {
+		return mitigation.Actor{}, err
+	}
+	return browserActor(principal), nil
+}
+
+func authorizeDirectControlPeer(request *http.Request, policy PeerPolicy) (mitigation.Actor, error) {
+	peer, ok := request.Context().Value(peerContextKey{}).(peer)
+	if !ok || !containsUID(policy.ControlUIDs, peer.UID) {
+		return mitigation.Actor{}, &apiError{status: http.StatusForbidden, code: "peer_unauthorized"}
+	}
+	return localActor(peer), nil
+}
+
+func browserPrincipal(request *http.Request, service MutationService, policy PeerPolicy) (auth.Principal, error) {
+	if !isWebPeer(request, policy) {
+		return auth.Principal{}, &apiError{status: http.StatusForbidden, code: "peer_unauthorized"}
+	}
+	principal, err := service.BrowserPrincipal(request.Context(), request.Header.Get(SessionHeader))
+	if err != nil {
+		return auth.Principal{}, err
+	}
+	return principal, nil
+}
+
+func isWebPeer(request *http.Request, policy PeerPolicy) bool {
+	peer, ok := request.Context().Value(peerContextKey{}).(peer)
+	return ok && containsUID(policy.WebUIDs, peer.UID)
+}
+
+func localActor(peer peer) mitigation.Actor {
+	uid := peer.UID
+	return mitigation.Actor{ID: fmt.Sprintf("local:%d", peer.UID), UID: &uid}
+}
+
+func browserActor(principal auth.Principal) mitigation.Actor {
+	return mitigation.Actor{ID: "user:" + principal.UserID, UserID: principal.UserID}
+}
+
+func containsUID(values []int, uid int) bool {
+	for _, value := range values {
+		if value == uid {
+			return true
+		}
+	}
+	return false
+}
+
+func peerForConnection(connection net.Conn) (peer, error) {
+	unixConnection, ok := connection.(*net.UnixConn)
+	if !ok {
+		return peer{}, errors.New("control connection is not a Unix socket")
+	}
+	raw, err := unixConnection.SyscallConn()
+	if err != nil {
+		return peer{}, err
+	}
+	var credentials *unix.Ucred
+	var controlErr error
+	if err := raw.Control(func(fileDescriptor uintptr) {
+		credentials, controlErr = unix.GetsockoptUcred(int(fileDescriptor), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return peer{}, err
+	}
+	if controlErr != nil || credentials == nil {
+		return peer{}, errors.New("read Unix peer credentials")
+	}
+	return peer{UID: int(credentials.Uid), PID: int(credentials.Pid)}, nil
+}
+
+func decodeJSON(request *http.Request, destination any) error {
+	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return &requestError{err: errors.New("content type must be application/json")}
+	}
+	decoder := json.NewDecoder(io.LimitReader(request.Body, (16<<10)+1))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		return &requestError{err: errors.New("request JSON is invalid")}
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return &requestError{err: errors.New("request must contain one JSON object")}
+	}
+	return nil
+}
+
+func requestID(request *http.Request) string {
+	value := request.Header.Get(RequestIDHeader)
+	if parsed, err := uuid.Parse(value); err == nil {
+		return parsed.String()
+	}
+	return uuid.NewString()
+}
+
+func writeOperationError(writer http.ResponseWriter, err error) {
+	var APIError *apiError
+	if errors.As(err, &APIError) {
+		writeError(writer, APIError.status, APIError.code, stableMessage(APIError.code))
+		return
+	}
+	var invalidRequest *requestError
+	if errors.As(err, &invalidRequest) {
+		writeError(writer, http.StatusBadRequest, "invalid_request", stableMessage("invalid_request"))
+		return
+	}
+	switch {
+	case errors.Is(err, auth.ErrInvalidCredentials):
+		writeError(writer, http.StatusUnauthorized, "invalid_credentials", stableMessage("invalid_credentials"))
+	case errors.Is(err, auth.ErrUnauthenticated):
+		writeError(writer, http.StatusUnauthorized, "unauthenticated", stableMessage("unauthenticated"))
+	case errors.Is(err, auth.ErrForbidden):
+		writeError(writer, http.StatusForbidden, "forbidden", stableMessage("forbidden"))
+	case errors.Is(err, auth.ErrInvalidCSRF):
+		writeError(writer, http.StatusForbidden, "csrf_invalid", stableMessage("csrf_invalid"))
+	case errors.Is(err, mitigation.ErrInvalidTarget), errors.Is(err, mitigation.ErrNonHostPrefix), errors.Is(err, mitigation.ErrDurationOutOfBounds), errors.Is(err, mitigation.ErrInvalidReason), errors.Is(err, auth.ErrInvalidUsername), errors.Is(err, auth.ErrInvalidPassword), errors.Is(err, auth.ErrInvalidRole):
+		writeError(writer, http.StatusBadRequest, "invalid_request", stableMessage("invalid_request"))
+	case errors.Is(err, mitigation.ErrProtectedTarget), errors.Is(err, mitigation.ErrAllowlistedTarget), errors.Is(err, mitigation.ErrNoDirectSource), errors.Is(err, mitigation.ErrPlanNotAuthorized), errors.Is(err, mitigation.ErrBlockCapacity), errors.Is(err, mitigation.ErrDuplicateBlock), errors.Is(err, auth.ErrBootstrapComplete), errors.Is(err, store.ErrConflict):
+		writeError(writer, http.StatusConflict, "conflict", stableMessage("conflict"))
+	case errors.Is(err, store.ErrNotFound):
+		writeError(writer, http.StatusNotFound, "not_found", stableMessage("not_found"))
+	default:
+		writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+	}
+}
+
+func stableMessage(code string) string {
+	switch code {
+	case "invalid_request":
+		return "the request is not valid"
+	case "invalid_credentials":
+		return "the supplied credentials are not accepted"
+	case "unauthenticated":
+		return "authentication is required"
+	case "csrf_invalid":
+		return "the request could not be validated"
+	case "forbidden", "peer_unauthorized":
+		return "the caller is not permitted for this operation"
+	case "conflict":
+		return "the requested state transition is not allowed"
+	case "not_found":
+		return "the requested record was not found"
+	default:
+		return "the daemon cannot complete this request"
 	}
 }
 

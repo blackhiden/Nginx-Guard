@@ -5,6 +5,10 @@ runtime:
   database: /var/lib/nginx-guard/guard.db
   log_level: info
   mode: observe
+  # Add only the local OS UIDs approved for direct privileged CLI operations.
+  control_uids: []
+  # Add only the UID used by the separate unprivileged nginx-guard-web process.
+  web_uids: []
 
 sources:
   - id: nginx-main

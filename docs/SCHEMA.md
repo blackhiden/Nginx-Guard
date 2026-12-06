@@ -33,9 +33,9 @@ The rolling counters used by detection live in memory. Do not persist every requ
 
 ### Foundation implementation status
 
-The foundation includes migration `0001_foundation`, which creates the tables, constraints, and indexes defined in the DDL proposal below. `nginx-guardd` is the only current binary that opens the database. It creates the database directory with mode `0750`, creates or restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, and verifies foreign-key enforcement before applying migrations transactionally.
+Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. `nginx-guardd` is the only current binary that opens SQLite. It creates the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally.
 
-No repository methods, writes to domain tables, browser authentication, session issuance, retention cleanup, or block recovery are implemented yet. M2 adds bounded in-memory aggregation and recent policy decisions, but deliberately does not write `policy_versions` or `decision_events`: durable policy snapshots and decisions remain M4 repository work. Canonical events, aggregation windows, source counters, and decision records are process-local and bounded; raw log lines are transient parser input and are never inserted into SQLite. The schema exists to validate migration infrastructure without implying that M4 persistence workflows are complete.
+M4 implements repositories for policy snapshots, decision events, bans, audit records, users, browser sessions, allowlists, and typed-plan authorization. Policy snapshots and bounded decision explanations are persisted asynchronously; the live in-memory decision buffer remains bounded. Ban creation records `pending`, then becomes `active` only after confirmed kernel state; failed/revoked/expired records are preserved. Raw access-log lines are transient parser input and are never inserted into SQLite. Retention cleanup beyond expiry state remains later hardening work.
 
 ## 3. Entity relationship overview
 
@@ -92,11 +92,23 @@ erDiagram
         text id PK
         text user_id FK
         text token_hash UK
+        text csrf_hash
         integer expires_at_ms
         integer revoked_at_ms
     }
     USERS ||--o{ WEB_SESSIONS : owns
     USERS ||--o{ AUDIT_LOG : performs
+    ALLOW_ENTRIES {
+        text id PK
+        integer family
+        text cidr
+        text reason
+    }
+    FIREWALL_AUTHORIZATIONS {
+        text plan_fingerprint PK
+        text table_name
+        text authorized_by
+    }
 ```
 
 `POLICY_VERSIONS` and `SCHEMA_MIGRATIONS` describe durable configuration and schema history. `BAN_ENTRIES` records desired block state. `DECISION_EVENTS` explains detection outcomes. `USERS` and `WEB_SESSIONS` support authenticated WebUI access. `AUDIT_LOG` records operator and daemon actions.
@@ -251,6 +263,30 @@ CREATE INDEX IF NOT EXISTS idx_web_sessions_expiry
     ON web_sessions(expires_at_ms);
 ```
 
+### M4 forward migration additions
+
+```sql
+CREATE TABLE allow_entries (
+    id TEXT PRIMARY KEY,
+    family INTEGER NOT NULL CHECK (family IN (4, 6)),
+    cidr TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (family, cidr)
+);
+
+ALTER TABLE web_sessions ADD COLUMN csrf_hash TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE firewall_authorizations (
+    plan_fingerprint TEXT PRIMARY KEY,
+    table_family TEXT NOT NULL CHECK (table_family = 'inet'),
+    table_name TEXT NOT NULL CHECK (table_name = 'nginx_guard'),
+    authorized_by TEXT NOT NULL,
+    authorized_at_ms INTEGER NOT NULL
+);
+```
+
 ### DDL notes
 
 - The partial unique index prevents two simultaneously pending / active entries for the same family and CIDR. If a block is re-applied after expiration, create a new history row.
@@ -258,6 +294,9 @@ CREATE INDEX IF NOT EXISTS idx_web_sessions_expiry
 - The database stores the normalized CIDR as text. Application validation must verify that `family` agrees with the parsed CIDR and that host addresses are canonicalized.
 - `users.password_hash` contains an Argon2id password hash with its encoded parameters and salt; never store plaintext passwords.
 - `web_sessions.token_hash` is a cryptographic hash of a high-entropy opaque token. The raw token is returned once to the HTTP adapter and placed only in a protected browser cookie.
+- `web_sessions.csrf_hash` is a hash of a separate opaque CSRF value. Its raw value is emitted only to the local HTTP adapter in a `SameSite=Strict` non-`HttpOnly` cookie so browser JavaScript can return it on state-changing same-origin requests.
+- `allow_entries` stores normalized operator exemptions. Removing an allow entry never creates a ban.
+- `firewall_authorizations` records explicit approval of one complete SHA-256 typed-plan fingerprint. Structural ownership by itself does not create this record or authorize mutation.
 - `users.role` is fixed to `admin`, `operator`, or `viewer` in v1. A separate role-permission schema is unnecessary until custom roles are required.
 - Disable and revoke sessions when a user is disabled, a password is reset, or an administrator explicitly revokes a session. Session expiry must also be enforced by the application, not only by cleanup.
 - Manual permanent blocks may use `expires_at_ms = NULL`, but v1 CLI should default to a required duration. If permanent blocks are disallowed in v1, enforce `expires_at_ms IS NOT NULL` in application logic for all new records.
@@ -282,6 +321,16 @@ YAML is the operator-facing configuration. It should be validated into typed Go 
 | `policy` | object | Yes | Rule directories and ban limits |
 | `nftables` | object | Yes | Owned resources and integration mode |
 | `metrics` | object | No | Metrics endpoint and enablement |
+
+### Runtime peer authorization
+
+```yaml
+runtime:
+  control_uids: [1001] # Direct CLI peer UIDs allowed to mutate
+  web_uids: [1002]     # Separate nginx-guard-web process UID
+```
+
+Both lists default to empty, which keeps M4 mutation routes fail-closed. Values must be non-negative and unique, and no UID may appear in both lists. Socket filesystem permissions remain necessary but do not replace Linux `SO_PEERCRED` checks.
 
 ### Source record
 
@@ -359,7 +408,7 @@ nftables:
   ipv6_set: blocked_v6
 ```
 
-`enabled: true` authorizes daemon-owned read-only netlink inspection and dry-run planning only. It does not create a table, add a jump, add an element, or otherwise change kernel firewall state. M3 requires `family: inet`, `table: nginx_guard`, distinct nonempty IPv4/IPv6 set names, a priority from `-1000` through `1000`, and positive policy defaults for the timeout and active-element cap. `managed_base_chain` is constrained to `hook: input`; `manual_jump` omits hook/priority behavior from the typed plan and requires an operator-managed external jump in a later approved workflow. This configuration stores no raw nftables syntax and adds no SQLite schema or persistent state.
+`enabled: true` enables the daemon-owned M4 adapter. Inspection and `firewall plan` remain dry-run-only; mutation still requires a reviewed plan fingerprint, explicit authorization, configured peer credentials, and a fresh verified ownership signature. When disabled, all firewall mutation routes refuse requests. M3 requires `family: inet`, `table: nginx_guard`, distinct nonempty IPv4/IPv6 set names, a priority from `-1000` through `1000`, and positive policy defaults for timeout and active-element cap. `managed_base_chain` is constrained to `hook: input`; `manual_jump` omits hook/priority behavior from the typed plan. This configuration stores no raw nftables syntax.
 
 ## 6. Nginx normalized event schema
 

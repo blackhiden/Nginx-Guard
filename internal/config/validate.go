@@ -80,7 +80,34 @@ func validateRuntime(runtime RuntimeConfig) error {
 	if !oneOf(runtime.Mode, ModeObserve, ModeManual, ModeEnforce) {
 		validationErrors = append(validationErrors, fmt.Errorf("runtime.mode %q is unsupported", runtime.Mode))
 	}
+	validationErrors = append(validationErrors, validateUIDs("runtime.control_uids", runtime.ControlUIDs)...)
+	validationErrors = append(validationErrors, validateUIDs("runtime.web_uids", runtime.WebUIDs)...)
+	controlUIDs := make(map[int]struct{}, len(runtime.ControlUIDs))
+	for _, uid := range runtime.ControlUIDs {
+		controlUIDs[uid] = struct{}{}
+	}
+	for _, uid := range runtime.WebUIDs {
+		if _, exists := controlUIDs[uid]; exists {
+			validationErrors = append(validationErrors, fmt.Errorf("runtime.web_uids contains control UID %d; WebUI and direct-control peers must use distinct UIDs", uid))
+		}
+	}
 	return errors.Join(validationErrors...)
+}
+
+func validateUIDs(name string, values []int) []error {
+	errors := make([]error, 0)
+	seen := make(map[int]struct{}, len(values))
+	for index, value := range values {
+		if value < 0 {
+			errors = append(errors, fmt.Errorf("%s[%d] must not be negative", name, index))
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			errors = append(errors, fmt.Errorf("%s[%d] %d is duplicated", name, index, value))
+		}
+		seen[value] = struct{}{}
+	}
+	return errors
 }
 
 func validateSources(sources []SourceConfig) error {

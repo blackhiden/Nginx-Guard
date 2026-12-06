@@ -127,3 +127,62 @@ export interface PolicyResponse {
 export interface DecisionsResponse {
   decisions: DecisionSummary[];
 }
+
+export type Role = "admin" | "operator" | "viewer";
+
+export interface Principal {
+  user_id: string;
+  username: string;
+  role: Role;
+  session_id: string;
+}
+
+export interface SessionResponse {
+  principal: Principal;
+}
+
+export interface LoginResponse {
+  principal: Principal;
+  expires_at: string;
+}
+
+export interface Block {
+  id: string;
+  family: 4 | 6;
+  target: string;
+  state: "pending" | "active" | "expired" | "revoked" | "failed";
+  origin: "manual";
+  reason_code: string;
+  reason: string;
+  created_by: string;
+  created_at: string;
+  applied_at?: string;
+  expires_at?: string;
+  revoked_at?: string;
+  sync_error?: string;
+}
+
+export interface BlocksResponse {
+  blocks: Block[];
+}
+
+export interface BlockResponse {
+  block: Block;
+}
+
+export interface AllowEntry {
+  id: string;
+  family: 4 | 6;
+  target: string;
+  reason: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface AllowsResponse {
+  allows: AllowEntry[];
+}
+
+export interface AllowResponse {
+  allow: AllowEntry;
+}

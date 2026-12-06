@@ -3,6 +3,8 @@ package control
 
 import "github.com/nginx-guard/nginx-guard/internal/app"
 
+import "github.com/nginx-guard/nginx-guard/internal/auth"
+
 import "github.com/nginx-guard/nginx-guard/internal/firewall"
 
 const (
@@ -15,6 +17,19 @@ const (
 	decisionsPath = "/v1/decisions"
 	doctorPath    = "/v1/diagnostics"
 	firewallPath  = "/v1/firewall"
+	blocksPath    = "/v1/blocks"
+	allowsPath    = "/v1/allows"
+	usersPath     = "/v1/users"
+	authPath      = "/v1/auth"
+)
+
+const (
+	// SessionHeader carries an opaque browser session only from the configured WebUI peer.
+	SessionHeader = "X-Nginx-Guard-Session"
+	// CSRFHeader carries an opaque CSRF value for state-changing browser requests.
+	CSRFHeader = "X-Nginx-Guard-CSRF"
+	// RequestIDHeader carries a bounded client-generated correlation identifier without credential material.
+	RequestIDHeader = "X-Nginx-Guard-Request-ID"
 )
 
 // ErrorResponse is a stable, non-sensitive local API error payload.
@@ -60,5 +75,114 @@ type FirewallStatusResponse struct {
 
 // FirewallPlanResponse returns the typed dry-run firewall plan and its preflight result.
 type FirewallPlanResponse struct {
-	Result firewall.PlanResult `json:"result"`
+	Result          firewall.PlanResult `json:"result"`
+	PlanFingerprint string              `json:"plan_fingerprint"`
+}
+
+// BlockAddRequest creates one bounded temporary host-address block.
+type BlockAddRequest struct {
+	Target     string `json:"target"`
+	DurationMS int64  `json:"duration_ms"`
+	Reason     string `json:"reason"`
+}
+
+// BlockRemoveRequest revokes one active host-address block.
+type BlockRemoveRequest struct {
+	Target string `json:"target"`
+	Reason string `json:"reason"`
+}
+
+// BlocksResponse returns bounded manual block history.
+type BlocksResponse struct {
+	Blocks []app.Block `json:"blocks"`
+}
+
+// BlockResponse returns one manual block result.
+type BlockResponse struct {
+	Block app.Block `json:"block"`
+}
+
+// AllowRequest creates or removes a persistent address/CIDR exemption.
+type AllowRequest struct {
+	Target string `json:"target"`
+	Reason string `json:"reason"`
+}
+
+// AllowsResponse returns current operator-managed exemptions.
+type AllowsResponse struct {
+	Allows []app.AllowEntry `json:"allows"`
+}
+
+// AllowResponse returns one allowlist entry.
+type AllowResponse struct {
+	Allow app.AllowEntry `json:"allow"`
+}
+
+// FirewallAuthorizationResponse confirms explicit approval for one typed plan fingerprint.
+type FirewallAuthorizationResponse struct {
+	PlanFingerprint string `json:"plan_fingerprint"`
+}
+
+// FirewallProvisionRequest confirms the exact typed plan an administrator reviewed before creation.
+type FirewallProvisionRequest struct {
+	PlanFingerprint string `json:"plan_fingerprint"`
+}
+
+// UserCreateRequest creates a fixed-role local account.
+type UserCreateRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Role     string `json:"role"`
+}
+
+// UserBootstrapRequest creates the one initial administrator.
+type UserBootstrapRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// PasswordResetRequest changes an account password and invalidates its sessions.
+type PasswordResetRequest struct {
+	Password string `json:"password"`
+}
+
+// UsersResponse returns credential-safe account summaries.
+type UsersResponse struct {
+	Users []app.User `json:"users"`
+}
+
+// UserResponse returns one credential-safe account summary.
+type UserResponse struct {
+	User app.User `json:"user"`
+}
+
+// LoginRequest contains browser credentials forwarded only by the authorized WebUI peer.
+type LoginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// PrincipalResponse describes an authenticated account without exposing credential hashes.
+type PrincipalResponse struct {
+	UserID    string `json:"user_id"`
+	Username  string `json:"username"`
+	Role      string `json:"role"`
+	SessionID string `json:"session_id"`
+}
+
+// LoginResponse carries opaque browser values only to the configured local WebUI process.
+type LoginResponse struct {
+	Token     string            `json:"token"`
+	CSRFToken string            `json:"csrf_token"`
+	ExpiresAt string            `json:"expires_at"`
+	Principal PrincipalResponse `json:"principal"`
+}
+
+// SessionResponse returns the current authenticated browser identity.
+type SessionResponse struct {
+	Principal PrincipalResponse `json:"principal"`
+}
+
+func principalResponse(principal auth.Principal) PrincipalResponse {
+	return PrincipalResponse{UserID: principal.UserID, Username: principal.Username, Role: principal.Role, SessionID: principal.SessionID}
 }

@@ -1,8 +1,14 @@
 import type {
+  AllowResponse,
+  AllowsResponse,
+  BlockResponse,
+  BlocksResponse,
   DiagnosticsResponse,
   DecisionsResponse,
   EventsResponse,
+  LoginResponse,
   PolicyResponse,
+  SessionResponse,
   SourcesResponse,
   StatusResponse,
 } from "./contracts";
@@ -11,17 +17,46 @@ export class APIError extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    readonly code?: string,
   ) {
     super(message);
     this.name = "APIError";
   }
 }
 
-async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+interface APIErrorPayload {
+  code?: string;
+  message?: string;
+}
+
+function csrfToken(): string {
+  const entry = document.cookie
+    .split(";")
+    .map((value) => value.trim())
+    .find((value) => value.startsWith("nginx_guard_csrf="));
+  return entry
+    ? decodeURIComponent(entry.slice("nginx_guard_csrf=".length))
+    : "";
+}
+
+async function request<T>(
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   let response: Response;
   try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      headers["X-Nginx-Guard-CSRF"] = csrfToken();
+    }
     response = await fetch(path, {
-      headers: { Accept: "application/json" },
+      method,
+      headers,
+      credentials: "same-origin",
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
   } catch {
@@ -29,10 +64,21 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   }
 
   if (!response.ok) {
+    let payload: APIErrorPayload = {};
+    try {
+      payload = (await response.json()) as APIErrorPayload;
+    } catch {
+      // Use a stable local error when a proxy or daemon response has no JSON body.
+    }
     throw new APIError(
-      "The HTTP API did not accept this request.",
+      payload.message || "The HTTP API did not accept this request.",
       response.status,
+      payload.code,
     );
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
   }
 
   try {
@@ -43,6 +89,10 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
       response.status,
     );
   }
+}
+
+function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return request<T>("GET", path, undefined, signal);
 }
 
 export const api = {
@@ -58,4 +108,28 @@ export const api = {
     get<DecisionsResponse>("/api/v1/decisions", signal),
   diagnostics: (signal?: AbortSignal) =>
     get<DiagnosticsResponse>("/api/v1/diagnostics", signal),
+  session: (signal?: AbortSignal) =>
+    get<SessionResponse>("/api/v1/auth/session", signal),
+  login: (username: string, password: string) =>
+    request<LoginResponse>("POST", "/api/v1/auth/login", {
+      username,
+      password,
+    }),
+  logout: () => request<void>("POST", "/api/v1/auth/logout", {}),
+  blocks: (signal?: AbortSignal) =>
+    get<BlocksResponse>("/api/v1/blocks", signal),
+  addBlock: (target: string, durationMS: number, reason: string) =>
+    request<BlockResponse>("POST", "/api/v1/blocks", {
+      target,
+      duration_ms: durationMS,
+      reason,
+    }),
+  removeBlock: (target: string, reason: string) =>
+    request<BlockResponse>("DELETE", "/api/v1/blocks", { target, reason }),
+  allows: (signal?: AbortSignal) =>
+    get<AllowsResponse>("/api/v1/allows", signal),
+  addAllow: (target: string, reason: string) =>
+    request<AllowResponse>("POST", "/api/v1/allows", { target, reason }),
+  removeAllow: (target: string, reason: string) =>
+    request<void>("DELETE", "/api/v1/allows", { target, reason }),
 };

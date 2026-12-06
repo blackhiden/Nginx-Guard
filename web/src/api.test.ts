@@ -44,7 +44,10 @@ describe("API client", () => {
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/v1/events",
-      expect.objectContaining({ headers: { Accept: "application/json" } }),
+      expect.objectContaining({
+        method: "GET",
+        headers: { Accept: "application/json" },
+      }),
     );
   });
 
@@ -93,5 +96,25 @@ describe("API client", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
 
     await expect(api.status()).rejects.toEqual(expect.any(APIError));
+  });
+
+  it("sends the CSRF cookie value only on state-changing typed requests", async () => {
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ block: {} }), { status: 201 }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.addBlock("203.0.113.8", 60000, "incident");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/blocks",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "same-origin",
+        headers: expect.objectContaining({ "X-Nginx-Guard-CSRF": "test-csrf" }),
+      }),
+    );
   });
 });

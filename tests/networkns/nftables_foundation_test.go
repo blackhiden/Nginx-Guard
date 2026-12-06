@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -48,8 +49,8 @@ func testFoundationInPrivateNetworkNamespace(t *testing.T) {
 	before := nftOutput(t, "list", "table", "inet", "unrelated")
 	plan := namespacePlan(t)
 	adapter := nftadapter.NewAdapter()
-	if err := adapter.Provision(context.Background(), plan); err != nil {
-		t.Fatalf("Provision() returned an error: %v", err)
+	if err := adapter.ProvisionOwnedFoundation(context.Background(), plan); err != nil {
+		t.Fatalf("ProvisionOwnedFoundation() returned an error: %v", err)
 	}
 	after := nftOutput(t, "list", "table", "inet", "unrelated")
 	if normalizeNftOutput(after) != normalizeNftOutput(before) {
@@ -67,7 +68,13 @@ func testFoundationInPrivateNetworkNamespace(t *testing.T) {
 		t.Fatalf("sets = %#v, want IPv4 and IPv6 timeout sets", status.Table.Sets)
 	}
 
-	runNft(t, "-f", "-", "add element inet nginx_guard blocked_v4 { 192.0.2.10 timeout 1s }\nadd element inet nginx_guard blocked_v6 { 2001:db8::10 timeout 1s }\n")
+	expiresAt := time.Now().Add(time.Second)
+	if err := adapter.Mutate(context.Background(), plan, firewall.Change{Operation: firewall.MutationAdd, Elements: []firewall.Element{
+		{Address: netip.MustParseAddr("192.0.2.10"), ExpiresAt: expiresAt},
+		{Address: netip.MustParseAddr("2001:db8::10"), ExpiresAt: expiresAt},
+	}}); err != nil {
+		t.Fatalf("Mutate(add) returned an error: %v", err)
+	}
 	status, err = adapter.Inspect(context.Background(), plan)
 	if err != nil {
 		t.Fatalf("Inspect() after timeout elements returned an error: %v", err)
@@ -83,23 +90,63 @@ func testFoundationInPrivateNetworkNamespace(t *testing.T) {
 	if output := nftOutput(t, "list", "set", "inet", "nginx_guard", "blocked_v6"); strings.Contains(output, "2001:db8::10") {
 		t.Fatalf("expired IPv6 timeout element remains: %s", output)
 	}
+
+	removeExpiresAt := time.Now().Add(time.Minute)
+	if err := adapter.Mutate(context.Background(), plan, firewall.Change{Operation: firewall.MutationAdd, Elements: []firewall.Element{
+		{Address: netip.MustParseAddr("192.0.2.11"), ExpiresAt: removeExpiresAt},
+		{Address: netip.MustParseAddr("2001:db8::11"), ExpiresAt: removeExpiresAt},
+	}}); err != nil {
+		t.Fatalf("Mutate(add for removal) returned an error: %v", err)
+	}
+	if err := adapter.Mutate(context.Background(), plan, firewall.Change{Operation: firewall.MutationRemove, Elements: []firewall.Element{
+		{Address: netip.MustParseAddr("192.0.2.11")},
+		{Address: netip.MustParseAddr("2001:db8::11")},
+	}}); err != nil {
+		t.Fatalf("Mutate(remove) returned an error: %v", err)
+	}
+	if output := nftOutput(t, "list", "set", "inet", "nginx_guard", "blocked_v4"); strings.Contains(output, "192.0.2.11") {
+		t.Fatalf("removed IPv4 element remains: %s", output)
+	}
+	if output := nftOutput(t, "list", "set", "inet", "nginx_guard", "blocked_v6"); strings.Contains(output, "2001:db8::11") {
+		t.Fatalf("removed IPv6 element remains: %s", output)
+	}
 	if final := nftOutput(t, "list", "table", "inet", "unrelated"); normalizeNftOutput(final) != normalizeNftOutput(before) {
 		t.Fatalf("unrelated table changed after timeout handling\nbefore:\n%s\nafter:\n%s", before, final)
+	}
+	if err := adapter.DisableOwnedFoundation(context.Background(), plan); err != nil {
+		t.Fatalf("DisableOwnedFoundation() returned an error: %v", err)
+	}
+	if output := nftOutput(t, "list", "tables"); strings.Contains(output, "nginx_guard") {
+		t.Fatalf("owned firewall table remains after emergency disable: %s", output)
+	}
+	if final := nftOutput(t, "list", "table", "inet", "unrelated"); normalizeNftOutput(final) != normalizeNftOutput(before) {
+		t.Fatalf("unrelated table changed after emergency disable\nbefore:\n%s\nafter:\n%s", before, final)
+	}
+	if err := adapter.ProvisionOwnedFoundation(context.Background(), plan); err != nil {
+		t.Fatalf("ProvisionOwnedFoundation() after emergency disable returned an error: %v", err)
+	}
+	runNft(t, "-f", "-", "add rule inet nginx_guard input counter\n")
+	if err := adapter.Mutate(context.Background(), plan, firewall.Change{Operation: firewall.MutationAdd, Elements: []firewall.Element{{Address: netip.MustParseAddr("192.0.2.12"), ExpiresAt: time.Now().Add(time.Minute)}}}); err == nil {
+		t.Fatal("Mutate() succeeded after owned-table drift")
+	}
+	if final := nftOutput(t, "list", "table", "inet", "unrelated"); normalizeNftOutput(final) != normalizeNftOutput(before) {
+		t.Fatalf("unrelated table changed after drift refusal\nbefore:\n%s\nafter:\n%s", before, final)
 	}
 }
 
 func namespacePlan(t *testing.T) firewall.Plan {
 	t.Helper()
 	plan, err := firewall.NewPlan(firewall.PlanInput{
-		TableName:       firewall.DedicatedTableName,
-		ChainName:       "input",
-		Integration:     firewall.IntegrationManagedBaseChain,
-		Hook:            firewall.HookInput,
-		Priority:        -10,
-		IPv4SetName:     "blocked_v4",
-		IPv6SetName:     "blocked_v6",
-		DefaultTimeout:  time.Minute,
-		MaximumElements: 16,
+		TableName:             firewall.DedicatedTableName,
+		ChainName:             "input",
+		Integration:           firewall.IntegrationManagedBaseChain,
+		Hook:                  firewall.HookInput,
+		Priority:              -10,
+		IPv4SetName:           "blocked_v4",
+		IPv6SetName:           "blocked_v6",
+		DefaultTimeout:        time.Minute,
+		MaximumElements:       16,
+		EligibleDirectSources: 1,
 	})
 	if err != nil {
 		t.Fatal(err)

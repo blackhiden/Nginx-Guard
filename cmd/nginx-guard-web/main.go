@@ -19,21 +19,22 @@ func main() {
 	flags := flag.NewFlagSet("nginx-guard-web", flag.ExitOnError)
 	assetsDirectory := flags.String("assets", "./web/dist", "built WebUI assets directory")
 	listen := flags.String("listen", "127.0.0.1:8080", "loopback listener")
+	daemonSocket := flags.String("daemon-socket", "/run/nginx-guard/daemon.sock", "daemon Unix socket")
 	logLevel := flags.String("log-level", "info", "structured log level")
 	flags.Parse(os.Args[1:])
 
-	if err := run(*assetsDirectory, *listen, *logLevel); err != nil {
+	if err := run(*assetsDirectory, *listen, *daemonSocket, *logLevel); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func run(assetsDirectory, listen, logLevel string) error {
+func run(assetsDirectory, listen, daemonSocket, logLevel string) error {
 	logger, err := logging.New(logLevel, os.Stderr)
 	if err != nil {
 		return err
 	}
-	server, err := web.NewServer(listen, assetsDirectory)
+	server, err := web.NewServer(listen, assetsDirectory, daemonSocket)
 	if err != nil {
 		return err
 	}

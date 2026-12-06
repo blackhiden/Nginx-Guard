@@ -1,42 +1,67 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-function apiResponse(path: string): Response {
-  const responses: Record<string, unknown> = {
-    "/api/v1/status": {
-      status: {
-        mode: "observe",
-        health: {
-          state: "ready",
-          database: "ready",
-          ingestion: "running",
-          firewall: "not_configured",
-        },
-        queue: { depth: 0, capacity: 4096, dropped: 0 },
-        enforcement: {
-          state: "unavailable",
-          reason: "M3 permits inspection and dry-run planning only.",
-        },
+const dashboardResponses: Record<string, unknown> = {
+  "/api/v1/status": {
+    status: {
+      version: "test",
+      started_at: "2026-12-07T12:00:00Z",
+      mode: "observe",
+      health: {
+        state: "ready",
+        database: "ready",
+        ingestion: "running",
+        firewall: "ready",
+      },
+      queue: { depth: 0, capacity: 4096, dropped: 0 },
+      enforcement: {
+        state: "manual_ready",
+        reason: "Manual blocks require explicit authorization.",
       },
     },
-    "/api/v1/sources": { sources: [] },
-    "/api/v1/policy": {
-      policy: {
-        id: "web-abuse-default",
-        version: 1,
-        mode: "observe",
-        default_scope: "host",
-        window_ms: 60000,
-        vhost_overrides: 0,
-        tracked_keys: 0,
-        evicted_keys_total: 0,
-        dropped_events_total: 0,
-        decision_capacity: 512,
+  },
+  "/api/v1/sources": {
+    sources: [
+      {
+        id: "nginx-main",
+        topology: "direct",
+        enabled: true,
+        state: "running",
+        offset: 0,
+        events_total: 1,
+        decisions_total: 1,
+        recommendations_total: 0,
+        invalid_total: 0,
+        dropped_total: 0,
+        read_errors_total: 0,
+        oversized_total: 0,
+        rotations_total: 0,
+        truncations_total: 0,
       },
+    ],
+  },
+  "/api/v1/policy": {
+    policy: {
+      id: "default",
+      version: 1,
+      mode: "observe",
+      default_scope: "host",
+      window_ms: 60000,
+      vhost_overrides: 0,
+      tracked_keys: 1,
+      evicted_keys_total: 0,
+      dropped_events_total: 0,
+      decision_capacity: 512,
     },
-    "/api/v1/decisions": { decisions: [] },
-    "/api/v1/diagnostics": { diagnostics: { overall: "ready", checks: [] } },
-  };
-  return new Response(JSON.stringify(responses[path]), { status: 200 });
+  },
+  "/api/v1/decisions": { decisions: [] },
+  "/api/v1/diagnostics": { diagnostics: { overall: "ready", checks: [] } },
+};
+
+function response(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 afterEach(() => {
@@ -48,55 +73,198 @@ afterEach(() => {
   vi.resetModules();
 });
 
-describe("WebUI foundation", () => {
-  it("labels fixtures, supports navigation and theme switching, and handles its local API action", async () => {
+describe("authenticated WebUI", () => {
+  it("renders sign-in, authenticates an operator, and submits a temporary block through the API", async () => {
     document.body.innerHTML = '<div id="app"></div>';
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((input: string) => Promise.resolve(apiResponse(input))),
-    );
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    let authenticated = false;
+    const fetchMock = vi.fn((input: string, options?: RequestInit) => {
+      if (input === "/api/v1/auth/session") {
+        return Promise.resolve(
+          authenticated
+            ? response({
+                principal: {
+                  user_id: "operator",
+                  username: "operator",
+                  role: "operator",
+                  session_id: "session",
+                },
+              })
+            : response(
+                {
+                  code: "unauthenticated",
+                  message: "authentication is required",
+                },
+                401,
+              ),
+        );
+      }
+      if (input === "/api/v1/auth/login") {
+        authenticated = true;
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "operator",
+              username: "operator",
+              role: "operator",
+              session_id: "session",
+            },
+            expires_at: "2026-12-07T13:00:00Z",
+          }),
+        );
+      }
+      if (input === "/api/v1/blocks" && options?.method === "POST") {
+        return Promise.resolve(
+          response(
+            {
+              block: {
+                id: "block-1",
+                family: 4,
+                target: "203.0.113.8/32",
+                state: "active",
+                origin: "manual",
+                reason_code: "manual_operator_request",
+                reason: "incident",
+                created_by: "user:operator",
+                created_at: "2026-12-07T12:00:00Z",
+                expires_at: "2026-12-07T12:10:00Z",
+              },
+            },
+            201,
+          ),
+        );
+      }
+      if (input === "/api/v1/blocks") {
+        return Promise.resolve(response({ blocks: [] }));
+      }
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     await import("./main");
-
-    expect(document.body.textContent).toContain("FIXTURE PREVIEW");
-    expect(document.body.textContent).toContain("not live daemon telemetry");
-
-    window.location.hash = "#/system";
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
-    expect(document.body.textContent).toContain("Current safety posture.");
-
-    window.location.hash = "#/decisions";
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
-    expect(document.body.textContent).toContain(
-      "See why a recommendation appeared.",
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("Operator sign in"),
+    );
+    const loginForm = document.querySelector<HTMLFormElement>(
+      "[data-form='login']",
+    );
+    if (!loginForm) throw new Error("login form missing");
+    const username =
+      loginForm.querySelector<HTMLInputElement>("[name='username']");
+    const password =
+      loginForm.querySelector<HTMLInputElement>("[name='password']");
+    if (!username || !password) throw new Error("login fields missing");
+    username.value = "operator";
+    password.value = "correct-horse-battery";
+    loginForm.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
     );
 
-    document.querySelector<HTMLButtonElement>("[data-action='theme']")?.click();
-    expect(document.documentElement.dataset.theme).toBe("dark");
-
-    document
-      .querySelector<HTMLButtonElement>("[data-action='load-api']")
-      ?.click();
     await vi.waitFor(() =>
-      expect(document.body.textContent).toContain("No decisions are retained"),
+      expect(document.body.textContent).toContain("operator · operator"),
+    );
+    window.location.hash = "#/blocks";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("Address-level intervention"),
+    );
+    const blockForm = document.querySelector<HTMLFormElement>(
+      "[data-form='block']",
+    );
+    if (!blockForm) throw new Error("block form missing");
+    const target = blockForm.querySelector<HTMLInputElement>("[name='target']");
+    const duration =
+      blockForm.querySelector<HTMLInputElement>("[name='duration']");
+    const reason =
+      blockForm.querySelector<HTMLTextAreaElement>("[name='reason']");
+    if (!target || !duration || !reason)
+      throw new Error("block inputs missing");
+    target.value = "203.0.113.8";
+    duration.value = "10";
+    reason.value = "incident";
+    blockForm.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+
+    await vi.waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/blocks",
+        expect.objectContaining({
+          method: "POST",
+          headers: expect.objectContaining({
+            "X-Nginx-Guard-CSRF": "test-csrf",
+          }),
+        }),
+      ),
     );
   });
 
-  it("renders the disconnected decision state when the HTTP API cannot be reached", async () => {
+  it("keeps manual actions out of the viewer presentation while the server remains authoritative", async () => {
     document.body.innerHTML = '<div id="app"></div>';
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input === "/api/v1/auth/session")
+          return Promise.resolve(
+            response({
+              principal: {
+                user_id: "viewer",
+                username: "viewer",
+                role: "viewer",
+                session_id: "session",
+              },
+            }),
+          );
+        if (input === "/api/v1/blocks")
+          return Promise.resolve(response({ blocks: [] }));
+        return Promise.resolve(response(dashboardResponses[input]));
+      }),
+    );
 
     await import("./main");
-    window.location.hash = "#/decisions";
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
-    document
-      .querySelector<HTMLButtonElement>("[data-action='load-api']")
-      ?.click();
-
     await vi.waitFor(() =>
-      expect(document.body.textContent).toContain(
-        "Decision data is unavailable",
-      ),
+      expect(document.body.textContent).toContain("viewer · viewer"),
     );
+    window.location.hash = "#/blocks";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("READ-ONLY ROLE"),
+    );
+    expect(document.body.textContent).not.toContain("Confirm temporary block");
+  });
+
+  it("renders a daemon error state instead of fixture data when authenticated reads fail", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input === "/api/v1/auth/session")
+          return Promise.resolve(
+            response({
+              principal: {
+                user_id: "operator",
+                username: "operator",
+                role: "operator",
+                session_id: "session",
+              },
+            }),
+          );
+        return Promise.resolve(
+          response(
+            {
+              code: "service_unavailable",
+              message: "the daemon cannot complete this request",
+            },
+            503,
+          ),
+        );
+      }),
+    );
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("Daemon data is unavailable"),
+    );
+    expect(document.body.textContent).not.toContain("FIXTURE PREVIEW");
   });
 });

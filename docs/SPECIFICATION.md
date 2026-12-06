@@ -105,11 +105,11 @@ Fresh installs must default to `observe`. Changing to `enforce` must require an 
 
 ### FR-006: Blocks
 
-- Support manual and automatic temporary blocks.
-- Support explicit manual CIDR blocks; automatic blocks default to `/32` and `/128`.
+- Support temporary manual blocks in M4; automatic blocks remain M5 work.
+- M4 supports normalized IPv4/IPv6 host addresses and their explicit `/32`/`/128` forms. Wider manual block CIDRs are rejected until the owned firewall sets are deliberately migrated to a tested interval-set design.
 - Require a reason for manual blocks.
 - Store source, origin, creation time, expiration, reason, and policy reference.
-- Support extending a block with a bounded maximum duration.
+- Enforce configured minimum and maximum manual durations.
 - Support immediate unblock and bulk expiry cleanup.
 - Prevent duplicate active entries for the same normalized CIDR.
 - Do not automatically create permanent bans.
@@ -117,9 +117,9 @@ Fresh installs must default to `observe`. Changing to `enforce` must require an 
 ### FR-007: Allowlists and protected addresses
 
 - Support IPv4 and IPv6 addresses and CIDRs.
-- Allowlist / protected entries must be evaluated before automatic ban creation.
-- Protect loopback, configured management networks, trusted proxies, monitoring sources, and configured health checks.
-- The system must refuse an automatic ban that overlaps a protected CIDR.
+- Allowlist / protected entries must be evaluated before a manual or future automatic ban creation.
+- Protect loopback, link-local, multicast, unspecified, private/internal, shared-address, configured management, trusted-proxy, monitoring, and health-check networks.
+- The system must refuse a manual or automatic ban that overlaps a protected/allowlisted CIDR.
 - Removing an allowlist entry must not silently create a ban; a new detection or manual action is required.
 - Allowlists must be visible through CLI and included in diagnostic output.
 
@@ -128,11 +128,11 @@ Fresh installs must default to `observe`. Changing to `enforce` must require an 
 - Use an owned table, sets, and chain with stable names.
 - Support separate IPv4 and IPv6 timeout sets.
 - Prefer batched netlink set-element updates.
-- Create only missing owned objects; never flush the complete ruleset.
+- Create only an absent, explicitly reviewed owned foundation; never flush the complete ruleset.
 - Check for conflicting tables, chains, hook priorities, or unsupported capabilities before applying.
 - Support a `plan` / `dry-run` mode that makes no kernel changes.
 - Support status inspection and safe reconciliation.
-- Never delete unowned firewall objects.
+- Never delete unowned firewall objects. M4 emergency disable may delete only the whole dedicated table after a fresh exact structural-ownership check and explicit plan authorization.
 - Record operation result and error details.
 
 ### FR-009: Persistence
@@ -148,9 +148,9 @@ Fresh installs must default to `observe`. Changing to `enforce` must require an 
 
 The CLI must provide the commands defined in section 7. Mutating commands must return a clear success or failure result and a stable exit code. Commands that modify policy mode, allowlists, blocks, or firewall resources must be audited.
 
-#### Foundation status
+#### M4 status
 
-The current CLI implements `version`, `config validate`, `status`, `doctor`, `sources list`, `sources status`, bounded `events tail`, offline parser-only `events replay`, `policy status`, deterministic offline `policy test`, offline aggregate `policy calibrate`, and bounded `decisions list`, with text and JSON output. `policy test` reads a strict policy YAML document and JSONL input locally, then runs the production parser, rolling aggregator, signals, and evaluator without contacting the daemon, SQLite, or a firewall. `policy calibrate` uses that same path but retains only aggregate action/reason counts and a SHA-256 input fingerprint; raw input and individual decisions are not printed or persisted. It accepts an operator-supplied `benign`, `mixed`, or `unknown` traffic classification and exposes `false_positive_candidates` only for `benign` input. That classification is evidence supplied by an operator, not an application determination. `decisions list` and `policy status` call the read-only Unix-socket API. `events tail` and `decisions list` are fixed-capacity snapshots, not unbounded streams.
+The CLI retains the M1–M3 inspection and offline commands and adds Unix-socket-only `firewall provision --fingerprint … --yes`, `firewall authorize`, `firewall emergency-disable --yes`, `block add/remove/list`, `allow add/remove/list`, and local `user bootstrap/create/list/disable/password-reset` commands. Passwords are accepted only through `--password-stdin`; they are never command arguments, output, logs, or audit values. All mutation commands return typed daemon results, and direct CLI mutation requires a configured `runtime.control_uids` peer credential.
 
 ### FR-011: Local control API
 
@@ -160,15 +160,15 @@ The current CLI implements `version`, `config validate`, `status`, `doctor`, `so
 - The API must never accept raw nftables rule text or arbitrary shell commands.
 - The application service layer must remain independent from the transport.
 
-#### Foundation status
+#### M4 status
 
-M3 implements read-only `GET /v1/status`, `GET /v1/sources`, bounded `GET /v1/events`, `GET /v1/policy`, bounded `GET /v1/decisions`, `GET /v1/diagnostics`, `GET /v1/firewall/status`, and `GET /v1/firewall/plan` over a Unix domain socket. `GET /v1/events` accepts optional `source` and `limit`; `GET /v1/decisions` accepts optional `source`, canonical `client_ip`, `vhost`, `action`, and `limit`; limits are capped at 500 and invalid action, address, or unsafe vhost filters return stable invalid-request responses. Socket paths must be absolute, are created with mode `0660`, and stale paths are removed only when verified as Unix sockets. The daemon accepts only `observe` mode. With `nftables.enabled: true`, it performs daemon-owned inspection and dry-run planning only. No privileged or state-changing local API route exists, so peer-credential authorization is deferred until M4 introduces mutations.
+The Unix socket retains all M3 bounded read routes and adds typed routes for users, sessions, firewall provisioning/authorization/emergency disable, blocks, and allowlists. Socket paths must be absolute, are created with mode `0660`, and stale paths are removed only when verified as Unix sockets. `SO_PEERCRED` is required for M4 mutations: `runtime.control_uids` allows direct local control, and distinct `runtime.web_uids` identifies the unprivileged WebUI forwarder. Browser-forwarded operations additionally require a validated daemon-side session, CSRF token, and role. Requests are JSON/content-type/size constrained and return stable non-sensitive error payloads. The API never accepts raw nftables syntax, shell fragments, arbitrary routes, or database data structures.
 
 #### M3 firewall foundation status
 
 `nftables.enabled` enables a daemon-owned, read-only netlink adapter. It builds a typed plan constrained to the `inet nginx_guard` table, a configured chain, exactly two distinct timeout sets (one `ipv4` and one `ipv6`), and exactly two fixed rules. Each fixed rule first guards the network family, then loads the matching source address, looks it up only in the matching family set, and drops a match. Plan validation restricts the managed-base-chain hook to `input`, bounds its priority to `-1000..1000`, requires positive timeout and element caps, and rejects a table name other than `nginx_guard`. `manual_jump` creates a regular chain plan with no hook or priority, leaving the external jump solely to the operator.
 
-`firewall status` reports only inspection results: netlink availability, dedicated-table absence or structural ownership candidate/conflict, existing set timeout metadata and element counts, hook/priority collisions, firewall-manager indicators, and whether any enabled source is `direct`. `firewall plan` returns the full typed plan and repeats preflight. Both outputs are dry-run-only (`dry_run: true`, `mutation_allowed: false`). Structural ownership matching never grants mutation permission. M3 contains no control/CLI route for creation, reconciliation, element updates, flushing, replacement, deletion, blocking, or unblocking. The production adapter has no shell execution path; `nft` CLI calls are confined to the fixed-argument private-network-namespace test.
+`firewall status` reports inspection results: netlink availability, dedicated-table absence or structural ownership candidate/conflict, set timeout metadata and element counts, hook/priority collisions, manager indicators, and direct-source eligibility. `firewall plan` remains dry-run-only (`dry_run: true`, `mutation_allowed: false`) and exposes the fingerprint that an administrator reviews. Structural ownership alone never grants mutation permission. M4 may create only an absent `inet nginx_guard` foundation after exact fingerprint confirmation, then requires a separate explicit authorization record before typed host-element batches. The adapter confirms additions/removals before reporting success. Emergency disable is an administrator-confirmed deletion of the freshly verified owned table only; it never flushes the ruleset or deletes an unverified object.
 
 ### FR-012: Observability
 
@@ -186,6 +186,7 @@ M3 implements read-only `GET /v1/status`, `GET /v1/sources`, bounded `GET /v1/ev
 - Require authenticated local user accounts and enforce `admin`, `operator`, and `viewer` roles on the server for every protected operation.
 - Use Argon2id password hashes and opaque server-side sessions. Store only session-token hashes. Support logout, expiry, revocation, and invalidation after password reset or user disablement.
 - Set browser cookies to `HttpOnly` and `SameSite`; set `Secure` whenever served over HTTPS. Protect state-changing requests with CSRF tokens and origin validation.
+- Bound login attempts by the direct loopback peer address; never use forwarded headers for this limit.
 - Provide an initial administrator bootstrap path that does not ship default credentials.
 - Provide an overview dashboard for daemon health, Nginx source health, event throughput / lag, detection counts, active bans, expiring bans, and firewall status.
 - Provide filtered event / decision views and operator workflows for temporary manual blocks, block revocation, allowlist management, and policy / mode visibility.
@@ -194,9 +195,9 @@ M3 implements read-only `GET /v1/status`, `GET /v1/sources`, bounded `GET /v1/ev
 - Audit login outcomes, account / session administration, policy changes, and every state-changing operation. Never log credentials, session tokens, or CSRF tokens.
 - The frontend must not contain detection or firewall business logic and must communicate only through the versioned HTTP API.
 
-#### Foundation status
+#### M4 status
 
-M2 includes a loopback-only static WebUI process, typed TypeScript future `/api/v1` contracts for policy status and decision summaries, source-health decision fields, a Decision Explorer route, persisted light/dark theme toggle, and fixture, loading, disconnected, and empty states. Fixtures are visibly labeled and do not claim live daemon telemetry. The `Attempt local API` action is functional but currently reaches no HTTP bridge, so it transitions to a clear disconnected state. Authenticated HTTP-to-daemon forwarding, local accounts, sessions, CSRF controls, role checks, and protected operational routes are deferred to M4.
+`nginx-guard-web` is a separate loopback-only process with an authenticated HTTP-to-daemon bridge. Its public operational entry point is login; all other forwarded `/api/v1` routes first validate the daemon-backed browser session. The bridge uses a fixed route allowlist, `HttpOnly`/`SameSite=Strict` session cookie, independent `SameSite=Strict` CSRF cookie, same-origin validation, JSON content-type checks, and bounded request/response bodies. The frontend provides real sign-in, dashboard, decision, system, temporary block, and allowlist views with loading, empty, error, unauthenticated, and role-limited states. The daemon remains authoritative for all authorization and audit decisions.
 
 ### M2 policy document
 
@@ -231,19 +232,22 @@ nginx-guard allow add IP_OR_CIDR --reason TEXT
 nginx-guard allow remove IP_OR_CIDR --reason TEXT
 nginx-guard firewall status
 nginx-guard firewall plan
-nginx-guard firewall reconcile [--dry-run]
+nginx-guard firewall provision --fingerprint FINGERPRINT --yes
+nginx-guard firewall authorize
+nginx-guard firewall emergency-disable --yes
 nginx-guard audit list [--since DURATION]
+nginx-guard user bootstrap --username USER --password-stdin
 nginx-guard user create --username USER --role admin|operator|viewer
 nginx-guard user list
 nginx-guard user disable USER
-nginx-guard user password reset USER
+nginx-guard user password-reset USER --password-stdin
 ```
 
 CLI requirements:
 
 - Read-only commands should work without `CAP_NET_ADMIN` when the daemon is available.
 - The daemon alone performs firewall writes.
-- `block add` must require a duration unless an explicit manual permanent-block capability is introduced later.
+- `block add` requires a duration; M4 permits only normalized host addresses (`/32`/`/128`), not wider block CIDRs.
 - Commands must show normalized IP/CIDR, expiry, reason, source, and enforcement status.
 - JSON output (`--output json`) should be supported for automation.
 - Destructive or broad CIDR actions must require explicit confirmation unless `--yes` is supplied in a non-interactive workflow.
@@ -393,6 +397,8 @@ Initial design targets, to be validated by benchmark rather than assumed:
 - Firewall rules are produced from typed application data, not operator-supplied expressions.
 - Secrets and query strings are excluded from default event storage.
 - Every policy-mode change and manual firewall operation is audited.
+- Browser passwords, opaque session tokens, and CSRF values are never logged or persisted in plaintext.
+- The WebUI bridge bounds direct-peer login attempts, request bodies, response bodies, and its in-memory peer-attempt map.
 
 ### Compatibility
 
@@ -409,13 +415,15 @@ The implementation must enforce these invariants:
 1. Fresh install starts in `observe` mode.
 2. No automatic block for a source configured as `proxied` or `observe_only`.
 3. No automatic ban for an allowlisted / protected address.
-4. No automatic CIDR broader than the configured maximum prefix size.
+4. M4 manual blocks are exact host addresses only; no broader prefix reaches the owned exact-address timeout sets.
 5. No unbounded ban duration or active set size.
 6. No global `flush ruleset` operation.
 7. No deletion of unowned nftables objects.
 8. Firewall failure never gets reported as a successful block.
 9. The operator can inspect the exact intended firewall plan before apply.
 10. A request log's client IP is not assumed to be the kernel-visible packet source without topology validation.
+11. M4 provisioning and emergency disable require a reviewed exact plan fingerprint, explicit authorization, a fresh verified structural signature, and an audit record.
+12. `runtime.control_uids` and `runtime.web_uids` must be distinct; WebUI forwarding additionally requires server-side session, CSRF, and role validation.
 
 ## 12. Acceptance criteria for v1
 

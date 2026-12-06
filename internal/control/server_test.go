@@ -1,16 +1,21 @@
 package control
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nginx-guard/nginx-guard/internal/app"
+	"github.com/nginx-guard/nginx-guard/internal/auth"
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
+	"github.com/nginx-guard/nginx-guard/internal/mitigation"
 )
 
 type stubService struct{}
@@ -44,7 +49,8 @@ func (stubService) FirewallStatus(context.Context) firewall.Status {
 }
 
 func (stubService) FirewallPlan(context.Context) firewall.PlanResult {
-	return firewall.PlanResult{}
+	plan, _ := firewall.NewPlan(firewall.PlanInput{TableName: firewall.DedicatedTableName, ChainName: "input", Integration: firewall.IntegrationManualJump, IPv4SetName: "blocked_v4", IPv6SetName: "blocked_v6", DefaultTimeout: time.Minute, MaximumElements: 1})
+	return firewall.PlanResult{Plan: plan, Preflight: firewall.DisabledStatus()}
 }
 
 func TestHandlerServesVersionedReadOnlyEndpoints(t *testing.T) {
@@ -199,3 +205,203 @@ func TestPrepareSocketPathRefusesRegularFile(t *testing.T) {
 		t.Fatal("prepareSocketPath() succeeded for regular file")
 	}
 }
+
+func TestMutationRoutesRejectRequestsWithoutVerifiedPeer(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(newHandler(&mutationStubService{}, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}}))
+	t.Cleanup(server.Close)
+	response, err := http.Post(server.URL+blocksPath, "application/json", bytes.NewBufferString(`{"target":"203.0.113.8","duration_ms":60000,"reason":"incident"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	assertErrorCode(t, response, http.StatusForbidden, "peer_unauthorized")
+}
+
+func TestMutationRoutesValidateJSONAndBrowserAuthorization(t *testing.T) {
+	t.Parallel()
+
+	service := &mutationStubService{}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	for _, test := range []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		session    string
+		csrf       string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "missing session", method: http.MethodPost, path: blocksPath, body: `{"target":"203.0.113.8","duration_ms":60000,"reason":"incident"}`, wantStatus: http.StatusUnauthorized, wantCode: "unauthenticated"},
+		{name: "viewer forbidden", method: http.MethodPost, path: blocksPath, body: `{"target":"203.0.113.8","duration_ms":60000,"reason":"incident"}`, session: "viewer", csrf: "csrf", wantStatus: http.StatusForbidden, wantCode: "forbidden"},
+		{name: "missing csrf", method: http.MethodPost, path: blocksPath, body: `{"target":"203.0.113.8","duration_ms":60000,"reason":"incident"}`, session: "operator", wantStatus: http.StatusForbidden, wantCode: "csrf_invalid"},
+		{name: "malformed json", method: http.MethodPost, path: blocksPath, body: `{`, session: "operator", csrf: "csrf", wantStatus: http.StatusBadRequest, wantCode: "invalid_request"},
+		{name: "unknown json field", method: http.MethodPost, path: blocksPath, body: `{"target":"203.0.113.8","duration_ms":60000,"reason":"incident","rule":"drop"}`, session: "operator", csrf: "csrf", wantStatus: http.StatusBadRequest, wantCode: "invalid_request"},
+		{name: "oversized json", method: http.MethodPost, path: blocksPath, body: `{"target":"203.0.113.8","duration_ms":60000,"reason":"` + strings.Repeat("x", 17000) + `"}`, session: "operator", csrf: "csrf", wantStatus: http.StatusBadRequest, wantCode: "invalid_request"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body)).WithContext(browserContext)
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set(SessionHeader, test.session)
+			request.Header.Set(CSRFHeader, test.csrf)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			assertRecorderErrorCode(t, response, test.wantStatus, test.wantCode)
+		})
+	}
+
+	request := httptest.NewRequest(http.MethodPost, blocksPath, strings.NewReader(`{"target":"203.0.113.8","duration_ms":60000,"reason":"incident"}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "operator")
+	request.Header.Set(CSRFHeader, "csrf")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated || service.added.Target != "203.0.113.8" || service.added.Duration != time.Minute {
+		t.Fatalf("authorized block response = %d %#v", response.Code, service.added)
+	}
+}
+
+func TestPeerAuthorizationExtractsLinuxUnixCredentials(t *testing.T) {
+	t.Parallel()
+
+	socketPath := filepath.Join(t.TempDir(), "daemon.sock")
+	server, err := NewServer(socketPath, &mutationStubService{}, PeerPolicy{ControlUIDs: []int{os.Getuid()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve() }()
+	t.Cleanup(func() {
+		context, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(context)
+		<-done
+	})
+
+	client, err := NewClient(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.AddBlock(context.Background(), BlockAddRequest{Target: "203.0.113.8", DurationMS: time.Minute.Milliseconds(), Reason: "incident"}); err != nil {
+		t.Fatalf("peer-authorized AddBlock() returned an error: %v", err)
+	}
+}
+
+type mutationStubService struct {
+	added mitigation.AddRequest
+}
+
+func (service mutationStubService) BootstrapAdmin(context.Context, string, string, string, string) (app.User, error) {
+	return app.User{ID: "admin", Role: "admin", Enabled: true}, nil
+}
+func (service mutationStubService) CreateUser(context.Context, string, string, string, string, string) (app.User, error) {
+	return app.User{ID: "user", Role: "viewer", Enabled: true}, nil
+}
+func (service mutationStubService) Users(context.Context) ([]app.User, error) { return nil, nil }
+func (service mutationStubService) DisableUser(context.Context, string, string, string) error {
+	return nil
+}
+func (service mutationStubService) ResetUserPassword(context.Context, string, string, string, string) error {
+	return nil
+}
+func (service mutationStubService) Login(_ context.Context, username, password, _, _, _ string) (auth.SessionCredentials, error) {
+	if username == "" || password == "" {
+		return auth.SessionCredentials{}, auth.ErrInvalidCredentials
+	}
+	return auth.SessionCredentials{Token: "operator", CSRFToken: "csrf", ExpiresAt: time.Now().Add(time.Hour), Principal: auth.Principal{UserID: "operator", Role: "operator", SessionID: "session"}}, nil
+}
+func (service mutationStubService) BrowserPrincipal(_ context.Context, token string) (auth.Principal, error) {
+	switch token {
+	case "operator":
+		return auth.Principal{UserID: "operator", Role: "operator", SessionID: "session"}, nil
+	case "viewer":
+		return auth.Principal{UserID: "viewer", Role: "viewer", SessionID: "viewer-session"}, nil
+	default:
+		return auth.Principal{}, auth.ErrUnauthenticated
+	}
+}
+func (service mutationStubService) ValidateBrowserCSRF(_ context.Context, _, value string) error {
+	if value != "csrf" {
+		return auth.ErrInvalidCSRF
+	}
+	return nil
+}
+func (service mutationStubService) Logout(context.Context, auth.Principal, string) error { return nil }
+func (service mutationStubService) AuthorizeFirewallPlan(context.Context, mitigation.Actor, string) (string, error) {
+	return "plan", nil
+}
+func (service mutationStubService) ProvisionFirewallFoundation(context.Context, mitigation.Actor, string, string) error {
+	return nil
+}
+func (service mutationStubService) EmergencyDisableFirewall(context.Context, mitigation.Actor, string) error {
+	return nil
+}
+func (service *mutationStubService) AddBlock(_ context.Context, request mitigation.AddRequest) (app.Block, error) {
+	service.added = request
+	return app.Block{ID: "block", Target: request.Target, State: "active", ExpiresAt: timePointer(time.Now().Add(request.Duration))}, nil
+}
+func (service mutationStubService) RemoveBlock(_ context.Context, request mitigation.RemoveRequest) (app.Block, error) {
+	return app.Block{ID: "block", Target: request.Target, State: "revoked"}, nil
+}
+func (service mutationStubService) Blocks(context.Context, app.BlockFilter) ([]app.Block, error) {
+	return nil, nil
+}
+func (service mutationStubService) AddAllow(_ context.Context, request mitigation.AllowRequest) (app.AllowEntry, error) {
+	return app.AllowEntry{ID: "allow", Target: request.Target}, nil
+}
+func (service mutationStubService) RemoveAllow(context.Context, mitigation.AllowRequest) error {
+	return nil
+}
+func (service mutationStubService) Allows(context.Context) ([]app.AllowEntry, error) { return nil, nil }
+func (service mutationStubService) Status(context.Context) (app.Status, error) {
+	return app.Status{}, nil
+}
+func (service mutationStubService) Sources(context.Context) ([]app.SourceStatus, error) {
+	return nil, nil
+}
+func (service mutationStubService) Events(context.Context, app.EventFilter) ([]app.EventSummary, error) {
+	return nil, nil
+}
+func (service mutationStubService) PolicyStatus(context.Context) (app.PolicyStatus, error) {
+	return app.PolicyStatus{}, nil
+}
+func (service mutationStubService) Decisions(context.Context, app.DecisionFilter) ([]app.DecisionSummary, error) {
+	return nil, nil
+}
+func (service mutationStubService) Diagnostics(context.Context) (app.Diagnostics, error) {
+	return app.Diagnostics{}, nil
+}
+func (service mutationStubService) FirewallStatus(context.Context) firewall.Status {
+	return firewall.DisabledStatus()
+}
+func (service mutationStubService) FirewallPlan(context.Context) firewall.PlanResult {
+	return firewall.PlanResult{}
+}
+
+func assertErrorCode(t *testing.T, response *http.Response, status int, code string) {
+	t.Helper()
+	if response.StatusCode != status {
+		t.Fatalf("status = %d, want %d", response.StatusCode, status)
+	}
+	var errorResponse ErrorResponse
+	if err := json.NewDecoder(response.Body).Decode(&errorResponse); err != nil || errorResponse.Code != code {
+		t.Fatalf("error response = %#v, %v, want %q", errorResponse, err, code)
+	}
+}
+
+func assertRecorderErrorCode(t *testing.T, response *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	if response.Code != status {
+		t.Fatalf("status = %d, want %d body=%s", response.Code, status, response.Body.String())
+	}
+	var errorResponse ErrorResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &errorResponse); err != nil || errorResponse.Code != code {
+		t.Fatalf("error response = %#v, %v, want %q", errorResponse, err, code)
+	}
+}
+
+func timePointer(value time.Time) *time.Time { return &value }

@@ -50,7 +50,7 @@ func run(configPath string) error {
 	if err := daemon.Start(runtimeContext); err != nil {
 		return err
 	}
-	server, err := control.NewServer(configuration.Runtime.Socket, daemon)
+	server, err := control.NewServer(configuration.Runtime.Socket, daemon, control.PeerPolicy{ControlUIDs: configuration.Runtime.ControlUIDs, WebUIDs: configuration.Runtime.WebUIDs})
 	if err != nil {
 		return err
 	}

@@ -29,10 +29,12 @@ type Config struct {
 
 // RuntimeConfig contains daemon-local paths and safe operating mode.
 type RuntimeConfig struct {
-	Socket   string `yaml:"socket"`
-	Database string `yaml:"database"`
-	LogLevel string `yaml:"log_level"`
-	Mode     string `yaml:"mode"`
+	Socket      string `yaml:"socket"`
+	Database    string `yaml:"database"`
+	LogLevel    string `yaml:"log_level"`
+	Mode        string `yaml:"mode"`
+	ControlUIDs []int  `yaml:"control_uids"`
+	WebUIDs     []int  `yaml:"web_uids"`
 }
 
 // SourceConfig describes a structured Nginx input source.

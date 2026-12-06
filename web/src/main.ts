@@ -1,26 +1,23 @@
 import { APIError, api } from "./api";
 import type {
+  AllowEntry,
+  Block,
   DaemonStatus,
   DecisionSummary,
   DiagnosticCheck,
   PolicyStatus,
+  Principal,
   SourceStatus,
 } from "./contracts";
-import {
-  fixtureChecks,
-  fixtureDecisions,
-  fixturePolicy,
-  fixtureSources,
-  fixtureStatus,
-} from "./fixtures";
 import { hrefForRoute, routeFromHash, type Route } from "./router";
 import { applyTheme, loadTheme, saveTheme, type Theme } from "./theme";
 import "./styles.css";
 
-type LoadState = "loading" | "fixture" | "ready" | "disconnected" | "empty";
+type SessionState = "checking" | "unauthenticated" | "authenticated" | "error";
+type DataState = "idle" | "loading" | "ready" | "empty" | "error";
 
 interface DashboardModel {
-  state: LoadState;
+  state: DataState;
   status?: DaemonStatus;
   policy?: PolicyStatus;
   sources: SourceStatus[];
@@ -29,31 +26,133 @@ interface DashboardModel {
   error?: string;
 }
 
+interface OperationsModel {
+  blocks: Block[];
+  allows: AllowEntry[];
+  blocksState: DataState;
+  allowsState: DataState;
+  error?: string;
+  notice?: string;
+}
+
 const rootElement = document.querySelector<HTMLDivElement>("#app");
 if (!rootElement) {
   throw new Error("WebUI root element is missing.");
 }
-const appRoot: HTMLDivElement = rootElement;
 
+const appRoot = rootElement;
 let currentRoute = routeFromHash(window.location.hash);
 let currentTheme: Theme = loadTheme();
-let dashboard: DashboardModel = fixtureDashboard();
+let sessionState: SessionState = "checking";
+let principal: Principal | undefined;
+let sessionError = "";
+let dashboard: DashboardModel = emptyDashboard("idle");
+let operations: OperationsModel = {
+  blocks: [],
+  allows: [],
+  blocksState: "idle",
+  allowsState: "idle",
+};
 let activeRequest: AbortController | undefined;
 
 applyTheme(currentTheme);
 render();
+void bootstrapSession();
 
 window.addEventListener("hashchange", () => {
   currentRoute = routeFromHash(window.location.hash);
   render();
+  if (sessionState === "authenticated") {
+    void loadRouteData();
+  }
 });
+
+async function bootstrapSession(): Promise<void> {
+  sessionState = "checking";
+  sessionError = "";
+  render();
+  try {
+    const response = await api.session();
+    principal = response.principal;
+    sessionState = "authenticated";
+    await loadRouteData();
+  } catch (error) {
+    principal = undefined;
+    sessionState =
+      error instanceof APIError && error.status === 401
+        ? "unauthenticated"
+        : "error";
+    sessionError = apiMessage(
+      error,
+      "The WebUI cannot verify the current session.",
+    );
+    render();
+  }
+}
+
+async function login(form: HTMLFormElement): Promise<void> {
+  const formData = new FormData(form);
+  const username = String(formData.get("username") || "");
+  const password = String(formData.get("password") || "");
+  const errorElement = form.querySelector<HTMLElement>("[data-login-error]");
+  const submit = form.querySelector<HTMLButtonElement>("button[type='submit']");
+  if (errorElement) errorElement.textContent = "";
+  if (submit) {
+    submit.disabled = true;
+    submit.textContent = "Signing in…";
+  }
+  try {
+    const response = await api.login(username, password);
+    principal = response.principal;
+    sessionState = "authenticated";
+    await loadRouteData();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "The sign-in request could not be completed.",
+      );
+    if (submit) {
+      submit.disabled = false;
+      submit.textContent = "Sign in";
+    }
+  }
+}
+
+async function logout(): Promise<void> {
+  try {
+    await api.logout();
+  } finally {
+    principal = undefined;
+    sessionState = "unauthenticated";
+    dashboard = emptyDashboard("idle");
+    operations = {
+      blocks: [],
+      allows: [],
+      blocksState: "idle",
+      allowsState: "idle",
+    };
+    render();
+  }
+}
+
+async function loadRouteData(): Promise<void> {
+  if (currentRoute === "blocks") {
+    await loadBlocks();
+    return;
+  }
+  if (currentRoute === "allows") {
+    await loadAllows();
+    return;
+  }
+  await loadDashboard();
+}
 
 async function loadDashboard(): Promise<void> {
   activeRequest?.abort();
   activeRequest = new AbortController();
-  dashboard = { state: "loading", sources: [], decisions: [], checks: [] };
+  dashboard = emptyDashboard("loading");
   render();
-
   try {
     const [
       statusResponse,
@@ -77,73 +176,225 @@ async function loadDashboard(): Promise<void> {
       checks: diagnosticsResponse.diagnostics.checks,
     };
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
-      return;
-    }
-    dashboard = {
-      state: "disconnected",
-      sources: [],
-      decisions: [],
-      checks: [],
-      error:
-        error instanceof APIError
-          ? error.message
-          : "The WebUI could not load foundation data.",
+    if (error instanceof DOMException && error.name === "AbortError") return;
+    handleDataError(error, "The WebUI could not load daemon data.");
+    return;
+  }
+  render();
+}
+
+async function loadBlocks(): Promise<void> {
+  operations = { ...operations, blocksState: "loading", error: undefined };
+  render();
+  try {
+    const response = await api.blocks();
+    operations = {
+      ...operations,
+      blocks: response.blocks,
+      blocksState: response.blocks.length === 0 ? "empty" : "ready",
+    };
+  } catch (error) {
+    operations = {
+      ...operations,
+      blocksState: "error",
+      error: apiMessage(error, "The block list could not be loaded."),
     };
   }
   render();
 }
 
-function fixtureDashboard(): DashboardModel {
-  return {
-    state: "fixture",
-    status: fixtureStatus,
-    policy: fixturePolicy,
-    sources: fixtureSources,
-    decisions: fixtureDecisions,
-    checks: fixtureChecks,
-  };
+async function loadAllows(): Promise<void> {
+  operations = { ...operations, allowsState: "loading", error: undefined };
+  render();
+  try {
+    const response = await api.allows();
+    operations = {
+      ...operations,
+      allows: response.allows,
+      allowsState: response.allows.length === 0 ? "empty" : "ready",
+    };
+  } catch (error) {
+    operations = {
+      ...operations,
+      allowsState: "error",
+      error: apiMessage(error, "The allowlist could not be loaded."),
+    };
+  }
+  render();
+}
+
+async function addBlock(form: HTMLFormElement): Promise<void> {
+  const formData = new FormData(form);
+  const target = String(formData.get("target") || "");
+  const durationMinutes = Number(formData.get("duration") || 0);
+  const reason = String(formData.get("reason") || "");
+  await performOperation(form, async () => {
+    await api.addBlock(target, durationMinutes * 60_000, reason);
+    operations.notice =
+      "The daemon confirmed the temporary block in its owned firewall set.";
+    await loadBlocks();
+  });
+}
+
+async function removeBlock(target: string): Promise<void> {
+  const reason = window.prompt(`Reason for revoking ${target}:`);
+  if (!reason) return;
+  operations = { ...operations, error: undefined, notice: undefined };
+  render();
+  try {
+    await api.removeBlock(target, reason);
+    operations.notice =
+      "The daemon confirmed that the address was removed from its owned firewall set.";
+    await loadBlocks();
+  } catch (error) {
+    operations = {
+      ...operations,
+      error: apiMessage(error, "The block could not be revoked."),
+    };
+    render();
+  }
+}
+
+async function addAllow(form: HTMLFormElement): Promise<void> {
+  const formData = new FormData(form);
+  const target = String(formData.get("target") || "");
+  const reason = String(formData.get("reason") || "");
+  await performOperation(form, async () => {
+    await api.addAllow(target, reason);
+    operations.notice =
+      "The allowlist exemption is active. It does not create or change a block.";
+    await loadAllows();
+  });
+}
+
+async function removeAllow(target: string): Promise<void> {
+  const reason = window.prompt(
+    `Reason for removing ${target} from the allowlist:`,
+  );
+  if (!reason) return;
+  operations = { ...operations, error: undefined, notice: undefined };
+  render();
+  try {
+    await api.removeAllow(target, reason);
+    operations.notice =
+      "The allowlist exemption was removed. No block was created.";
+    await loadAllows();
+  } catch (error) {
+    operations = {
+      ...operations,
+      error: apiMessage(error, "The allowlist entry could not be removed."),
+    };
+    render();
+  }
+}
+
+async function performOperation(
+  form: HTMLFormElement,
+  operation: () => Promise<void>,
+): Promise<void> {
+  const errorElement = form.querySelector<HTMLElement>("[data-form-error]");
+  const submit = form.querySelector<HTMLButtonElement>("button[type='submit']");
+  if (errorElement) errorElement.textContent = "";
+  if (submit) submit.disabled = true;
+  try {
+    await operation();
+    form.reset();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "The operation could not be completed.",
+      );
+  } finally {
+    if (submit) submit.disabled = false;
+  }
+}
+
+function handleDataError(error: unknown, fallback: string): void {
+  if (error instanceof APIError && error.status === 401) {
+    principal = undefined;
+    sessionState = "unauthenticated";
+    dashboard = emptyDashboard("idle");
+    render();
+    return;
+  }
+  dashboard = emptyDashboard("error");
+  dashboard.error = apiMessage(error, fallback);
+  render();
+}
+
+function emptyDashboard(state: DataState): DashboardModel {
+  return { state, sources: [], decisions: [], checks: [] };
 }
 
 function render(): void {
+  if (sessionState !== "authenticated" || !principal) {
+    appRoot.innerHTML = loginView();
+    bindInteractions();
+    return;
+  }
   appRoot.innerHTML = `
     <a class="skip-link" href="#workspace">Skip to workspace</a>
     <div class="app-shell">
       <aside class="sidebar" aria-label="Primary navigation">
-        <a class="wordmark" href="${hrefForRoute("overview")}" aria-label="nginx-guard overview">
-          <span class="wordmark-mark" aria-hidden="true">NG</span>
-          <span>nginx-guard</span>
-        </a>
+        <a class="wordmark" href="${hrefForRoute("overview")}" aria-label="nginx-guard overview"><span class="wordmark-mark" aria-hidden="true">NG</span><span>nginx-guard</span></a>
         <nav class="nav-list">
           ${navLink("overview", "Overview")}
           ${navLink("decisions", "Decisions")}
+          ${navLink("blocks", "Blocks")}
+          ${navLink("allows", "Allowlists")}
           ${navLink("system", "System")}
         </nav>
-        <div class="sidebar-note">
-          <span class="mode-label">M2 observe mode</span>
-          <p>Recommendations explain observed behavior. No firewall changes are available.</p>
-        </div>
+        <div class="sidebar-note"><span class="mode-label">${escapeHTML(principal.role)} session</span><p>Every operational action is authorized and audited by the daemon.</p></div>
       </aside>
       <div class="workspace-frame">
         <header class="topbar">
-          <div>
-            <p class="eyebrow">LOCAL CONTROL PLANE</p>
-            <p class="topbar-context">${topbarContext()}</p>
-          </div>
-          <div class="topbar-actions">
-            <span class="connection-state ${dashboard.state}" aria-live="polite">${connectionLabel()}</span>
-            <button class="icon-button" type="button" data-action="theme" aria-label="Switch to ${currentTheme === "light" ? "dark" : "light"} theme">
-              ${currentTheme === "light" ? "Dark workspace" : "Light workspace"}
-            </button>
-          </div>
+          <div><p class="eyebrow">LOCAL CONTROL PLANE</p><p class="topbar-context">${topbarContext()}</p></div>
+          <div class="topbar-actions"><span class="connection-state ready">${escapeHTML(principal.username)} · ${escapeHTML(principal.role)}</span><button class="icon-button" type="button" data-action="logout">Sign out</button><button class="icon-button" type="button" data-action="theme" aria-label="Switch to ${currentTheme === "light" ? "dark" : "light"} theme">${currentTheme === "light" ? "Dark workspace" : "Light workspace"}</button></div>
         </header>
-        <main class="workspace" id="workspace" tabindex="-1">
-          ${currentRoute === "overview" ? overviewView() : currentRoute === "decisions" ? decisionsView() : systemView()}
-        </main>
+        <main class="workspace" id="workspace" tabindex="-1">${routeView()}</main>
       </div>
     </div>
   `;
   bindInteractions();
+}
+
+function loginView(): string {
+  const title =
+    sessionState === "checking"
+      ? "Checking local session"
+      : sessionState === "error"
+        ? "Local control plane unavailable"
+        : "Sign in to the local control plane";
+  const detail =
+    sessionState === "checking"
+      ? "Verifying the daemon-backed browser session."
+      : sessionState === "error"
+        ? sessionError
+        : "Use a local nginx-guard account. Browser credentials are verified by the daemon; this process does not open SQLite or nftables.";
+  return `
+    <main class="login-layout" aria-labelledby="login-title">
+      <section class="login-context"><p class="eyebrow">NGINX-GUARD</p><h1 id="login-title">${escapeHTML(title)}</h1><p>${escapeHTML(detail)}</p><dl><div><dt>Control boundary</dt><dd>Unix socket</dd></div><div><dt>Firewall privilege</dt><dd>Daemon only</dd></div><div><dt>Browser binding</dt><dd>Loopback only</dd></div></dl></section>
+      <section class="login-panel">
+        ${sessionState === "checking" ? `<div class="state-panel state-loading"><div><p class="eyebrow">CONTACTING DAEMON</p><h2>Checking session</h2><p>Waiting for the local authenticated API.</p></div></div>` : `<form class="login-card" data-form="login"><p class="eyebrow">LOCAL ACCOUNT</p><h2>Operator sign in</h2><p class="form-copy">A successful sign-in creates a server-side session. Passwords are never stored in this browser.</p><label>Username<input name="username" autocomplete="username" required minlength="3" maxlength="64"></label><label>Password<input name="password" type="password" autocomplete="current-password" required minlength="12" maxlength="256"></label><p class="form-error" data-login-error aria-live="polite"></p><button class="primary-button" type="submit">Sign in</button></form>`}
+      </section>
+    </main>
+  `;
+}
+
+function routeView(): string {
+  switch (currentRoute) {
+    case "blocks":
+      return blocksView();
+    case "allows":
+      return allowsView();
+    case "decisions":
+      return decisionsView();
+    case "system":
+      return systemView();
+    default:
+      return overviewView();
+  }
 }
 
 function navLink(route: Route, label: string): string {
@@ -152,117 +403,42 @@ function navLink(route: Route, label: string): string {
 }
 
 function overviewView(): string {
-  return `
-    <section class="page-heading" aria-labelledby="overview-title">
-      <div>
-        <p class="eyebrow">SERVICE STATE</p>
-        <h1 id="overview-title">Observe safely before enforcing.</h1>
-        <p class="lede">This foundation validates configuration, preserves durable control-plane state, and keeps firewall mutation unavailable.</p>
-      </div>
-      <button class="primary-button" type="button" data-action="load-api">Attempt local API</button>
-    </section>
-    ${dashboardStateView()}
-  `;
+  return `<section class="page-heading" aria-labelledby="overview-title"><div><p class="eyebrow">SERVICE STATE</p><h1 id="overview-title">Observe safely. Intervene deliberately.</h1><p class="lede">The daemon owns policy, durable state, authorization, audit records, and firewall confirmation. Automatic enforcement remains disabled.</p></div><button class="primary-button" type="button" data-action="refresh">Refresh live state</button></section>${dashboardStateView()}`;
 }
 
 function dashboardStateView(): string {
-  switch (dashboard.state) {
-    case "loading":
-      return panel(
-        "Loading daemon state",
-        "Checking the local HTTP API for configured sources and daemon readiness.",
-        "loading",
-      );
-    case "fixture":
-      return `${fixtureNotice()}${readyDashboard()}`;
-    case "disconnected":
-      return panel(
-        "Daemon API is not connected",
-        `${dashboard.error ?? "The WebUI cannot retrieve daemon status."} Start nginx-guardd, then refresh this view.`,
-        "error",
-        true,
-      );
-    case "empty":
-      return panel(
-        "No configured sources",
-        "The daemon is reachable but it has no sources to show. Add a source to the YAML configuration and restart the daemon.",
-        "empty",
-      );
-    case "ready":
-      return readyDashboard();
-  }
-}
-
-function fixtureNotice(): string {
-  return `
-    <section class="fixture-notice" aria-label="Fixture preview notice">
-      <div>
-        <p class="eyebrow">FIXTURE PREVIEW</p>
-        <p>These values illustrate the M1 layout. They are not live daemon telemetry.</p>
-      </div>
-      <button class="secondary-button" type="button" data-action="load-api">Attempt local API</button>
-    </section>
-  `;
-}
-
-function readyDashboard(): string {
-  const status = dashboard.status;
-  if (!status) {
+  if (dashboard.state === "loading")
     return panel(
-      "Daemon state is incomplete",
-      "The daemon response did not contain a status payload. Refresh this view to try again.",
+      "Loading daemon state",
+      "Checking authenticated local control-plane data.",
+      "loading",
+    );
+  if (dashboard.state === "error")
+    return panel(
+      "Daemon data is unavailable",
+      dashboard.error || "The authenticated API could not return daemon state.",
       "error",
       true,
     );
-  }
-  return `
-    <section class="focus-panel" aria-labelledby="service-summary-title">
-      <div class="focus-copy">
-        <p class="eyebrow">CURRENT OPERATING MODE</p>
-        <h2 id="service-summary-title">${escapeHTML(status.mode)}</h2>
-        <p>${escapeHTML(status.enforcement.reason)}</p>
-      </div>
-      <dl class="service-facts">
-        <div><dt>Daemon health</dt><dd>${escapeHTML(status.health.state)}</dd></div>
-        <div><dt>Database</dt><dd>${escapeHTML(status.health.database)}</dd></div>
-        <div><dt>Ingestion</dt><dd>${escapeHTML(status.health.ingestion)}</dd></div>
-        <div><dt>Queue</dt><dd>${status.queue.depth} / ${status.queue.capacity}</dd></div>
-        <div><dt>Dropped</dt><dd>${status.queue.dropped}</dd></div>
-      </dl>
-    </section>
-    <section class="content-section" aria-labelledby="sources-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">CONFIGURATION</p>
-          <h2 id="sources-title">Configured sources</h2>
-        </div>
-        <a class="text-link" href="${hrefForRoute("system")}">Review diagnostics</a>
-      </div>
-      <div class="source-list">
-        ${dashboard.sources.map(sourceRow).join("")}
-      </div>
-    </section>
-    ${recommendationSummary()}
-  `;
+  if (dashboard.state === "empty")
+    return panel(
+      "No configured sources",
+      "The daemon is reachable but no sources are available to this session. Add a source in YAML, then restart the daemon.",
+      "empty",
+    );
+  const status = dashboard.status;
+  if (!status)
+    return panel(
+      "Daemon state is incomplete",
+      "Refresh this view to request the authenticated daemon status again.",
+      "error",
+      true,
+    );
+  return `<section class="focus-panel" aria-labelledby="service-summary-title"><div class="focus-copy"><p class="eyebrow">CURRENT OPERATING MODE</p><h2 id="service-summary-title">${escapeHTML(status.mode)}</h2><p>${escapeHTML(status.enforcement.reason)}</p></div><dl class="service-facts"><div><dt>Daemon health</dt><dd>${escapeHTML(status.health.state)}</dd></div><div><dt>Database</dt><dd>${escapeHTML(status.health.database)}</dd></div><div><dt>Ingestion</dt><dd>${escapeHTML(status.health.ingestion)}</dd></div><div><dt>Firewall</dt><dd>${escapeHTML(status.health.firewall)}</dd></div><div><dt>Queue</dt><dd>${status.queue.depth} / ${status.queue.capacity}</dd></div><div><dt>Dropped</dt><dd>${status.queue.dropped}</dd></div></dl></section><section class="content-section" aria-labelledby="sources-title"><div class="section-heading"><div><p class="eyebrow">CONFIGURATION</p><h2 id="sources-title">Configured sources</h2></div><a class="text-link" href="${hrefForRoute("system")}">Review diagnostics</a></div><div class="source-list">${dashboard.sources.map(sourceRow).join("")}</div></section>${recommendationSummary()}`;
 }
 
 function sourceRow(source: SourceStatus): string {
-  return `
-    <article class="source-row">
-      <div>
-        <h3>${escapeHTML(source.id)}</h3>
-        <p>${escapeHTML(source.default_vhost || "No default vhost")}</p>
-      </div>
-      <dl class="source-meta">
-        <div><dt>Topology</dt><dd>${escapeHTML(source.topology)}</dd></div>
-        <div><dt>State</dt><dd>${escapeHTML(source.state)}</dd></div>
-        <div><dt>Events</dt><dd>${source.events_total}</dd></div>
-        <div><dt>Decisions</dt><dd>${source.decisions_total}</dd></div>
-        <div><dt>Recommendations</dt><dd>${source.recommendations_total}</dd></div>
-        <div><dt>Invalid</dt><dd>${source.invalid_total}</dd></div>
-      </dl>
-    </article>
-  `;
+  return `<article class="source-row"><div><h3>${escapeHTML(source.id)}</h3><p>${escapeHTML(source.default_vhost || "No default vhost")}</p></div><dl class="source-meta"><div><dt>Topology</dt><dd>${escapeHTML(source.topology)}</dd></div><div><dt>State</dt><dd>${escapeHTML(source.state)}</dd></div><div><dt>Events</dt><dd>${source.events_total}</dd></div><div><dt>Decisions</dt><dd>${source.decisions_total}</dd></div><div><dt>Recommendations</dt><dd>${source.recommendations_total}</dd></div><div><dt>Invalid</dt><dd>${source.invalid_total}</dd></div></dl></article>`;
 }
 
 function recommendationSummary(): string {
@@ -270,155 +446,168 @@ function recommendationSummary(): string {
     (decision) => decision.action === "recommend_block",
   );
   const policy = dashboard.policy;
-  return `
-    <section class="content-section recommendation-section" aria-labelledby="recommendation-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">DETECTION SUMMARY</p>
-          <h2 id="recommendation-title">Observe-mode recommendations</h2>
-        </div>
-        <a class="text-link" href="${hrefForRoute("decisions")}">Inspect decisions</a>
-      </div>
-      <div class="recommendation-panel">
-        <div>
-          <p class="recommendation-count">${recommendations.length}</p>
-          <p class="recommendation-detail">Recent records at or above the recommendation threshold. They do not create blocks.</p>
-        </div>
-        ${policy ? `<dl class="policy-facts"><div><dt>Policy</dt><dd>${escapeHTML(policy.id)} v${policy.version}</dd></div><div><dt>Window</dt><dd>${formatWindow(policy.window_ms)}</dd></div><div><dt>Scope</dt><dd>${escapeHTML(policy.default_scope)}</dd></div></dl>` : ""}
-      </div>
-    </section>
-  `;
+  return `<section class="content-section recommendation-section" aria-labelledby="recommendation-title"><div class="section-heading"><div><p class="eyebrow">DETECTION SUMMARY</p><h2 id="recommendation-title">Observe-mode recommendations</h2></div><a class="text-link" href="${hrefForRoute("decisions")}">Inspect decisions</a></div><div class="recommendation-panel"><div><p class="recommendation-count">${recommendations.length}</p><p class="recommendation-detail">Recent policy records at or above the recommendation threshold. They do not create automatic blocks.</p></div>${policy ? `<dl class="policy-facts"><div><dt>Policy</dt><dd>${escapeHTML(policy.id)} v${policy.version}</dd></div><div><dt>Window</dt><dd>${formatWindow(policy.window_ms)}</dd></div><div><dt>Scope</dt><dd>${escapeHTML(policy.default_scope)}</dd></div></dl>` : ""}</div></section>`;
 }
 
 function decisionsView(): string {
-  return `
-    <section class="page-heading compact" aria-labelledby="decisions-title">
-      <div>
-        <p class="eyebrow">DECISION EXPLORER</p>
-        <h1 id="decisions-title">See why a recommendation appeared.</h1>
-        <p class="lede">Recent decisions retain only normalized addresses, vhost context, scores, and bounded signal evidence. They do not retain raw log lines or query strings.</p>
-      </div>
-      <button class="primary-button" type="button" data-action="load-api">Attempt local API</button>
-    </section>
-    ${decisionStateView()}
-  `;
+  return `<section class="page-heading compact" aria-labelledby="decisions-title"><div><p class="eyebrow">DECISION EXPLORER</p><h1 id="decisions-title">See why a recommendation appeared.</h1><p class="lede">Recent decisions retain normalized addresses, bounded signal evidence, and explainable scores. They do not retain raw log lines or query strings.</p></div><button class="primary-button" type="button" data-action="refresh">Refresh decisions</button></section>${decisionStateView()}`;
 }
 
 function decisionStateView(): string {
-  if (dashboard.state === "loading") {
+  if (dashboard.state === "loading")
     return panel(
       "Loading recent decisions",
       "Requesting the bounded policy decision snapshot.",
       "loading",
     );
-  }
-  if (dashboard.state === "disconnected") {
+  if (dashboard.state === "error")
     return panel(
       "Decision data is unavailable",
-      "The WebUI cannot retrieve daemon policy data. Start nginx-guardd, then retry this read-only view.",
+      dashboard.error || "Retry the authenticated control-plane request.",
       "error",
       true,
     );
-  }
-  if (dashboard.decisions.length === 0) {
+  if (dashboard.decisions.length === 0)
     return panel(
       "No decisions are retained",
-      "The daemon has not processed canonical events into the bounded decision buffer yet. Generate traffic or replay a policy from the CLI to inspect results.",
+      "The daemon has not processed canonical events into the bounded decision buffer yet.",
       "empty",
     );
-  }
-  return `${dashboard.state === "fixture" ? fixtureNotice() : ""}${decisionExplorer()}`;
+  return decisionExplorer();
 }
 
 function decisionExplorer(): string {
   const policy = dashboard.policy;
-  return `
-    ${policy ? `<section class="decision-policy-bar"><span>Policy ${escapeHTML(policy.id)} v${policy.version}</span><span>${escapeHTML(policy.default_scope)} scope</span><span>${formatWindow(policy.window_ms)} window</span><span>${policy.vhost_overrides} vhost override${policy.vhost_overrides === 1 ? "" : "s"}</span></section>` : ""}
-    <section class="decision-list" aria-label="Recent decisions">
-      ${dashboard.decisions.map(decisionRow).join("")}
-    </section>
-  `;
+  return `${policy ? `<section class="decision-policy-bar"><span>Policy ${escapeHTML(policy.id)} v${policy.version}</span><span>${escapeHTML(policy.default_scope)} scope</span><span>${formatWindow(policy.window_ms)} window</span><span>${policy.vhost_overrides} vhost override${policy.vhost_overrides === 1 ? "" : "s"}</span></section>` : ""}<section class="decision-list" aria-label="Recent decisions">${dashboard.decisions.map(decisionRow).join("")}</section>`;
 }
 
 function decisionRow(decision: DecisionSummary): string {
-  const signalRows =
+  const signals =
     decision.signals.length === 0
       ? '<p class="signal-empty">No threshold signal contributed to this decision.</p>'
       : `<ul class="signal-list">${decision.signals.map((signal) => `<li><code>${escapeHTML(signal.code)}</code><span>${formatValue(signal.observed)} / ${formatValue(signal.threshold)} in ${formatWindow(signal.window_ms)}, weight ${signal.weight}</span></li>`).join("")}</ul>`;
-  return `
-    <article class="decision-row">
-      <header>
-        <div><p class="decision-time">${escapeHTML(formatTimestamp(decision.occurred_at))}</p><h2>${escapeHTML(decision.client_ip)}</h2><p>${escapeHTML(decision.vhost || "No vhost")}, ${escapeHTML(decision.source_id)}</p></div>
-        <div class="decision-state"><span class="status-label state-${escapeHTML(decision.action)}">${escapeHTML(decision.action.replace("_", " "))}</span><strong>${decision.score}</strong><span>score</span></div>
-      </header>
-      <p class="decision-explanation"><code>${escapeHTML(decision.reason_code)}</code> ${escapeHTML(decision.explanation)}</p>
-      ${signalRows}
-    </article>
-  `;
+  return `<article class="decision-row"><header><div><p class="decision-time">${escapeHTML(formatTimestamp(decision.occurred_at))}</p><h2>${escapeHTML(decision.client_ip)}</h2><p>${escapeHTML(decision.vhost || "No vhost")}, ${escapeHTML(decision.source_id)}</p></div><div class="decision-state"><span class="status-label state-${escapeHTML(decision.action)}">${escapeHTML(decision.action.replace("_", " "))}</span><strong>${decision.score}</strong><span>score</span></div></header><p class="decision-explanation"><code>${escapeHTML(decision.reason_code)}</code> ${escapeHTML(decision.explanation)}</p>${signals}</article>`;
 }
 
-function systemView(): string {
-  return `
-    <section class="page-heading compact" aria-labelledby="system-title">
-      <div>
-        <p class="eyebrow">DIAGNOSTICS</p>
-        <h1 id="system-title">Current safety posture.</h1>
-        <p class="lede">Checks are read-only. Firewall inspection and dry-run planning are available through the daemon; browser forwarding remains deferred.</p>
-      </div>
-      <button class="primary-button" type="button" data-action="load-api">Attempt local API</button>
-    </section>
-    ${systemStateView()}
-  `;
+function blocksView(): string {
+  const canManage = canManageOperations();
+  return `<section class="page-heading compact" aria-labelledby="blocks-title"><div><p class="eyebrow">MANUAL MITIGATION</p><h1 id="blocks-title">Temporary blocks with confirmed kernel state.</h1><p class="lede">A block becomes active only after the daemon verifies its typed update in the owned IPv4 or IPv6 timeout set.</p></div><button class="primary-button" type="button" data-action="refresh-blocks">Refresh blocks</button></section>${operationsNotice()}${canManage ? blockForm() : permissionNote("Only operators and administrators can add or revoke temporary blocks.")}${blocksStateView()}`;
 }
 
-function systemStateView(): string {
-  if (dashboard.state === "loading") {
+function blockForm(): string {
+  return `<section class="operation-form"><div><p class="eyebrow">ADD TEMPORARY BLOCK</p><h2>Address-level intervention</h2><p>Host addresses and explicit <code>/32</code> or <code>/128</code> forms only. The current owned firewall foundation does not accept broader prefixes.</p></div><form data-form="block"><label>Address or host CIDR<input name="target" placeholder="203.0.113.8 or 2001:db8::8" required></label><label>Duration (minutes)<input name="duration" type="number" min="1" step="1" value="10" required></label><label>Reason<textarea name="reason" maxlength="512" required placeholder="Describe the operator-reviewed reason"></textarea></label><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Confirm temporary block</button></form></section>`;
+}
+
+function blocksStateView(): string {
+  if (operations.blocksState === "loading")
     return panel(
-      "Loading diagnostics",
-      "Requesting the bounded daemon diagnostic checks.",
+      "Loading manual blocks",
+      "Reading durable block state and confirmed enforcement results.",
       "loading",
     );
-  }
-  if (dashboard.state === "fixture") {
-    return `${fixtureNotice()}${diagnosticList()}`;
-  }
-  if (dashboard.state === "disconnected") {
+  if (operations.blocksState === "error")
     return panel(
-      "Diagnostics are unavailable",
-      "Start nginx-guardd, then run the checks again. The browser cannot access SQLite or nftables directly.",
+      "Blocks are unavailable",
+      operations.error || "Retry the authenticated block request.",
       "error",
       true,
     );
-  }
-  if (dashboard.checks.length === 0) {
+  if (operations.blocksState === "empty")
     return panel(
-      "No diagnostic checks returned",
-      "The daemon returned no diagnostic records. Refresh the view after checking daemon logs.",
+      "No manual blocks",
+      "No temporary blocks are currently retained. An operator can add a validated address-level block above.",
       "empty",
     );
-  }
-  return diagnosticList();
+  return `<section class="operation-list" aria-label="Manual blocks">${operations.blocks.map(blockRow).join("")}</section>`;
 }
 
-function diagnosticList(): string {
-  return `
-      <section class="diagnostic-list" aria-label="Diagnostic checks">
-        ${dashboard.checks.map(diagnosticRow).join("")}
-      </section>
-      <section class="foundation-note">
-        <p class="eyebrow">MILESTONE BOUNDARY</p>
-        <p>Manual blocks, enforcement plans, browser authentication, and API forwarding are not presented as available until their required safety controls are implemented.</p>
-      </section>
-    `;
+function blockRow(block: Block): string {
+  const action =
+    canManageOperations() && block.state === "active"
+      ? `<button class="secondary-button" type="button" data-remove-block="${escapeAttribute(block.target)}">Revoke block</button>`
+      : "";
+  return `<article class="operation-row"><div><div class="operation-row-heading"><code>${escapeHTML(block.target)}</code><span class="status-label state-${escapeHTML(block.state)}">${escapeHTML(block.state)}</span></div><p>${escapeHTML(block.reason)}</p><dl class="operation-meta"><div><dt>Expiry</dt><dd>${block.expires_at ? escapeHTML(formatTimestamp(block.expires_at)) : "Not recorded"}</dd></div><div><dt>Created by</dt><dd>${escapeHTML(block.created_by)}</dd></div><div><dt>Firewall result</dt><dd>${block.sync_error ? escapeHTML(block.sync_error) : "confirmed"}</dd></div></dl></div>${action}</article>`;
+}
+
+function allowsView(): string {
+  const canManage = canManageOperations();
+  return `<section class="page-heading compact" aria-labelledby="allows-title"><div><p class="eyebrow">ADDRESS EXEMPTIONS</p><h1 id="allows-title">Protect known addresses before blocking.</h1><p class="lede">Allowlists are evaluated by the daemon before a manual block is created. Removing an exemption never creates a block.</p></div><button class="primary-button" type="button" data-action="refresh-allows">Refresh allowlists</button></section>${operationsNotice()}${canManage ? allowForm() : permissionNote("Only operators and administrators can manage address exemptions.")}${allowsStateView()}`;
+}
+
+function allowForm(): string {
+  return `<section class="operation-form"><div><p class="eyebrow">ADD ALLOWLIST ENTRY</p><h2>Persistent exemption</h2><p>Enter a canonical address or CIDR that must be excluded from future manual and automatic mitigation decisions.</p></div><form data-form="allow"><label>Address or CIDR<input name="target" placeholder="2001:db8::/64" required></label><label>Reason<textarea name="reason" maxlength="512" required placeholder="Describe why this range must remain protected"></textarea></label><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Add exemption</button></form></section>`;
+}
+
+function allowsStateView(): string {
+  if (operations.allowsState === "loading")
+    return panel(
+      "Loading exemptions",
+      "Reading current daemon-managed allowlist entries.",
+      "loading",
+    );
+  if (operations.allowsState === "error")
+    return panel(
+      "Allowlists are unavailable",
+      operations.error || "Retry the authenticated allowlist request.",
+      "error",
+      true,
+    );
+  if (operations.allowsState === "empty")
+    return panel(
+      "No allowlist entries",
+      "No operator-managed exemptions are configured in durable state.",
+      "empty",
+    );
+  return `<section class="operation-list" aria-label="Allowlist entries">${operations.allows.map(allowRow).join("")}</section>`;
+}
+
+function allowRow(entry: AllowEntry): string {
+  const action = canManageOperations()
+    ? `<button class="secondary-button" type="button" data-remove-allow="${escapeAttribute(entry.target)}">Remove exemption</button>`
+    : "";
+  return `<article class="operation-row"><div><div class="operation-row-heading"><code>${escapeHTML(entry.target)}</code><span class="status-label state-allow">allowlisted</span></div><p>${escapeHTML(entry.reason)}</p><dl class="operation-meta"><div><dt>Created by</dt><dd>${escapeHTML(entry.created_by)}</dd></div><div><dt>Created</dt><dd>${escapeHTML(formatTimestamp(entry.created_at))}</dd></div></dl></div>${action}</article>`;
+}
+
+function systemView(): string {
+  return `<section class="page-heading compact" aria-labelledby="system-title"><div><p class="eyebrow">DIAGNOSTICS</p><h1 id="system-title">Current safety posture.</h1><p class="lede">Diagnostics reflect daemon state and firewall preflight without exposing implementation details to the browser.</p></div><button class="primary-button" type="button" data-action="refresh">Refresh diagnostics</button></section>${systemStateView()}`;
+}
+
+function systemStateView(): string {
+  if (dashboard.state === "loading")
+    return panel(
+      "Loading diagnostics",
+      "Requesting current daemon diagnostic checks.",
+      "loading",
+    );
+  if (dashboard.state === "error")
+    return panel(
+      "Diagnostics are unavailable",
+      dashboard.error || "Retry the authenticated control-plane request.",
+      "error",
+      true,
+    );
+  if (dashboard.checks.length === 0)
+    return panel(
+      "No diagnostic checks returned",
+      "The daemon returned no diagnostic records for this session.",
+      "empty",
+    );
+  return `<section class="diagnostic-list" aria-label="Diagnostic checks">${dashboard.checks.map(diagnosticRow).join("")}</section>`;
 }
 
 function diagnosticRow(check: DiagnosticCheck): string {
-  return `
-    <article class="diagnostic-row">
-      <div><h2>${escapeHTML(check.name)}</h2><p>${escapeHTML(check.detail)}</p></div>
-      <span class="status-label state-${escapeHTML(check.state)}">${escapeHTML(check.state)}</span>
-    </article>
-  `;
+  return `<article class="diagnostic-row"><div><h2>${escapeHTML(check.name)}</h2><p>${escapeHTML(check.detail)}</p></div><span class="status-label state-${escapeHTML(check.state)}">${escapeHTML(check.state)}</span></article>`;
+}
+
+function operationsNotice(): string {
+  const messages = [operations.notice, operations.error].filter(Boolean);
+  return messages.length === 0
+    ? ""
+    : `<section class="operation-notice${operations.error ? " is-error" : ""}" aria-live="polite">${escapeHTML(messages.join(" "))}</section>`;
+}
+
+function permissionNote(detail: string): string {
+  return `<section class="permission-note"><p class="eyebrow">READ-ONLY ROLE</p><p>${escapeHTML(detail)}</p></section>`;
 }
 
 function panel(
@@ -427,49 +616,31 @@ function panel(
   kind: "loading" | "error" | "empty",
   includeRetry = false,
 ): string {
-  return `
-    <section class="state-panel state-${kind}" aria-live="polite">
-      <div>
-        <p class="eyebrow">${kind === "loading" ? "CONTACTING DAEMON" : kind === "error" ? "CONNECTION REQUIRED" : "CONFIGURATION REQUIRED"}</p>
-        <h2>${escapeHTML(title)}</h2>
-        <p>${escapeHTML(detail)}</p>
-      </div>
-      ${includeRetry ? '<button class="secondary-button" type="button" data-action="retry">Retry connection</button>' : ""}
-    </section>
-  `;
+  return `<section class="state-panel state-${kind}" aria-live="polite"><div><p class="eyebrow">${kind === "loading" ? "CONTACTING DAEMON" : kind === "error" ? "ACTION REQUIRED" : "NO CURRENT DATA"}</p><h2>${escapeHTML(title)}</h2><p>${escapeHTML(detail)}</p></div>${includeRetry ? '<button class="secondary-button" type="button" data-action="refresh">Retry connection</button>' : ""}</section>`;
 }
 
-function connectionLabel(): string {
-  switch (dashboard.state) {
-    case "ready":
-    case "empty":
-      return "daemon connected";
-    case "fixture":
-      return "fixture preview";
-    case "loading":
-      return "checking daemon";
-    case "disconnected":
-      return "daemon unavailable";
-  }
+function canManageOperations(): boolean {
+  return principal?.role === "admin" || principal?.role === "operator";
 }
 
 function topbarContext(): string {
-  if (currentRoute === "overview") {
-    return "Operational overview";
+  switch (currentRoute) {
+    case "decisions":
+      return "Decision explorer";
+    case "blocks":
+      return "Manual mitigation";
+    case "allows":
+      return "Address exemptions";
+    case "system":
+      return "System posture";
+    default:
+      return "Operational overview";
   }
-  if (currentRoute === "decisions") {
-    return "Decision explorer";
-  }
-  return "System posture";
 }
 
 function formatWindow(milliseconds: number): string {
-  if (milliseconds % 60000 === 0) {
-    return `${milliseconds / 60000}m`;
-  }
-  if (milliseconds % 1000 === 0) {
-    return `${milliseconds / 1000}s`;
-  }
+  if (milliseconds % 60_000 === 0) return `${milliseconds / 60_000}m`;
+  if (milliseconds % 1000 === 0) return `${milliseconds / 1000}s`;
   return `${milliseconds}ms`;
 }
 
@@ -484,6 +655,17 @@ function formatTimestamp(value: string): string {
     : parsed.toISOString().replace("T", " ").replace(".000Z", "Z");
 }
 
+function apiMessage(error: unknown, fallback: string): string {
+  if (error instanceof APIError) {
+    if (error.status === 403)
+      return "This account is not permitted to perform that operation.";
+    if (error.status === 401)
+      return "Your session is no longer valid. Sign in again.";
+    return error.message;
+  }
+  return fallback;
+}
+
 function bindInteractions(): void {
   document
     .querySelector<HTMLButtonElement>("[data-action='theme']")
@@ -494,24 +676,68 @@ function bindInteractions(): void {
       render();
     });
   document
-    .querySelectorAll<HTMLButtonElement>(
-      "[data-action='retry'], [data-action='load-api']",
-    )
-    .forEach((button) => {
-      button.addEventListener("click", () => void loadDashboard());
+    .querySelector<HTMLButtonElement>("[data-action='logout']")
+    ?.addEventListener("click", () => void logout());
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-action='refresh']")
+    .forEach((button) =>
+      button.addEventListener("click", () => void loadDashboard()),
+    );
+  document
+    .querySelector<HTMLButtonElement>("[data-action='refresh-blocks']")
+    ?.addEventListener("click", () => void loadBlocks());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='refresh-allows']")
+    ?.addEventListener("click", () => void loadAllows());
+  document
+    .querySelector<HTMLFormElement>("[data-form='login']")
+    ?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      if (form instanceof HTMLFormElement) void login(form);
     });
+  document
+    .querySelector<HTMLFormElement>("[data-form='block']")
+    ?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      if (form instanceof HTMLFormElement) void addBlock(form);
+    });
+  document
+    .querySelector<HTMLFormElement>("[data-form='allow']")
+    ?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      if (form instanceof HTMLFormElement) void addAllow(form);
+    });
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-remove-block]")
+    .forEach((button) =>
+      button.addEventListener(
+        "click",
+        () => void removeBlock(button.dataset.removeBlock || ""),
+      ),
+    );
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-remove-allow]")
+    .forEach((button) =>
+      button.addEventListener(
+        "click",
+        () => void removeAllow(button.dataset.removeAllow || ""),
+      ),
+    );
 }
 
 function escapeHTML(value: string): string {
   return value.replace(
     /[&<>'"]/g,
     (character) =>
-      ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        "'": "&#39;",
-        '"': "&quot;",
-      })[character] ?? character,
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[
+        character
+      ] ?? character,
   );
+}
+
+function escapeAttribute(value: string): string {
+  return escapeHTML(value);
 }

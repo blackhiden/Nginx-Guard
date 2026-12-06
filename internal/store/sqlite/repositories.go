@@ -1,0 +1,758 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/nginx-guard/nginx-guard/internal/store"
+)
+
+// Repositories provides the daemon-owned SQLite implementations of control-plane repositories.
+type Repositories struct {
+	Bans      *BanStore
+	Allows    *AllowStore
+	Policies  *PolicyStore
+	Decisions *DecisionStore
+	Audit     *AuditStore
+	Firewalls *FirewallAuthorizationStore
+	Users     *UserStore
+	Sessions  *SessionStore
+}
+
+// NewRepositories binds durable control-plane repositories to an initialized daemon database.
+func NewRepositories(database *sql.DB) *Repositories {
+	return &Repositories{
+		Bans:      &BanStore{database: database},
+		Allows:    &AllowStore{database: database},
+		Policies:  &PolicyStore{database: database},
+		Decisions: &DecisionStore{database: database},
+		Audit:     &AuditStore{database: database},
+		Firewalls: &FirewallAuthorizationStore{database: database},
+		Users:     &UserStore{database: database},
+		Sessions:  &SessionStore{database: database},
+	}
+}
+
+// BanStore persists ban state transitions.
+type BanStore struct{ database *sql.DB }
+
+// AllowStore persists allowlist exemptions.
+type AllowStore struct{ database *sql.DB }
+
+// PolicyStore persists immutable policy snapshots.
+type PolicyStore struct{ database *sql.DB }
+
+// DecisionStore persists policy decision explanations.
+type DecisionStore struct{ database *sql.DB }
+
+// AuditStore appends audit records.
+type AuditStore struct{ database *sql.DB }
+
+// FirewallAuthorizationStore persists explicit typed firewall plan approvals.
+type FirewallAuthorizationStore struct{ database *sql.DB }
+
+// UserStore persists local account lifecycle operations.
+type UserStore struct{ database *sql.DB }
+
+// SessionStore persists only hashes of opaque browser session tokens.
+type SessionStore struct{ database *sql.DB }
+
+// CreatePending persists a desired ban and its pending audit record atomically.
+func (repositories *BanStore) CreatePending(ctx context.Context, ban store.Ban, audit store.AuditRecord) error {
+	return repositories.createPending(ctx, ban, 0, audit)
+}
+
+// CreatePendingWithinLimit atomically enforces the configured active-ban limit before inserting pending state.
+func (repositories *BanStore) CreatePendingWithinLimit(ctx context.Context, ban store.Ban, maximum int, audit store.AuditRecord) error {
+	if maximum <= 0 {
+		return store.ErrCapacity
+	}
+	return repositories.createPending(ctx, ban, maximum, audit)
+}
+
+func (repositories *BanStore) createPending(ctx context.Context, ban store.Ban, maximum int, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		if maximum > 0 {
+			var active int
+			if err := transaction.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM ban_entries
+WHERE state IN (?, ?) AND expires_at_ms IS NOT NULL AND expires_at_ms > ?`,
+				store.BanStatePending, store.BanStateActive, milliseconds(ban.CreatedAt),
+			).Scan(&active); err != nil {
+				return fmt.Errorf("count active bans before pending insert: %w", err)
+			}
+			if active >= maximum {
+				return store.ErrCapacity
+			}
+		}
+		_, err := transaction.ExecContext(ctx, `
+INSERT INTO ban_entries (
+    id, family, cidr, state, origin, reason_code, reason_text, source_id, vhost_scope,
+    policy_version_id, created_by, created_at_ms, expires_at_ms, updated_at_ms
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ban.ID, ban.Family, ban.CIDR, store.BanStatePending, ban.Origin, ban.ReasonCode, ban.ReasonText,
+			nullableString(ban.SourceID), nullableString(ban.VHostScope), nullableString(ban.PolicyVersionID), ban.CreatedBy,
+			milliseconds(ban.CreatedAt), milliseconds(ban.ExpiresAt), milliseconds(ban.UpdatedAt),
+		)
+		if err != nil {
+			return classifyWriteError("create pending ban", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// MarkActive records only a confirmed kernel result.
+func (repositories *BanStore) MarkActive(ctx context.Context, id string, at time.Time, audit store.AuditRecord) error {
+	return repositories.transition(ctx, `
+UPDATE ban_entries
+SET state = ?, applied_at_ms = ?, nft_sync_error = NULL, updated_at_ms = ?
+WHERE id = ? AND state = ?`, []any{store.BanStateActive, milliseconds(at), milliseconds(at), id, store.BanStatePending}, audit)
+}
+
+// MarkFailed records a refused or failed pending kernel operation.
+func (repositories *BanStore) MarkFailed(ctx context.Context, id, failure string, at time.Time, audit store.AuditRecord) error {
+	return repositories.transition(ctx, `
+UPDATE ban_entries
+SET state = ?, nft_sync_error = ?, updated_at_ms = ?
+WHERE id = ? AND state = ?`, []any{store.BanStateFailed, failure, milliseconds(at), id, store.BanStatePending}, audit)
+}
+
+// MarkRevoked records an early removal only after its kernel absence is confirmed.
+func (repositories *BanStore) MarkRevoked(ctx context.Context, id string, at time.Time, audit store.AuditRecord) error {
+	return repositories.transition(ctx, `
+UPDATE ban_entries
+SET state = ?, revoked_at_ms = ?, nft_sync_error = NULL, updated_at_ms = ?
+WHERE id = ? AND state = ?`, []any{store.BanStateRevoked, milliseconds(at), milliseconds(at), id, store.BanStateActive}, audit)
+}
+
+// MarkExpiredBefore transitions elapsed desired entries without deleting historical records.
+func (repositories *BanStore) MarkExpiredBefore(ctx context.Context, at time.Time) error {
+	_, err := repositories.database.ExecContext(ctx, `
+UPDATE ban_entries
+SET state = ?, updated_at_ms = ?
+WHERE state IN (?, ?) AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?`,
+		store.BanStateExpired, milliseconds(at), store.BanStatePending, store.BanStateActive, milliseconds(at),
+	)
+	if err != nil {
+		return fmt.Errorf("mark elapsed bans expired: %w", err)
+	}
+	return nil
+}
+
+// RecordSyncError keeps an active desired ban active while preserving an audited recovery failure.
+func (repositories *BanStore) RecordSyncError(ctx context.Context, id, failure string, at time.Time, audit store.AuditRecord) error {
+	return repositories.transition(ctx, `
+UPDATE ban_entries
+SET nft_sync_error = ?, updated_at_ms = ?
+WHERE id = ? AND state = ?`, []any{failure, milliseconds(at), id, store.BanStateActive}, audit)
+}
+
+func (repositories *BanStore) transition(ctx context.Context, statement string, arguments []any, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		result, err := transaction.ExecContext(ctx, statement, arguments...)
+		if err != nil {
+			return fmt.Errorf("transition ban: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count ban transition: %w", err)
+		}
+		if changed != 1 {
+			return store.ErrConflict
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// FindCurrent returns a pending or active ban for one normalized address.
+func (repositories *BanStore) FindCurrent(ctx context.Context, family int, cidr string) (store.Ban, error) {
+	row := repositories.database.QueryRowContext(ctx, banSelect+`
+WHERE family = ? AND cidr = ? AND state IN (?, ?)
+ORDER BY created_at_ms DESC LIMIT 1`, family, cidr, store.BanStatePending, store.BanStateActive)
+	ban, err := scanBan(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.Ban{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.Ban{}, fmt.Errorf("find current ban: %w", err)
+	}
+	return ban, nil
+}
+
+// List returns a bounded newest-first ban history.
+func (repositories *BanStore) List(ctx context.Context, filter store.BanFilter) ([]store.Ban, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	arguments := make([]any, 0, len(filter.States)+1)
+	query := banSelect
+	if len(filter.States) > 0 {
+		placeholders := make([]string, 0, len(filter.States))
+		for _, state := range filter.States {
+			placeholders = append(placeholders, "?")
+			arguments = append(arguments, state)
+		}
+		query += " WHERE state IN (" + strings.Join(placeholders, ",") + ")"
+	}
+	arguments = append(arguments, limit)
+	query += " ORDER BY created_at_ms DESC LIMIT ?"
+	rows, err := repositories.database.QueryContext(ctx, query, arguments...)
+	if err != nil {
+		return nil, fmt.Errorf("list bans: %w", err)
+	}
+	defer rows.Close()
+	return scanBans(rows)
+}
+
+// ListDesiredActive returns unexpired desired bans for restart recovery.
+func (repositories *BanStore) ListDesiredActive(ctx context.Context, at time.Time) ([]store.Ban, error) {
+	rows, err := repositories.database.QueryContext(ctx, banSelect+`
+WHERE state IN (?, ?) AND expires_at_ms IS NOT NULL AND expires_at_ms > ?
+ORDER BY created_at_ms ASC`, store.BanStatePending, store.BanStateActive, milliseconds(at))
+	if err != nil {
+		return nil, fmt.Errorf("list desired active bans: %w", err)
+	}
+	defer rows.Close()
+	return scanBans(rows)
+}
+
+// CountDesiredActive counts non-expired pending and active bans for the configured cap.
+func (repositories *BanStore) CountDesiredActive(ctx context.Context, at time.Time) (int, error) {
+	var count int
+	err := repositories.database.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM ban_entries
+WHERE state IN (?, ?) AND expires_at_ms IS NOT NULL AND expires_at_ms > ?`,
+		store.BanStatePending, store.BanStateActive, milliseconds(at),
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count desired active bans: %w", err)
+	}
+	return count, nil
+}
+
+// Create persists an allowlist exemption and its audit event atomically.
+func (repositories *AllowStore) Create(ctx context.Context, entry store.AllowEntry, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		_, err := transaction.ExecContext(ctx, `
+INSERT INTO allow_entries(id, family, cidr, reason, created_by, created_at_ms)
+VALUES (?, ?, ?, ?, ?, ?)`, entry.ID, entry.Family, entry.CIDR, entry.Reason, entry.CreatedBy, milliseconds(entry.CreatedAt))
+		if err != nil {
+			return classifyWriteError("create allow entry", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// Remove deletes one current exemption while preserving its audit history.
+func (repositories *AllowStore) Remove(ctx context.Context, family int, cidr string, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		result, err := transaction.ExecContext(ctx, "DELETE FROM allow_entries WHERE family = ? AND cidr = ?", family, cidr)
+		if err != nil {
+			return fmt.Errorf("remove allow entry: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count allow entry removal: %w", err)
+		}
+		if changed != 1 {
+			return store.ErrNotFound
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// List returns all current allowlist entries in canonical family/address order.
+func (repositories *AllowStore) List(ctx context.Context) ([]store.AllowEntry, error) {
+	rows, err := repositories.database.QueryContext(ctx, `
+SELECT id, family, cidr, reason, created_by, created_at_ms
+FROM allow_entries ORDER BY family, cidr`)
+	if err != nil {
+		return nil, fmt.Errorf("list allow entries: %w", err)
+	}
+	defer rows.Close()
+	entries := make([]store.AllowEntry, 0)
+	for rows.Next() {
+		var entry store.AllowEntry
+		var createdAt int64
+		if err := rows.Scan(&entry.ID, &entry.Family, &entry.CIDR, &entry.Reason, &entry.CreatedBy, &createdAt); err != nil {
+			return nil, fmt.Errorf("scan allow entry: %w", err)
+		}
+		entry.CreatedAt = timeFromMilliseconds(createdAt)
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate allow entries: %w", err)
+	}
+	return entries, nil
+}
+
+// Activate persists an immutable policy snapshot and makes it the sole active snapshot.
+func (repositories *PolicyStore) Activate(ctx context.Context, snapshot store.PolicySnapshot) (store.PolicySnapshot, error) {
+	err := withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		var existingID string
+		err := transaction.QueryRowContext(ctx, "SELECT id FROM policy_versions WHERE content_hash = ?", snapshot.ContentHash).Scan(&existingID)
+		switch {
+		case err == nil:
+			snapshot.ID = existingID
+			if _, err := transaction.ExecContext(ctx, "UPDATE policy_versions SET active = 0 WHERE active = 1 AND id <> ?", snapshot.ID); err != nil {
+				return fmt.Errorf("deactivate prior policy snapshots: %w", err)
+			}
+			if _, err := transaction.ExecContext(ctx, "UPDATE policy_versions SET active = 1 WHERE id = ?", snapshot.ID); err != nil {
+				return fmt.Errorf("activate existing policy snapshot: %w", err)
+			}
+		case errors.Is(err, sql.ErrNoRows):
+			if _, err := transaction.ExecContext(ctx, "UPDATE policy_versions SET active = 0 WHERE active = 1"); err != nil {
+				return fmt.Errorf("deactivate prior policy snapshots: %w", err)
+			}
+			if _, err := transaction.ExecContext(ctx, `
+INSERT INTO policy_versions(id, version, content_hash, document_json, loaded_at_ms, active)
+VALUES (?, ?, ?, ?, ?, 1)`, snapshot.ID, snapshot.Version, snapshot.ContentHash, snapshot.DocumentJSON, milliseconds(snapshot.LoadedAt)); err != nil {
+				return classifyWriteError("create policy snapshot", err)
+			}
+		default:
+			return fmt.Errorf("find policy snapshot: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return store.PolicySnapshot{}, err
+	}
+	snapshot.Active = true
+	return snapshot, nil
+}
+
+// Create stores one bounded decision explanation.
+func (repositories *DecisionStore) Create(ctx context.Context, decision store.DecisionEvent) error {
+	_, err := repositories.database.ExecContext(ctx, `
+INSERT INTO decision_events(
+    id, occurred_at_ms, source_id, vhost, client_ip, peer_ip, family, action, score,
+    reason_code, explanation_json, policy_version_id, ban_entry_id, enforcement_result
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		decision.ID, milliseconds(decision.OccurredAt), decision.SourceID, nullableString(decision.VHost), decision.ClientIP,
+		nullableString(decision.PeerIP), decision.Family, decision.Action, decision.Score, decision.ReasonCode,
+		decision.ExplanationJSON, nullableString(decision.PolicyVersionID), nullableString(decision.BanEntryID), decision.EnforcementResult,
+	)
+	if err != nil {
+		return classifyWriteError("create decision event", err)
+	}
+	return nil
+}
+
+// Record appends an audit record.
+func (repositories *AuditStore) Record(ctx context.Context, audit store.AuditRecord) error {
+	if err := insertAudit(ctx, repositories.database, audit); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Authorize records explicit approval for one exact typed firewall plan and an audit event atomically.
+func (repositories *FirewallAuthorizationStore) Authorize(ctx context.Context, authorization store.FirewallAuthorization, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		_, err := transaction.ExecContext(ctx, `
+INSERT INTO firewall_authorizations(plan_fingerprint, table_family, table_name, authorized_by, authorized_at_ms)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(plan_fingerprint) DO UPDATE SET
+    authorized_by = excluded.authorized_by,
+    authorized_at_ms = excluded.authorized_at_ms`,
+			authorization.PlanFingerprint, authorization.TableFamily, authorization.TableName,
+			authorization.AuthorizedBy, milliseconds(authorization.AuthorizedAt),
+		)
+		if err != nil {
+			return fmt.Errorf("authorize firewall plan: %w", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// IsAuthorized reports whether the exact plan fingerprint was explicitly approved.
+func (repositories *FirewallAuthorizationStore) IsAuthorized(ctx context.Context, fingerprint string) (bool, error) {
+	var exists int
+	err := repositories.database.QueryRowContext(ctx, "SELECT 1 FROM firewall_authorizations WHERE plan_fingerprint = ?", fingerprint).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check firewall authorization: %w", err)
+	}
+	return true, nil
+}
+
+// Count returns the local account count.
+func (repositories *UserStore) Count(ctx context.Context) (int, error) {
+	var count int
+	if err := repositories.database.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count users: %w", err)
+	}
+	return count, nil
+}
+
+// CreateInitialAdmin creates the first account only when no local account exists in the same transaction.
+func (repositories *UserStore) CreateInitialAdmin(ctx context.Context, user store.User, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		var count int
+		if err := transaction.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+			return fmt.Errorf("count users for initial administrator: %w", err)
+		}
+		if count != 0 {
+			return store.ErrConflict
+		}
+		_, err := transaction.ExecContext(ctx, `
+INSERT INTO users(id, username, password_hash, role, enabled, created_at_ms, updated_at_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?)`, user.ID, user.Username, user.PasswordHash, user.Role, boolInteger(user.Enabled), milliseconds(user.CreatedAt), milliseconds(user.UpdatedAt))
+		if err != nil {
+			return classifyWriteError("create initial administrator", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// Create stores a password hash and audit event atomically.
+func (repositories *UserStore) Create(ctx context.Context, user store.User, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		_, err := transaction.ExecContext(ctx, `
+INSERT INTO users(id, username, password_hash, role, enabled, created_at_ms, updated_at_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?)`, user.ID, user.Username, user.PasswordHash, user.Role, boolInteger(user.Enabled), milliseconds(user.CreatedAt), milliseconds(user.UpdatedAt))
+		if err != nil {
+			return classifyWriteError("create user", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// FindByUsername returns one local account by its case-insensitive username.
+func (repositories *UserStore) FindByUsername(ctx context.Context, username string) (store.User, error) {
+	user, err := scanUser(repositories.database.QueryRowContext(ctx, userSelect+" WHERE username = ?", username))
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.User{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.User{}, fmt.Errorf("find user by username: %w", err)
+	}
+	return user, nil
+}
+
+// Get returns one local account by its durable ID.
+func (repositories *UserStore) Get(ctx context.Context, id string) (store.User, error) {
+	user, err := scanUser(repositories.database.QueryRowContext(ctx, userSelect+" WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.User{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.User{}, fmt.Errorf("get user: %w", err)
+	}
+	return user, nil
+}
+
+// List returns local accounts without exposing their password hashes.
+func (repositories *UserStore) List(ctx context.Context) ([]store.User, error) {
+	rows, err := repositories.database.QueryContext(ctx, userSelect+" ORDER BY username")
+	if err != nil {
+		return nil, fmt.Errorf("list users: %w", err)
+	}
+	defer rows.Close()
+	users := make([]store.User, 0)
+	for rows.Next() {
+		user, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		user.PasswordHash = ""
+		users = append(users, user)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate users: %w", err)
+	}
+	return users, nil
+}
+
+// DisableAndRevoke disables a user and revokes every browser session in one transaction.
+func (repositories *UserStore) DisableAndRevoke(ctx context.Context, id string, at time.Time, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		result, err := transaction.ExecContext(ctx, "UPDATE users SET enabled = 0, updated_at_ms = ? WHERE id = ? AND enabled = 1", milliseconds(at), id)
+		if err != nil {
+			return fmt.Errorf("disable user: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count disabled users: %w", err)
+		}
+		if changed != 1 {
+			return store.ErrConflict
+		}
+		if _, err := transaction.ExecContext(ctx, "UPDATE web_sessions SET revoked_at_ms = COALESCE(revoked_at_ms, ?) WHERE user_id = ?", milliseconds(at), id); err != nil {
+			return fmt.Errorf("revoke disabled user sessions: %w", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// SetPasswordAndRevoke replaces one password hash and invalidates existing browser sessions.
+func (repositories *UserStore) SetPasswordAndRevoke(ctx context.Context, id, passwordHash string, at time.Time, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		result, err := transaction.ExecContext(ctx, "UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?", passwordHash, milliseconds(at), id)
+		if err != nil {
+			return fmt.Errorf("update password hash: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count password updates: %w", err)
+		}
+		if changed != 1 {
+			return store.ErrNotFound
+		}
+		if _, err := transaction.ExecContext(ctx, "UPDATE web_sessions SET revoked_at_ms = COALESCE(revoked_at_ms, ?) WHERE user_id = ?", milliseconds(at), id); err != nil {
+			return fmt.Errorf("revoke password-reset sessions: %w", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// Create persists a hashed session and login audit event atomically.
+func (repositories *SessionStore) Create(ctx context.Context, session store.Session, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		_, err := transaction.ExecContext(ctx, `
+INSERT INTO web_sessions(id, user_id, token_hash, csrf_hash, created_at_ms, last_seen_at_ms, expires_at_ms, user_agent, remote_addr)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, session.ID, session.UserID, session.TokenHash, session.CSRFHash, milliseconds(session.CreatedAt), milliseconds(session.LastSeenAt), milliseconds(session.ExpiresAt), nullableString(session.UserAgent), nullableString(session.RemoteAddr))
+		if err != nil {
+			return classifyWriteError("create session", err)
+		}
+		if _, err := transaction.ExecContext(ctx, "UPDATE users SET last_login_at_ms = ? WHERE id = ?", milliseconds(session.CreatedAt), session.UserID); err != nil {
+			return fmt.Errorf("record user login: %w", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// FindActiveByTokenHash resolves only an enabled user with an unrevoked, unexpired session.
+func (repositories *SessionStore) FindActiveByTokenHash(ctx context.Context, tokenHash string, at time.Time) (store.SessionIdentity, error) {
+	return repositories.findActive(ctx, "s.token_hash = ?", tokenHash, at)
+}
+
+// FindActiveByID resolves an active session for server-side CSRF validation.
+func (repositories *SessionStore) FindActiveByID(ctx context.Context, id string, at time.Time) (store.SessionIdentity, error) {
+	return repositories.findActive(ctx, "s.id = ?", id, at)
+}
+
+func (repositories *SessionStore) findActive(ctx context.Context, predicate string, value any, at time.Time) (store.SessionIdentity, error) {
+	row := repositories.database.QueryRowContext(ctx, `
+SELECT
+    s.id, s.user_id, s.token_hash, s.csrf_hash, s.created_at_ms, s.last_seen_at_ms, s.expires_at_ms,
+    s.revoked_at_ms, s.user_agent, s.remote_addr,
+    u.id, u.username, u.password_hash, u.role, u.enabled, u.created_at_ms, u.updated_at_ms, u.last_login_at_ms
+FROM web_sessions s
+JOIN users u ON u.id = s.user_id
+WHERE `+predicate+` AND s.revoked_at_ms IS NULL AND s.expires_at_ms > ? AND u.enabled = 1`, value, milliseconds(at))
+	identity, err := scanSessionIdentity(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.SessionIdentity{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.SessionIdentity{}, fmt.Errorf("find active session: %w", err)
+	}
+	return identity, nil
+}
+
+// Touch updates bounded session activity after successful authentication.
+func (repositories *SessionStore) Touch(ctx context.Context, id string, at time.Time) error {
+	_, err := repositories.database.ExecContext(ctx, "UPDATE web_sessions SET last_seen_at_ms = ? WHERE id = ? AND revoked_at_ms IS NULL AND expires_at_ms > ?", milliseconds(at), id, milliseconds(at))
+	if err != nil {
+		return fmt.Errorf("touch session: %w", err)
+	}
+	return nil
+}
+
+// Revoke invalidates one session and records the logout or administrative action.
+func (repositories *SessionStore) Revoke(ctx context.Context, id string, at time.Time, audit store.AuditRecord) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		result, err := transaction.ExecContext(ctx, "UPDATE web_sessions SET revoked_at_ms = ? WHERE id = ? AND revoked_at_ms IS NULL", milliseconds(at), id)
+		if err != nil {
+			return fmt.Errorf("revoke session: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count revoked sessions: %w", err)
+		}
+		if changed != 1 {
+			return store.ErrNotFound
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+const banSelect = `
+SELECT id, family, cidr, state, origin, reason_code, reason_text, source_id, vhost_scope,
+       policy_version_id, created_by, created_at_ms, applied_at_ms, expires_at_ms, revoked_at_ms,
+       updated_at_ms, nft_sync_error
+FROM ban_entries`
+
+const userSelect = `
+SELECT id, username, password_hash, role, enabled, created_at_ms, updated_at_ms, last_login_at_ms
+FROM users`
+
+type rowScanner interface {
+	Scan(...any) error
+}
+
+func scanBan(row rowScanner) (store.Ban, error) {
+	var ban store.Ban
+	var sourceID, vhostScope, policyVersionID, syncError sql.NullString
+	var createdAt, updatedAt int64
+	var appliedAt, expiresAt, revokedAt sql.NullInt64
+	err := row.Scan(
+		&ban.ID, &ban.Family, &ban.CIDR, &ban.State, &ban.Origin, &ban.ReasonCode, &ban.ReasonText,
+		&sourceID, &vhostScope, &policyVersionID, &ban.CreatedBy, &createdAt, &appliedAt, &expiresAt, &revokedAt,
+		&updatedAt, &syncError,
+	)
+	if err != nil {
+		return store.Ban{}, err
+	}
+	ban.SourceID = sourceID.String
+	ban.VHostScope = vhostScope.String
+	ban.PolicyVersionID = policyVersionID.String
+	ban.CreatedAt = timeFromMilliseconds(createdAt)
+	ban.AppliedAt = nullableTime(appliedAt)
+	ban.ExpiresAt = nullableTime(expiresAt)
+	ban.RevokedAt = nullableTime(revokedAt)
+	ban.UpdatedAt = timeFromMilliseconds(updatedAt)
+	ban.NFTSyncError = syncError.String
+	return ban, nil
+}
+
+func scanBans(rows *sql.Rows) ([]store.Ban, error) {
+	bans := make([]store.Ban, 0)
+	for rows.Next() {
+		ban, err := scanBan(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan ban: %w", err)
+		}
+		bans = append(bans, ban)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate bans: %w", err)
+	}
+	return bans, nil
+}
+
+func scanUser(row rowScanner) (store.User, error) {
+	var user store.User
+	var enabled int
+	var createdAt, updatedAt int64
+	var lastLoginAt sql.NullInt64
+	err := row.Scan(&user.ID, &user.Username, &user.PasswordHash, &user.Role, &enabled, &createdAt, &updatedAt, &lastLoginAt)
+	if err != nil {
+		return store.User{}, err
+	}
+	user.Enabled = enabled == 1
+	user.CreatedAt = timeFromMilliseconds(createdAt)
+	user.UpdatedAt = timeFromMilliseconds(updatedAt)
+	user.LastLoginAt = nullableTime(lastLoginAt)
+	return user, nil
+}
+
+func scanSessionIdentity(row rowScanner) (store.SessionIdentity, error) {
+	var identity store.SessionIdentity
+	var createdAt, lastSeenAt, expiresAt int64
+	var revokedAt sql.NullInt64
+	var userAgent, remoteAddr sql.NullString
+	var enabled int
+	var userCreatedAt, userUpdatedAt int64
+	var userLastLoginAt sql.NullInt64
+	err := row.Scan(
+		&identity.Session.ID, &identity.Session.UserID, &identity.Session.TokenHash, &identity.Session.CSRFHash, &createdAt, &lastSeenAt, &expiresAt,
+		&revokedAt, &userAgent, &remoteAddr,
+		&identity.User.ID, &identity.User.Username, &identity.User.PasswordHash, &identity.User.Role, &enabled,
+		&userCreatedAt, &userUpdatedAt, &userLastLoginAt,
+	)
+	if err != nil {
+		return store.SessionIdentity{}, err
+	}
+	identity.Session.CreatedAt = timeFromMilliseconds(createdAt)
+	identity.Session.LastSeenAt = timeFromMilliseconds(lastSeenAt)
+	identity.Session.ExpiresAt = timeFromMilliseconds(expiresAt)
+	identity.Session.RevokedAt = nullableTime(revokedAt)
+	identity.Session.UserAgent = userAgent.String
+	identity.Session.RemoteAddr = remoteAddr.String
+	identity.User.Enabled = enabled == 1
+	identity.User.CreatedAt = timeFromMilliseconds(userCreatedAt)
+	identity.User.UpdatedAt = timeFromMilliseconds(userUpdatedAt)
+	identity.User.LastLoginAt = nullableTime(userLastLoginAt)
+	return identity, nil
+}
+
+func insertAudit(ctx context.Context, executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, audit store.AuditRecord) error {
+	_, err := executor.ExecContext(ctx, `
+INSERT INTO audit_log(
+    id, occurred_at_ms, actor, actor_uid, actor_user_id, operation, target_type, target_id,
+    reason, before_json, after_json, request_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		audit.ID, milliseconds(audit.OccurredAt), audit.Actor, audit.ActorUID, nullableString(audit.ActorUserID),
+		audit.Operation, audit.TargetType, nullableString(audit.TargetID), nullableString(audit.Reason),
+		nullableString(audit.BeforeJSON), nullableString(audit.AfterJSON), nullableString(audit.RequestID),
+	)
+	if err != nil {
+		return fmt.Errorf("record audit event: %w", err)
+	}
+	return nil
+}
+
+func withTransaction(ctx context.Context, database *sql.DB, operation func(*sql.Tx) error) error {
+	transaction, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin control-plane transaction: %w", err)
+	}
+	defer transaction.Rollback()
+	if err := operation(transaction); err != nil {
+		return err
+	}
+	if err := transaction.Commit(); err != nil {
+		return fmt.Errorf("commit control-plane transaction: %w", err)
+	}
+	return nil
+}
+
+func classifyWriteError(operation string, err error) error {
+	if strings.Contains(strings.ToLower(err.Error()), "constraint") || strings.Contains(strings.ToLower(err.Error()), "unique") {
+		return fmt.Errorf("%s: %w", operation, store.ErrConflict)
+	}
+	return fmt.Errorf("%s: %w", operation, err)
+}
+
+func milliseconds(value time.Time) any {
+	if value.IsZero() {
+		return nil
+	}
+	return value.UTC().UnixMilli()
+}
+
+func timeFromMilliseconds(value int64) time.Time {
+	return time.UnixMilli(value).UTC()
+}
+
+func nullableTime(value sql.NullInt64) time.Time {
+	if !value.Valid {
+		return time.Time{}
+	}
+	return timeFromMilliseconds(value.Int64)
+}
+
+func nullableString(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+func boolInteger(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}

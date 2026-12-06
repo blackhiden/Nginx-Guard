@@ -1,0 +1,217 @@
+// Package store defines durable control-plane repository contracts.
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+var (
+	// ErrNotFound indicates that a requested durable record does not exist.
+	ErrNotFound = errors.New("durable record not found")
+	// ErrConflict indicates that a durable uniqueness or state transition constraint rejected a write.
+	ErrConflict = errors.New("durable record conflict")
+	// ErrCapacity indicates that a bounded durable collection reached its configured maximum.
+	ErrCapacity = errors.New("durable record capacity reached")
+)
+
+const (
+	BanStatePending = "pending"
+	BanStateActive  = "active"
+	BanStateExpired = "expired"
+	BanStateRevoked = "revoked"
+	BanStateFailed  = "failed"
+
+	BanOriginManual = "manual"
+
+	RoleAdmin    = "admin"
+	RoleOperator = "operator"
+	RoleViewer   = "viewer"
+)
+
+// Ban records one desired manual or automatic firewall element and its enforcement state.
+type Ban struct {
+	ID              string
+	Family          int
+	CIDR            string
+	State           string
+	Origin          string
+	ReasonCode      string
+	ReasonText      string
+	SourceID        string
+	VHostScope      string
+	PolicyVersionID string
+	CreatedBy       string
+	CreatedAt       time.Time
+	AppliedAt       time.Time
+	ExpiresAt       time.Time
+	RevokedAt       time.Time
+	UpdatedAt       time.Time
+	NFTSyncError    string
+}
+
+// BanFilter bounds durable ban listing.
+type BanFilter struct {
+	States []string
+	Limit  int
+}
+
+// AllowEntry is an operator-managed exemption evaluated before a manual block is created.
+type AllowEntry struct {
+	ID        string
+	Family    int
+	CIDR      string
+	Reason    string
+	CreatedBy string
+	CreatedAt time.Time
+}
+
+// PolicySnapshot stores the immutable document used for one policy version.
+type PolicySnapshot struct {
+	ID           string
+	Version      int
+	ContentHash  string
+	DocumentJSON string
+	LoadedAt     time.Time
+	Active       bool
+}
+
+// DecisionEvent is a durable, privacy-preserving policy evaluation result.
+type DecisionEvent struct {
+	ID                string
+	OccurredAt        time.Time
+	SourceID          string
+	VHost             string
+	ClientIP          string
+	PeerIP            string
+	Family            int
+	Action            string
+	Score             float64
+	ReasonCode        string
+	ExplanationJSON   string
+	PolicyVersionID   string
+	BanEntryID        string
+	EnforcementResult string
+}
+
+// AuditRecord records an auditable state-changing outcome without storing credentials or tokens.
+type AuditRecord struct {
+	ID          string
+	OccurredAt  time.Time
+	Actor       string
+	ActorUID    *int
+	ActorUserID string
+	Operation   string
+	TargetType  string
+	TargetID    string
+	Reason      string
+	BeforeJSON  string
+	AfterJSON   string
+	RequestID   string
+}
+
+// FirewallAuthorization records explicit approval of one exact typed firewall plan.
+type FirewallAuthorization struct {
+	PlanFingerprint string
+	TableFamily     string
+	TableName       string
+	AuthorizedBy    string
+	AuthorizedAt    time.Time
+}
+
+// User is a local WebUI account. PasswordHash is never returned by presentation APIs.
+type User struct {
+	ID           string
+	Username     string
+	PasswordHash string
+	Role         string
+	Enabled      bool
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	LastLoginAt  time.Time
+}
+
+// Session stores only the hash of an opaque browser token.
+type Session struct {
+	ID         string
+	UserID     string
+	TokenHash  string
+	CSRFHash   string
+	CreatedAt  time.Time
+	LastSeenAt time.Time
+	ExpiresAt  time.Time
+	RevokedAt  time.Time
+	UserAgent  string
+	RemoteAddr string
+}
+
+// SessionIdentity is the active account resolved from a hashed opaque session token.
+type SessionIdentity struct {
+	Session Session
+	User    User
+}
+
+// BanRepository owns atomic ban/audit state transitions.
+type BanRepository interface {
+	CreatePending(context.Context, Ban, AuditRecord) error
+	CreatePendingWithinLimit(context.Context, Ban, int, AuditRecord) error
+	MarkActive(context.Context, string, time.Time, AuditRecord) error
+	MarkFailed(context.Context, string, string, time.Time, AuditRecord) error
+	MarkRevoked(context.Context, string, time.Time, AuditRecord) error
+	MarkExpiredBefore(context.Context, time.Time) error
+	RecordSyncError(context.Context, string, string, time.Time, AuditRecord) error
+	FindCurrent(context.Context, int, string) (Ban, error)
+	List(context.Context, BanFilter) ([]Ban, error)
+	ListDesiredActive(context.Context, time.Time) ([]Ban, error)
+	CountDesiredActive(context.Context, time.Time) (int, error)
+}
+
+// AllowRepository owns operator-managed address exemptions and their audit records.
+type AllowRepository interface {
+	Create(context.Context, AllowEntry, AuditRecord) error
+	Remove(context.Context, int, string, AuditRecord) error
+	List(context.Context) ([]AllowEntry, error)
+}
+
+// PolicyRepository owns immutable policy snapshots.
+type PolicyRepository interface {
+	Activate(context.Context, PolicySnapshot) (PolicySnapshot, error)
+}
+
+// DecisionRepository owns durable decision explanation records.
+type DecisionRepository interface {
+	Create(context.Context, DecisionEvent) error
+}
+
+// AuditRepository appends immutable audit events.
+type AuditRepository interface {
+	Record(context.Context, AuditRecord) error
+}
+
+// FirewallAuthorizationRepository owns explicit M4 approval records for typed plans.
+type FirewallAuthorizationRepository interface {
+	Authorize(context.Context, FirewallAuthorization, AuditRecord) error
+	IsAuthorized(context.Context, string) (bool, error)
+}
+
+// UserRepository owns local account lifecycle operations and their audit events.
+type UserRepository interface {
+	Count(context.Context) (int, error)
+	CreateInitialAdmin(context.Context, User, AuditRecord) error
+	Create(context.Context, User, AuditRecord) error
+	FindByUsername(context.Context, string) (User, error)
+	Get(context.Context, string) (User, error)
+	List(context.Context) ([]User, error)
+	DisableAndRevoke(context.Context, string, time.Time, AuditRecord) error
+	SetPasswordAndRevoke(context.Context, string, string, time.Time, AuditRecord) error
+}
+
+// SessionRepository owns hashed browser session lifecycle operations.
+type SessionRepository interface {
+	Create(context.Context, Session, AuditRecord) error
+	FindActiveByTokenHash(context.Context, string, time.Time) (SessionIdentity, error)
+	FindActiveByID(context.Context, string, time.Time) (SessionIdentity, error)
+	Touch(context.Context, string, time.Time) error
+	Revoke(context.Context, string, time.Time, AuditRecord) error
+}

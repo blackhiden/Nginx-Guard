@@ -1,10 +1,15 @@
-export type Route = "overview" | "decisions" | "system";
+export type Route = "overview" | "decisions" | "blocks" | "allows" | "system";
 
 const fallbackRoute: Route = "overview";
 
 export function routeFromHash(hash: string): Route {
   const path = hash.replace(/^#\/?/, "").split("?")[0];
-  if (path === "decisions" || path === "system") {
+  if (
+    path === "decisions" ||
+    path === "blocks" ||
+    path === "allows" ||
+    path === "system"
+  ) {
     return path;
   }
   return fallbackRoute;

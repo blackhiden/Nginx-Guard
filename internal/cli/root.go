@@ -56,6 +56,12 @@ func Run(ctx context.Context, arguments []string, stdout, stderr io.Writer) erro
 		return runDecisions(ctx, arguments[1:], stdout)
 	case "firewall":
 		return runFirewall(ctx, arguments[1:], stdout)
+	case "block":
+		return runBlocks(ctx, arguments[1:], stdout)
+	case "allow":
+		return runAllows(ctx, arguments[1:], stdout)
+	case "user":
+		return runUsers(ctx, arguments[1:], stdout)
 	case "help", "--help", "-h":
 		printUsage(stdout)
 		return nil
@@ -74,9 +80,291 @@ func runFirewall(ctx context.Context, arguments []string, stdout io.Writer) erro
 		return printFirewallStatus(ctx, arguments[1:], stdout)
 	case "plan":
 		return printFirewallPlan(ctx, arguments[1:], stdout)
+	case "authorize":
+		return authorizeFirewallPlan(ctx, arguments[1:], stdout)
+	case "provision":
+		return provisionFirewallFoundation(ctx, arguments[1:], stdout)
+	case "emergency-disable":
+		return emergencyDisableFirewall(ctx, arguments[1:], stdout)
 	default:
 		return errors.New("usage: nginx-guard firewall status|plan [--socket PATH] [--output text|json]")
 	}
+}
+
+func emergencyDisableFirewall(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("firewall emergency-disable", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	yes := flags.Bool("yes", false, "confirm removal of the verified owned nginx_guard foundation")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if !*yes {
+		return errors.New("usage: nginx-guard firewall emergency-disable --yes [--socket PATH] [--output text|json]")
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	if err := client.EmergencyDisableFirewall(ctx); err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, map[string]string{"state": "disabled"}, func(writer io.Writer) {
+		fmt.Fprintln(writer, "disabled verified nginx-guard firewall foundation")
+	})
+}
+
+func provisionFirewallFoundation(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("firewall provision", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	fingerprint := flags.String("fingerprint", "", "fingerprint returned by firewall plan")
+	yes := flags.Bool("yes", false, "confirm creation of the reviewed absent foundation")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *fingerprint == "" || !*yes {
+		return errors.New("usage: nginx-guard firewall provision --fingerprint FINGERPRINT --yes [--socket PATH] [--output text|json]")
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	if err := client.ProvisionFirewallFoundation(ctx, control.FirewallProvisionRequest{PlanFingerprint: *fingerprint}); err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, map[string]string{"state": "provisioned", "plan_fingerprint": *fingerprint}, func(writer io.Writer) {
+		fmt.Fprintf(writer, "provisioned absent firewall foundation for plan: %s\n", *fingerprint)
+	})
+}
+
+func authorizeFirewallPlan(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("firewall authorize", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.AuthorizeFirewallPlan(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		fmt.Fprintf(writer, "authorized firewall plan: %s\n", response.PlanFingerprint)
+	})
+}
+
+func runBlocks(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: nginx-guard block add|remove|list")
+	}
+	switch arguments[0] {
+	case "add":
+		flags := flag.NewFlagSet("block add", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+		duration := flags.Duration("duration", 0, "temporary block duration")
+		reason := flags.String("reason", "", "operator reason")
+		output := flags.String("output", "text", "text or json")
+		if err := flags.Parse(arguments[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 1 || *duration <= 0 || *reason == "" {
+			return errors.New("usage: nginx-guard block add IP_OR_HOST_CIDR --duration DURATION --reason TEXT [--socket PATH] [--output text|json]")
+		}
+		client, err := control.NewClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		response, err := client.AddBlock(ctx, control.BlockAddRequest{Target: flags.Arg(0), DurationMS: duration.Milliseconds(), Reason: *reason})
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) { printBlocksText(writer, []app.Block{response.Block}) })
+	case "remove":
+		flags := flag.NewFlagSet("block remove", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+		reason := flags.String("reason", "", "operator reason")
+		output := flags.String("output", "text", "text or json")
+		if err := flags.Parse(arguments[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 1 || *reason == "" {
+			return errors.New("usage: nginx-guard block remove IP_OR_HOST_CIDR --reason TEXT [--socket PATH] [--output text|json]")
+		}
+		client, err := control.NewClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		response, err := client.RemoveBlock(ctx, control.BlockRemoveRequest{Target: flags.Arg(0), Reason: *reason})
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) { printBlocksText(writer, []app.Block{response.Block}) })
+	case "list":
+		flags := flag.NewFlagSet("block list", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+		limit := flags.Int("limit", 100, "maximum blocks")
+		output := flags.String("output", "text", "text or json")
+		if err := flags.Parse(arguments[1:]); err != nil {
+			return err
+		}
+		if *limit < 1 || *limit > 500 {
+			return errors.New("block list --limit must be between 1 and 500")
+		}
+		client, err := control.NewClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		response, err := client.Blocks(ctx, app.BlockFilter{Limit: *limit})
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) { printBlocksText(writer, response.Blocks) })
+	default:
+		return errors.New("usage: nginx-guard block add|remove|list")
+	}
+}
+
+func runAllows(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: nginx-guard allow add|remove|list")
+	}
+	switch arguments[0] {
+	case "add", "remove":
+		flags := flag.NewFlagSet("allow "+arguments[0], flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+		reason := flags.String("reason", "", "operator reason")
+		output := flags.String("output", "text", "text or json")
+		if err := flags.Parse(arguments[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 1 || *reason == "" {
+			return errors.New("usage: nginx-guard allow add|remove IP_OR_CIDR --reason TEXT [--socket PATH] [--output text|json]")
+		}
+		client, err := control.NewClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		request := control.AllowRequest{Target: flags.Arg(0), Reason: *reason}
+		if arguments[0] == "remove" {
+			if err := client.RemoveAllow(ctx, request); err != nil {
+				return err
+			}
+			return writeOutput(stdout, *output, map[string]string{"target": flags.Arg(0), "state": "removed"}, func(writer io.Writer) { fmt.Fprintf(writer, "removed allow entry %s\n", flags.Arg(0)) })
+		}
+		response, err := client.AddAllow(ctx, request)
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) { printAllowsText(writer, []app.AllowEntry{response.Allow}) })
+	case "list":
+		flags := flag.NewFlagSet("allow list", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+		output := flags.String("output", "text", "text or json")
+		if err := flags.Parse(arguments[1:]); err != nil {
+			return err
+		}
+		client, err := control.NewClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		response, err := client.Allows(ctx)
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) { printAllowsText(writer, response.Allows) })
+	default:
+		return errors.New("usage: nginx-guard allow add|remove|list")
+	}
+}
+
+func runUsers(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: nginx-guard user bootstrap|create|list|disable|password-reset")
+	}
+	flags := flag.NewFlagSet("user "+arguments[0], flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	username := flags.String("username", "", "username")
+	role := flags.String("role", "", "admin, operator, or viewer")
+	passwordStdin := flags.Bool("password-stdin", false, "read password from standard input")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	switch arguments[0] {
+	case "bootstrap", "create":
+		if *username == "" || !*passwordStdin {
+			return errors.New("user bootstrap/create requires --username USER --password-stdin")
+		}
+		password, err := readPasswordStdin()
+		if err != nil {
+			return err
+		}
+		var response control.UserResponse
+		if arguments[0] == "bootstrap" {
+			response, err = client.BootstrapAdmin(ctx, control.UserBootstrapRequest{Username: *username, Password: password})
+		} else {
+			if *role == "" {
+				return errors.New("user create requires --role admin|operator|viewer")
+			}
+			response, err = client.CreateUser(ctx, control.UserCreateRequest{Username: *username, Password: password, Role: *role})
+		}
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) { printUsersText(writer, []app.User{response.User}) })
+	case "list":
+		response, err := client.Users(ctx)
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) { printUsersText(writer, response.Users) })
+	case "disable":
+		if flags.NArg() != 1 {
+			return errors.New("usage: nginx-guard user disable USER [--socket PATH]")
+		}
+		return client.DisableUser(ctx, flags.Arg(0))
+	case "password-reset":
+		if flags.NArg() != 1 || !*passwordStdin {
+			return errors.New("usage: nginx-guard user password-reset USER --password-stdin [--socket PATH]")
+		}
+		password, err := readPasswordStdin()
+		if err != nil {
+			return err
+		}
+		return client.ResetUserPassword(ctx, flags.Arg(0), control.PasswordResetRequest{Password: password})
+	default:
+		return errors.New("usage: nginx-guard user bootstrap|create|list|disable|password-reset")
+	}
+}
+
+func readPasswordStdin() (string, error) {
+	contents, err := io.ReadAll(io.LimitReader(os.Stdin, 257))
+	if err != nil {
+		return "", fmt.Errorf("read password from standard input: %w", err)
+	}
+	password := strings.TrimSuffix(strings.TrimSuffix(string(contents), "\n"), "\r")
+	if password == "" || len(password) > 256 {
+		return "", errors.New("password input is invalid")
+	}
+	return password, nil
 }
 
 func printFirewallStatus(ctx context.Context, arguments []string, stdout io.Writer) error {
@@ -117,7 +405,7 @@ func printFirewallPlan(ctx context.Context, arguments []string, stdout io.Writer
 		return err
 	}
 	return writeOutput(stdout, *output, response, func(writer io.Writer) {
-		fmt.Fprintf(writer, "DRY RUN\t%t\nMUTATION ALLOWED\t%t\nTABLE\t%s %s\nINTEGRATION\t%s\nCHAIN\t%s\n", response.Result.Plan.DryRun, response.Result.Plan.MutationAllowed, response.Result.Plan.Table.Family, response.Result.Plan.Table.Name, response.Result.Plan.Integration.Mode, response.Result.Plan.Integration.Chain)
+		fmt.Fprintf(writer, "DRY RUN\t%t\nMUTATION ALLOWED\t%t\nPLAN FINGERPRINT\t%s\nTABLE\t%s %s\nINTEGRATION\t%s\nCHAIN\t%s\n", response.Result.Plan.DryRun, response.Result.Plan.MutationAllowed, response.PlanFingerprint, response.Result.Plan.Table.Family, response.Result.Plan.Table.Name, response.Result.Plan.Integration.Mode, response.Result.Plan.Integration.Chain)
 		if response.Result.Plan.Integration.Priority != nil {
 			fmt.Fprintf(writer, "HOOK\t%s\nPRIORITY\t%d\n", response.Result.Plan.Integration.Hook, *response.Result.Plan.Integration.Priority)
 		}
@@ -719,6 +1007,53 @@ func printDecisionSummariesText(writer io.Writer, decisions []app.DecisionSummar
 	output.Flush()
 }
 
+func printBlocksText(writer io.Writer, blocks []app.Block) {
+	if len(blocks) == 0 {
+		fmt.Fprintln(writer, "no manual blocks")
+		return
+	}
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(output, "ID\tTARGET\tSTATE\tEXPIRES\tREASON\tSYNC ERROR")
+	for _, block := range blocks {
+		expiresAt := ""
+		if block.ExpiresAt != nil {
+			expiresAt = block.ExpiresAt.Format(time.RFC3339)
+		}
+		fmt.Fprintf(output, "%s\t%s\t%s\t%s\t%s\t%s\n", block.ID, block.Target, block.State, expiresAt, block.Reason, block.SyncError)
+	}
+	output.Flush()
+}
+
+func printAllowsText(writer io.Writer, entries []app.AllowEntry) {
+	if len(entries) == 0 {
+		fmt.Fprintln(writer, "no allow entries")
+		return
+	}
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(output, "ID\tTARGET\tCREATED BY\tCREATED\tREASON")
+	for _, entry := range entries {
+		fmt.Fprintf(output, "%s\t%s\t%s\t%s\t%s\n", entry.ID, entry.Target, entry.CreatedBy, entry.CreatedAt.Format(time.RFC3339), entry.Reason)
+	}
+	output.Flush()
+}
+
+func printUsersText(writer io.Writer, users []app.User) {
+	if len(users) == 0 {
+		fmt.Fprintln(writer, "no local users")
+		return
+	}
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(output, "ID\tUSERNAME\tROLE\tENABLED\tLAST LOGIN")
+	for _, user := range users {
+		lastLogin := ""
+		if user.LastLoginAt != nil {
+			lastLogin = user.LastLoginAt.Format(time.RFC3339)
+		}
+		fmt.Fprintf(output, "%s\t%s\t%s\t%t\t%s\n", user.ID, user.Username, user.Role, user.Enabled, lastLogin)
+	}
+	output.Flush()
+}
+
 func printReplayDecisionsText(writer io.Writer, decisions []policy.Decision) {
 	summaries := make([]app.DecisionSummary, 0, len(decisions))
 	for _, decision := range decisions {
@@ -764,7 +1099,7 @@ func oneOf(value string, choices ...string) bool {
 func printUsage(writer io.Writer) {
 	fmt.Fprint(writer, strings.TrimSpace(`Usage:
   nginx-guard version [--output text|json]
-  nginx-guard status [--socket PATH] [--output text|json]
+  nginx-guard firewall status|plan [--socket PATH] [--output text|json]
   nginx-guard doctor [--file PATH] [--socket PATH] [--output text|json]
   nginx-guard config validate [--file PATH] [--output text|json]
   nginx-guard sources list [--socket PATH] [--output text|json]
@@ -779,6 +1114,20 @@ func printUsage(writer io.Writer) {
   nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action ACTION] [--limit N] [--output text|json]
   nginx-guard firewall status [--socket PATH] [--output text|json]
   nginx-guard firewall plan [--socket PATH] [--output text|json]
+  nginx-guard firewall authorize [--socket PATH] [--output text|json]
+  nginx-guard firewall provision --fingerprint FINGERPRINT --yes [--socket PATH] [--output text|json]
+  nginx-guard firewall emergency-disable --yes [--socket PATH] [--output text|json]
+  nginx-guard block add IP_OR_HOST_CIDR --duration DURATION --reason TEXT [--socket PATH] [--output text|json]
+  nginx-guard block remove IP_OR_HOST_CIDR --reason TEXT [--socket PATH] [--output text|json]
+  nginx-guard block list [--socket PATH] [--limit N] [--output text|json]
+  nginx-guard allow add IP_OR_CIDR --reason TEXT [--socket PATH] [--output text|json]
+  nginx-guard allow remove IP_OR_CIDR --reason TEXT [--socket PATH] [--output text|json]
+  nginx-guard allow list [--socket PATH] [--output text|json]
+  nginx-guard user bootstrap --username USER --password-stdin [--socket PATH] [--output text|json]
+  nginx-guard user create --username USER --role admin|operator|viewer --password-stdin [--socket PATH] [--output text|json]
+  nginx-guard user list [--socket PATH] [--output text|json]
+  nginx-guard user disable USER [--socket PATH]
+  nginx-guard user password-reset USER --password-stdin [--socket PATH]
 `)+"\n")
 }
 

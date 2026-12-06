@@ -119,23 +119,23 @@ Tasks:
 
 Tasks:
 
-- [ ] Add SQLite migration and repository layer.
-- [ ] Add policy snapshots, ban records, decision records, and audit log.
-- [ ] Add Unix domain socket control API.
-- [ ] Add peer credential authorization.
-- [ ] Add versioned local API contracts shared by CLI and WebUI.
-- [ ] Add local user accounts, role checks, password hashing, and server-side sessions.
-- [ ] Add initial administrator bootstrap and user-management CLI commands.
-- [ ] Create the separate unprivileged `nginx-guard-web` process and frontend shell.
-- [ ] Add `block add`, `block remove`, and `block list`.
-- [ ] Add `allow add`, `allow remove`, and `allow list`.
-- [ ] Validate protected CIDR overlap and duration bounds.
-- [ ] Apply set-element changes through a batch.
-- [ ] Record pending / active / failed state transitions.
-- [ ] Add daemon restart recovery tests.
-- [ ] Add explicit uninstall / emergency-disable procedure.
+- [x] Add SQLite migration and repository layer.
+- [x] Add policy snapshots, ban records, decision records, and audit log.
+- [x] Add Unix domain socket control API.
+- [x] Add peer credential authorization.
+- [x] Add versioned local API contracts shared by CLI and WebUI.
+- [x] Add local user accounts, role checks, password hashing, and server-side sessions.
+- [x] Add initial administrator bootstrap and user-management CLI commands.
+- [x] Create the separate unprivileged `nginx-guard-web` process and frontend shell.
+- [x] Add `block add`, `block remove`, and `block list`.
+- [x] Add `allow add`, `allow remove`, and `allow list`.
+- [x] Validate protected CIDR overlap and duration bounds.
+- [x] Apply set-element changes through a batch.
+- [x] Record pending / active / failed state transitions.
+- [x] Add daemon restart recovery tests.
+- [x] Add explicit uninstall / emergency-disable procedure.
 
-**Exit criteria:** An authorized operator can add and remove temporary IPv4 / IPv6 blocks, see the real enforcement result, and recover state after a daemon restart.
+**Exit criteria:** Satisfied in isolated tests: an authorized operator can add and remove temporary IPv4 / IPv6 host blocks, receive a confirmed kernel result, and recover unexpired durable state after restart. Current M4 block scope is exact host addresses (`/32`/`/128`); broader manual block prefixes remain future interval-set work. Production use still requires the existing M0 deployment authorization, reviewed plan, distinct peer UID configuration, and target-host firewall/topology approval.
 
 ## M5: Automatic mitigation and WebUI workflows
 

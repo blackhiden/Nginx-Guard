@@ -1,12 +1,12 @@
 # nginx-guard
 
-`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It currently includes **M3 read-only nftables inspection and dry-run foundation planning**. The repository includes three separately runnable binaries:
+`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It currently includes **M4 authenticated manual mitigation** while preserving an observe-only default for automatic policy enforcement. The repository includes three separately runnable binaries:
 
 - `nginx-guardd`: daemon that owns application state and will be the only process permitted to control nftables.
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
-- `nginx-guard-web`: loopback-only unprivileged server for the WebUI static assets.
+- `nginx-guard-web`: loopback-only unprivileged server for WebUI assets and authenticated HTTP-to-daemon forwarding.
 
-Automatic enforcement, manual blocks, durable decision storage, and authentication are not implemented yet. The daemon observes configured structured Nginx JSON log files, evaluates bounded policies in `observe` mode, and does not expose any nftables mutation command.
+Automatic policy enforcement remains M5 work. M4 adds durable policy snapshots and decisions, local accounts, Argon2id password hashes, hash-only browser sessions, peer/RBAC authorization, audit records, temporary manual host-address blocks, allowlists, restart recovery, and an explicit emergency-disable path. The daemon remains in `observe` mode; no policy recommendation can create a block automatically.
 
 ## Quick start
 
@@ -36,10 +36,14 @@ Start the WebUI after building it:
 
 ```bash
 pnpm --dir web build
-go run ./cmd/nginx-guard-web --assets ./web/dist --listen 127.0.0.1:8080
+go run ./cmd/nginx-guard-web --assets ./web/dist --listen 127.0.0.1:8080 --daemon-socket /tmp/nginx-guard/daemon.sock
 ```
 
-The WebUI starts with a visibly labeled M2 fixture preview, including source decision counts and an explainable Decision Explorer. Its **Attempt local API** action calls typed future `/api/v1` contracts and currently reports the expected disconnected state because authenticated HTTP-to-daemon forwarding is an M4 deliverable. The WebUI process opens neither SQLite nor nftables.
+Before using local control mutations, configure distinct numeric `runtime.control_uids` and `runtime.web_uids` in the daemon configuration. `control_uids` identifies local OS accounts allowed to make direct privileged CLI requests. `web_uids` identifies the separate unprivileged WebUI process. The lists must not overlap. Empty lists fail closed for M4 mutation routes.
+
+For local development, use direct CLI control without setting `web_uids`, or run the WebUI process under a separate unprivileged OS account and configure only that account's numeric UID in `web_uids`. Do not add the daemon UID, root, or the same UID to both lists.
+
+The WebUI starts at a daemon-backed sign-in screen. It uses `HttpOnly`, `SameSite=Strict` session cookies, a separate CSRF cookie, origin checks, and server-side roles. The WebUI process opens neither SQLite nor nftables and must not hold `CAP_NET_ADMIN`.
 
 ## CLI
 
@@ -58,24 +62,72 @@ nginx-guard policy calibrate --policy POLICY.yaml --input EVENTS.jsonl [--source
 nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action allow|observe|recommend_block] [--limit N] [--output text|json]
 nginx-guard firewall status [--socket PATH] [--output text|json]
 nginx-guard firewall plan [--socket PATH] [--output text|json]
+nginx-guard firewall provision --fingerprint FINGERPRINT --yes [--socket PATH] [--output text|json]
+nginx-guard firewall authorize [--socket PATH] [--output text|json]
+nginx-guard firewall emergency-disable --yes [--socket PATH] [--output text|json]
+nginx-guard block add IP_OR_HOST_CIDR --duration DURATION --reason TEXT [--socket PATH] [--output text|json]
+nginx-guard block remove IP_OR_HOST_CIDR --reason TEXT [--socket PATH] [--output text|json]
+nginx-guard block list [--socket PATH] [--limit N] [--output text|json]
+nginx-guard allow add IP_OR_CIDR --reason TEXT [--socket PATH] [--output text|json]
+nginx-guard allow remove IP_OR_CIDR --reason TEXT [--socket PATH] [--output text|json]
+nginx-guard allow list [--socket PATH] [--output text|json]
+nginx-guard user bootstrap --username USER --password-stdin [--socket PATH] [--output text|json]
+nginx-guard user create --username USER --role admin|operator|viewer --password-stdin [--socket PATH] [--output text|json]
+nginx-guard user list [--socket PATH] [--output text|json]
+nginx-guard user disable USER [--socket PATH]
+nginx-guard user password-reset USER --password-stdin [--socket PATH]
 ```
 
 `events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate.
 
-## M3 firewall inspection and planning
+## M4 manual mitigation workflow
 
-- Set `nftables.enabled: true` only to let the privileged daemon inspect nftables through netlink. It remains safe when disabled: `firewall status` reports `disabled` and `firewall plan` still returns the validated dry-run plan.
+Manual blocks are temporary exact host addresses only: an address or its explicit `/32` (IPv4) or `/128` (IPv6) form. Wider CIDRs are accepted for allowlists but deliberately refused for blocks because the M3 owned timeout sets are exact-address sets, not interval sets. Protected, trusted-proxy, loopback, link-local, multicast, unspecified, private/internal, and allowlisted targets are refused before persistence or a firewall operation.
+
+On an approved target host, use this operator-reviewed sequence:
+
+```bash
+# 1. Review the typed plan and copy plan_fingerprint from JSON or text output.
+nginx-guard firewall plan --socket /run/nginx-guard/daemon.sock --output json
+
+# 2. Only if the dedicated table is absent and preflight is ready, create it.
+nginx-guard firewall provision --fingerprint PLAN_FINGERPRINT --yes --socket /run/nginx-guard/daemon.sock
+
+# 3. Explicitly authorize the exact current plan for element mutation.
+nginx-guard firewall authorize --socket /run/nginx-guard/daemon.sock
+
+# 4. Apply an audited temporary host block after daemon validation.
+nginx-guard block add 203.0.113.8 --duration 10m --reason "reviewed incident" --socket /run/nginx-guard/daemon.sock
+```
+
+The daemon creates a pending ban and audit record first, performs a bounded typed IPv4/IPv6 set-element batch, confirms the kernel result, and only then marks the ban active. Failed application is recorded as `failed`; early removal is recorded as `revoked`; elapsed records become `expired`. On restart, unexpired desired records are reapplied only after the exact plan remains authorized and the adapter confirms the owned foundation.
+
+For individual recovery, use `block remove`. For an emergency stop, an administrator may run `firewall emergency-disable --yes` only after the exact plan is authorized and the adapter confirms its complete owned signature. It deletes only `inet nginx_guard`; it never calls `flush ruleset` or touches unrelated resources. Re-enable requires a new plan review, provision, and authorization sequence.
+
+### Uninstall procedure
+
+1. Back up the SQLite database and record the reviewed plan/audit history required by local policy.
+2. Stop the daemon using the host's approved service procedure so no new control requests race the teardown.
+3. If `firewall status` confirms the exact owned structural signature and the plan is still explicitly authorized, run `nginx-guard firewall emergency-disable --yes` through the approved direct-control UID. If inspection reports drift, conflict, or unknown ownership, stop and investigate; do not force removal.
+4. Remove service/config/state artifacts only through the deployment's approved package or configuration-management process.
+
+The tool has no global flush or force-delete path. An absent, conflicting, or drifted table is intentionally not removed by the procedure.
+
+## M3/M4 firewall safety
+
+- Set `nftables.enabled: true` to enable the privileged daemon's M4 firewall adapter. It remains safe when disabled: `firewall status` reports `disabled`, `firewall plan` still returns the validated dry-run plan, and every provision/authorization/block/unblock/emergency-disable request is refused.
 - `firewall status` reads table, chain, set, and element metadata for the configured `inet nginx_guard` table. It reports structural ownership candidates, ownership conflicts, base-chain hook/priority collisions, known `firewalld` or UFW table indicators, timeout-set observations, and direct-source eligibility. It never claims that structural matching authorizes mutation.
-- `firewall plan` prints typed IPv4 and IPv6 timeout-set definitions, their exact family-guarded source-address set-lookup/drop rules, and the selected `managed_base_chain` or `manual_jump` integration. Its JSON result always contains `dry_run: true` and `mutation_allowed: false`.
-- M3 has no CLI/API route for provisioning, blocking, unblocking, reconciliation, flushing, replacing, or deleting firewall objects. The adapter contains no flush/delete/set-element mutation API. Its isolated test-only foundation provisioner creates only an absent `inet nginx_guard` table, its bounded timeout sets, configured chain, and fixed typed set-lookup/drop rules in a private network namespace.
+- `firewall plan` remains a dry-run-only plan and includes a stable `plan_fingerprint`. It never itself mutates the firewall.
+- M4 accepts only a reviewed plan fingerprint for foundation creation, explicit authorization for typed element changes, and administrator-confirmed emergency disable. Every mutation rechecks structural ownership and refuses absent, unowned, drifted, or conflicting state.
+- The adapter batches typed IPv4/IPv6 element additions/removals, verifies kernel state after each batch, and has no raw nftables text, shell, broad flush, replacement, or unrelated-resource mutation path.
 - The plan remains review-required when no enabled source has `topology: direct`; `proxied` and `observe_only` sources are never eligible for host input-hook enforcement.
 
 ## M2 detection behavior
 
 - The live parser feeds bounded rolling windows keyed by normalized client IP. Host scope combines configured sources and vhosts; a per-vhost override isolates its own vhost key.
 - Policies support weighted request-rate, 401/403/404/429 status-ratio, path-diversity, method-burst, and Nginx connection-request-burst signals. Every active signal reports its observed value, threshold, window, weight, stable code, and explanation.
-- The evaluator returns `allow`, `observe`, or `recommend_block`. `recommend_block` is an M2 recommendation only: it does not create a block, write a database row, or invoke a firewall.
-- Recent decisions are held only in a fixed-capacity in-memory ring buffer (`policy.recent_decisions`, default 512, maximum 5000). Aggregation keys, events per key, and path cardinality are also bounded by the active policy.
+- The evaluator returns `allow`, `observe`, or `recommend_block`. `recommend_block` remains informational only: it never invokes automatic mitigation.
+- Recent decisions remain in a fixed-capacity in-memory ring buffer for low-latency inspection. M4 also persists bounded decision explanations asynchronously with an immutable policy snapshot; raw log lines and sensitive fields remain excluded.
 - `GET /v1/policy` and `GET /v1/decisions` are daemon-only Unix-socket API routes. Decisions support bounded source, client IP, vhost, and action filtering.
 - `configs/web-abuse-default.example.yaml` is a complete M2 policy example. The default configuration names its intended installed location; until that file exists, the daemon uses the equivalent conservative built-in observe-only policy.
 
@@ -86,18 +138,19 @@ nginx-guard firewall plan [--socket PATH] [--output text|json]
 - The tailer handles complete and partial lines, rename rotation, `copytruncate`, oversized records, and temporarily missing files without terminating the daemon.
 - Parsed events distinguish client and peer IPs, normalize IPv4-mapped IPv6, enforce an HTTP status range of 100 to 599, and retain paths without query strings.
 - The queue, source counters, invalid-record error codes, rotations, truncations, reader failures, and drops are bounded and visible through `status`, `sources status`, `doctor`, and the Unix-socket API.
-- Raw lines exist only transiently between the tailer and parser. They are not written to SQLite, logs, API responses, or the WebUI fixture data.
+- Raw lines exist only transiently between the tailer and parser. They are not written to SQLite, logs, API responses, or the WebUI.
 
 ## Security posture
 
 - Fresh configuration defaults to `observe` mode.
 - The daemon starts only in `observe` mode during this milestone.
 - Only `internal/firewall/nftables` imports the pinned `github.com/google/nftables` library. CLI and WebUI remain Unix-socket/API clients and do not access netlink.
-- Firewall status and plan are read-only/dry-run. No user-facing command can provision, flush, replace, delete, block, or unblock nftables resources.
+- Only explicit M4 administrator/operator routes can provision an absent reviewed foundation, authorize the exact plan, add/remove typed temporary host elements, or emergency-disable the verified owned table. Automatic policy enforcement remains disabled.
 - The production adapter does not shell out to `nft`; the executable is used only by the fixed-argument, disposable-network-namespace integration test.
 - SQLite is opened only by `nginx-guardd`; CLI and WebUI are transport clients.
-- M2 policy decisions are in-memory only. The existing SQLite `decision_events` schema remains unused until M4 repository work.
-- The WebUI server accepts loopback addresses only and does not provide unauthenticated operational endpoints.
+- SQLite stores policy snapshots, bounded decisions, bans, allowlists, audit records, users, hash-only session/CSRF values, and plan authorizations through versioned migrations.
+- Passwords use Argon2id (`m=65536 KiB`, `t=3`, `p=1`); browser session and CSRF tokens are opaque and only their hashes are persisted.
+- The WebUI server accepts loopback addresses only. All operational browser routes require an authenticated server-side session; state changes also require CSRF and same-origin validation.
 - Raw Nginx records, cookies, authorization headers, request bodies, and query strings are not persisted.
 
 ## Validation status

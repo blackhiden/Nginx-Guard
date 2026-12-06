@@ -1,6 +1,6 @@
 # nginx-guard Code Graph
 
-**Status:** M3 firewall inspection and dry-run planning implementation plus proposed later map
+**Status:** M4 manual mitigation, authenticated Unix-socket control, and authenticated WebUI forwarding
 **Language:** Go  
 **Layout:** Daemon, CLI, and unprivileged WebUI process with explicit boundaries; avoid premature microservices  
 **Audience:** Developers and coding agents navigating the repository
@@ -25,15 +25,18 @@ nginx-guard/
 │   ├── control/                      # Read-only v1 Unix-socket JSON API and client
 │   ├── detect/                       # Pure request/status/path/method/connection signals
 │   ├── event/                        # Canonical event type, address normalization, bounded buffer
-│   ├── firewall/                     # Typed firewall plans, preflight, ownership and status contracts
-│   │   └── nftables/                 # Read-only netlink adapter; only nftables-library import site
+│   ├── firewall/                     # Typed plans, ownership, confirmed element mutations, emergency disable
+│   │   └── nftables/                 # Only nftables-library import site
 │   ├── logging/                      # Structured JSON logging
 │   ├── pipeline/                     # Bounded nonblocking raw-record queue
 │   ├── policy/                       # Strict policy YAML, evaluator, decision buffer, replay
 │   ├── source/                       # Source contracts and Nginx JSON/tailer implementation
-│   ├── store/sqlite/                 # Driver, pragmas, embedded versioned migration
-│   └── web/                          # Loopback static-asset server
-├── web/                              # Vite TypeScript fixture UI and typed API client
+│   ├── store/                        # Domain repository contracts
+│   │   └── sqlite/                   # Driver, migrations, and SQLite adapters
+│   ├── auth/                         # Argon2id accounts, roles, sessions, CSRF validation
+│   ├── mitigation/                   # Manual block/allow validation, transitions, restart recovery
+│   └── web/                          # Loopback authenticated HTTP-to-daemon bridge and assets
+├── web/                              # Vite TypeScript authenticated WebUI and typed HTTP API client
 ├── README.md
 ├── CONTRIBUTING.md
 ├── CHANGELOG.md
@@ -44,7 +47,7 @@ nginx-guard/
 
 M2 implements a polling Nginx file tailer, strict parser, parser-only JSONL replay, bounded raw-record pipeline, bounded in-memory aggregation, pure detection, strict YAML policy validation, deterministic policy replay, aggregate policy calibration, and fixed-capacity recent decisions. The database migration establishes the later durable schema, but M2 adds no repository methods or domain-table writes; user/session flows remain M4. `policy calibrate` aggregates action/reason counts and an input fingerprint without retaining individual decisions or raw input.
 
-M3 adds `internal/firewall`, which owns typed dry-run plans, IPv4/IPv6 timeout-set and family-guarded lookup/drop-rule definitions, structural ownership classification, and preflight conflict logic. `internal/firewall/nftables` is the only library-import site and issues only netlink inspection requests during normal daemon operation. The read-only local API additionally exposes `GET /v1/firewall/status` and `GET /v1/firewall/plan`; it accepts no firewall expressions, shell text, or mutations. A network-namespace integration test exercises an internal, unexposed foundation provisioner against the owned table only and proves that an unrelated table, chain, and set remain unchanged.
+M4 adds domain repositories, `internal/auth`, and `internal/mitigation`. `internal/firewall/nftables` is still the sole nftables-library import site. Its M4 operations are limited to explicit reviewed-plan creation of an absent owned foundation, typed timeout-element batches, and verified-owned emergency disable. The daemon exposes versioned typed contracts over the Unix socket; peer credentials distinguish configured direct-control and WebUI peers. The unprivileged WebUI forwards fixed contracts and never accesses SQLite/netlink. Private network-namespace tests prove IPv4/IPv6 add/remove/expiry and emergency disable preserve unrelated resources.
 
 ### Planned layout
 
@@ -244,16 +247,21 @@ package firewall
 type Inspector interface {
     Inspect(ctx context.Context, plan Plan) (Status, error)
 }
+
+type Mutator interface {
+    Mutate(ctx context.Context, plan Plan, change Change) error
+}
 ```
 
 ```go
 package store
 
 type BanRepository interface {
-    CreatePending(ctx context.Context, ban Ban) error
-    MarkApplied(ctx context.Context, id string, appliedAt time.Time) error
-    MarkFailed(ctx context.Context, id string, reason string) error
-    Revoke(ctx context.Context, id string, at time.Time) error
+    CreatePending(ctx context.Context, ban Ban, audit AuditRecord) error
+    CreatePendingWithinLimit(ctx context.Context, ban Ban, maxActive int, audit AuditRecord) error
+    MarkActive(ctx context.Context, id string, appliedAt time.Time, audit AuditRecord) error
+    MarkFailed(ctx context.Context, id string, reason string, at time.Time, audit AuditRecord) error
+    MarkRevoked(ctx context.Context, id string, at time.Time, audit AuditRecord) error
     ListDesiredActive(ctx context.Context, at time.Time) ([]Ban, error)
 }
 ```
@@ -346,11 +354,11 @@ A detector computes a pure signal. The evaluator combines signals under a strict
 
 ### `mitigation`
 
-This is the only application domain service that turns a decision into a desired ban. It checks topology, allowlists, protected networks, duration caps, duplicate entries, max active bans, and escalation rules before calling persistence and the firewall interface.
+This is the only application domain service that turns an authorized manual request into a desired ban. It checks direct topology eligibility, exact host-address scope, protected/trusted/internal/allowlisted ranges, duration caps, duplicate entries, and active-ban capacity before persistence and the firewall interface. M5 may add separately gated automatic policy requests; the M4 service does not turn recommendations into blocks.
 
 ### `firewall`
 
-Represent intended changes as typed plans. In M3, the nftables adapter translates plans only into read-only netlink inspection and an internal isolated-test foundation provisioner. No other package should construct nftables expressions, set data types, chain priorities, or raw netlink messages. The CLI/API have no mutation contract.
+Represent intended changes as typed plans. In M4, the adapter may create only an absent reviewed foundation, apply typed host-address timeout-element batches, or delete only a freshly verified owned foundation for emergency disable. No other package constructs nftables expressions, set data types, chain priorities, or raw netlink messages. The CLI/API never accepts raw firewall syntax.
 
 ### `store`
 
@@ -358,7 +366,7 @@ Use repository methods with context and transactions. Keep write operations seri
 
 ### `control` and `cli`
 
-The control API is the only privileged control surface. Validate the caller's peer UID / group and authorize each operation. The CLI is a thin presentation layer that invokes API methods.
+The control API is the only privileged control surface. It validates `SO_PEERCRED` against distinct direct-control and WebUI UID allowlists, validates browser sessions/CSRF/roles for WebUI forwarding, and authorizes each operation. The CLI is a thin Unix-socket presentation layer.
 
 ## 7. Configuration and data flow
 

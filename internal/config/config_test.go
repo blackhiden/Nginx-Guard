@@ -189,3 +189,14 @@ func TestParseRestrictsM3FoundationTableAndIntegration(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRejectsUnsafeOrDuplicateControlUIDs(t *testing.T) {
+	t.Parallel()
+
+	for _, replacement := range []string{"  control_uids: [-1]", "  web_uids: [1000, 1000]", "  control_uids: [1000]\n  web_uids: [1000]"} {
+		input := strings.Replace(validConfiguration, "  mode: observe", "  mode: observe\n"+replacement, 1)
+		if _, err := Parse([]byte(input)); err == nil {
+			t.Fatalf("Parse() accepted unsafe runtime UID configuration %q", replacement)
+		}
+	}
+}

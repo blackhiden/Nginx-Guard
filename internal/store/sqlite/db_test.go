@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -28,8 +29,12 @@ func TestOpenAppliesMigrationsAndEnablesForeignKeys(t *testing.T) {
 	if err := database.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migrationCount); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if migrationCount != 1 {
-		t.Fatalf("migration count = %d, want 1", migrationCount)
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations() returned an error: %v", err)
+	}
+	if migrationCount != len(migrations) {
+		t.Fatalf("migration count = %d, want %d", migrationCount, len(migrations))
 	}
 
 	if _, err := database.Exec("INSERT INTO web_sessions(id, user_id, token_hash, created_at_ms, last_seen_at_ms, expires_at_ms) VALUES ('session', 'missing-user', 'hash', 1, 1, 2)"); err == nil {
@@ -59,7 +64,79 @@ func TestOpenPreservesMigrationStateOnRestart(t *testing.T) {
 	if err := second.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil && err != sql.ErrNoRows {
 		t.Fatalf("count migrations after restart: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("migration count after restart = %d, want 1", count)
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations() returned an error: %v", err)
 	}
+	if count != len(migrations) {
+		t.Fatalf("migration count after restart = %d, want %d", count, len(migrations))
+	}
+}
+
+func TestOpenUpgradesFoundationDatabaseToManualControlPlane(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	path := filepath.Join(t.TempDir(), "guard.db")
+	database, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open foundation database: %v", err)
+	}
+	foundation, err := migrationByVersion(1)
+	if err != nil {
+		database.Close()
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(foundation.sql); err != nil {
+		database.Close()
+		t.Fatalf("apply foundation migration: %v", err)
+	}
+	if _, err := database.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)`); err != nil {
+		database.Close()
+		t.Fatalf("create migration state: %v", err)
+	}
+	if _, err := database.Exec(`INSERT INTO schema_migrations(version, name, checksum, applied_at_ms) VALUES (?, ?, ?, 1)`, foundation.version, foundation.name, foundation.checksum); err != nil {
+		database.Close()
+		t.Fatalf("record foundation migration: %v", err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatalf("close foundation database: %v", err)
+	}
+
+	upgraded, err := Open(context, path)
+	if err != nil {
+		t.Fatalf("Open() upgrade returned an error: %v", err)
+	}
+	t.Cleanup(func() { upgraded.Close() })
+
+	for _, table := range []string{"allow_entries", "firewall_authorizations"} {
+		var name string
+		if err := upgraded.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
+			t.Fatalf("upgraded database is missing %q: %v", table, err)
+		}
+	}
+	var count int
+	if err := upgraded.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
+		t.Fatalf("count upgraded migrations: %v", err)
+	}
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations() returned an error: %v", err)
+	}
+	if count != len(migrations) {
+		t.Fatalf("upgraded migration count = %d, want %d", count, len(migrations))
+	}
+}
+
+func migrationByVersion(version int) (migration, error) {
+	migrations, err := loadMigrations()
+	if err != nil {
+		return migration{}, err
+	}
+	for _, value := range migrations {
+		if value.version == version {
+			return value, nil
+		}
+	}
+	return migration{}, fmt.Errorf("migration %d not found", version)
 }

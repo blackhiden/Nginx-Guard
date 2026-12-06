@@ -95,9 +95,9 @@ func (adapter *Adapter) Inspect(ctx context.Context, plan firewall.Plan) (firewa
 	return firewall.Assess(plan, observed, baseChains, identities), nil
 }
 
-// Provision creates only absent resources named by a validated M3 plan. It never deletes, flushes,
-// replaces, or alters existing nftables resources, and it is intentionally not exposed to the M3 API.
-func (adapter *Adapter) Provision(ctx context.Context, plan firewall.Plan) error {
+// ProvisionOwnedFoundation creates only absent resources named by a validated, explicitly authorized M4 plan.
+// It never deletes, flushes, replaces, or alters existing nftables resources.
+func (adapter *Adapter) ProvisionOwnedFoundation(ctx context.Context, plan firewall.Plan) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -105,14 +105,8 @@ func (adapter *Adapter) Provision(ctx context.Context, plan firewall.Plan) error
 	if err != nil {
 		return err
 	}
-	if status.State == "conflict" {
+	if status.State != "ready" || status.Table.Ownership != firewall.OwnershipAbsent {
 		return fmt.Errorf("refuse to provision conflicting firewall plan")
-	}
-	if status.Table.Exists {
-		if status.Table.Ownership != firewall.OwnershipCandidate {
-			return fmt.Errorf("refuse to provision table with ownership state %q", status.Table.Ownership)
-		}
-		return nil
 	}
 	for _, conflict := range status.Conflicts {
 		if conflict.Severity == "error" {

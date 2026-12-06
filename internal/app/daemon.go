@@ -3,37 +3,55 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/nginx-guard/nginx-guard/internal/auth"
 	"github.com/nginx-guard/nginx-guard/internal/build"
 	"github.com/nginx-guard/nginx-guard/internal/config"
+	"github.com/nginx-guard/nginx-guard/internal/detect"
 	"github.com/nginx-guard/nginx-guard/internal/event"
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
 	firenftables "github.com/nginx-guard/nginx-guard/internal/firewall/nftables"
+	"github.com/nginx-guard/nginx-guard/internal/mitigation"
 	"github.com/nginx-guard/nginx-guard/internal/pipeline"
 	"github.com/nginx-guard/nginx-guard/internal/policy"
 	"github.com/nginx-guard/nginx-guard/internal/source"
 	nginxsource "github.com/nginx-guard/nginx-guard/internal/source/nginx"
-	store "github.com/nginx-guard/nginx-guard/internal/store/sqlite"
+	store "github.com/nginx-guard/nginx-guard/internal/store"
+	sqlitestore "github.com/nginx-guard/nginx-guard/internal/store/sqlite"
 )
 
 // Daemon owns daemon-local dependencies and read-only foundation services.
 type Daemon struct {
-	configuration config.Config
-	database      *sql.DB
-	startedAt     time.Time
-	queue         *pipeline.Queue
-	events        *event.Buffer
-	evaluator     *policy.Evaluator
-	decisions     *policy.Buffer
-	firewallPlan  firewall.Plan
-	firewall      firewall.Inspector
-	firewallOn    bool
+	configuration    config.Config
+	database         *sql.DB
+	repositories     *sqlitestore.Repositories
+	authentication   *auth.Service
+	mitigation       *mitigation.Service
+	policySnapshotID string
+	recoveryError    string
+	startedAt        time.Time
+	queue            *pipeline.Queue
+	events           *event.Buffer
+	evaluator        *policy.Evaluator
+	decisions        *policy.Buffer
+	decisionWrites   chan policy.Decision
+	firewallPlan     firewall.Plan
+	firewall         firewall.Inspector
+	provisioner      firewall.FoundationCreator
+	disabler         firewall.FoundationDisabler
+	firewallOn       bool
 
 	mu             sync.RWMutex
 	sources        map[string]source.Health
@@ -63,7 +81,7 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		return nil, fmt.Errorf("build firewall plan: %w", err)
 	}
 
-	database, err := store.Open(ctx, configuration.Runtime.Database)
+	database, err := sqlitestore.Open(ctx, configuration.Runtime.Database)
 	if err != nil {
 		return nil, err
 	}
@@ -79,27 +97,148 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		return nil, fmt.Errorf("create policy evaluator: %w", err)
 	}
 
+	repositories := sqlitestore.NewRepositories(database)
+	policySnapshot, err := persistPolicySnapshot(ctx, repositories.Policies, document)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
+	authentication, err := auth.NewService(repositories.Users, repositories.Sessions, repositories.Audit)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
+	protectedPrefixes, err := parsePrefixes(configuration.Network.ProtectedCIDRs)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
+	trustedPrefixes, err := parsePrefixes(configuration.Network.TrustedProxies)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
+	adapter := firenftables.NewAdapter()
+	mitigationService, err := mitigation.NewService(mitigation.Config{
+		MinimumDuration:      manualMinimumDuration(configuration.Policy),
+		MaximumDuration:      manualMaximumDuration(configuration.Policy),
+		MaximumActiveBans:    manualMaximumActiveBans(configuration.Policy),
+		ProtectedPrefixes:    protectedPrefixes,
+		TrustedProxyPrefixes: trustedPrefixes,
+		EnabledDirectSources: eligibleDirectSources(configuration.Sources),
+	}, repositories.Bans, repositories.Allows, repositories.Firewalls, adapter, firewallPlan)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
+
 	decisionCapacity := configuration.Policy.RecentDecisions
 	if decisionCapacity <= 0 {
 		decisionCapacity = 512
 	}
 	daemon := &Daemon{
-		configuration:  configuration,
-		database:       database,
-		startedAt:      time.Now().UTC(),
-		queue:          pipeline.NewQueue(configuration.Ingestion.QueueCapacity),
-		events:         event.NewBuffer(configuration.Ingestion.RecentEvents),
-		evaluator:      evaluator,
-		decisions:      policy.NewBuffer(decisionCapacity),
-		firewallPlan:   firewallPlan,
-		firewallOn:     configuration.NFTables.Enabled,
-		sources:        initialSourceHealth(configuration.Sources),
-		sourceCounters: initialSourceCounters(configuration.Sources),
+		configuration:    configuration,
+		database:         database,
+		repositories:     repositories,
+		authentication:   authentication,
+		mitigation:       mitigationService,
+		policySnapshotID: policySnapshot.ID,
+		startedAt:        time.Now().UTC(),
+		queue:            pipeline.NewQueue(configuration.Ingestion.QueueCapacity),
+		events:           event.NewBuffer(configuration.Ingestion.RecentEvents),
+		evaluator:        evaluator,
+		decisions:        policy.NewBuffer(decisionCapacity),
+		decisionWrites:   make(chan policy.Decision, decisionCapacity),
+		firewallPlan:     firewallPlan,
+		firewallOn:       configuration.NFTables.Enabled,
+		sources:          initialSourceHealth(configuration.Sources),
+		sourceCounters:   initialSourceCounters(configuration.Sources),
 	}
 	if configuration.NFTables.Enabled {
-		daemon.firewall = firenftables.NewAdapter()
+		daemon.firewall = adapter
+		daemon.provisioner = adapter
+		daemon.disabler = adapter
+		if err := daemon.mitigation.Recover(ctx, mitigation.Actor{ID: "daemon"}); err != nil {
+			daemon.recoveryError = err.Error()
+		}
 	}
 	return daemon, nil
+}
+
+// EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.
+func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitigation.Actor, requestID string) error {
+	if !daemon.firewallOn || daemon.disabler == nil {
+		return errors.New("nftables mutation is disabled")
+	}
+	fingerprint, err := daemon.firewallPlan.Fingerprint()
+	if err != nil {
+		return err
+	}
+	authorized, err := daemon.repositories.Firewalls.IsAuthorized(ctx, fingerprint)
+	if err != nil {
+		return fmt.Errorf("check firewall plan authorization: %w", err)
+	}
+	if !authorized {
+		return mitigation.ErrPlanNotAuthorized
+	}
+	status := daemon.FirewallStatus(ctx)
+	if status.Table.Ownership != firewall.OwnershipCandidate || status.State == "conflict" || status.State == "unavailable" {
+		return errors.New("the dedicated firewall foundation is not verified for emergency disable")
+	}
+	now := time.Now().UTC()
+	if err := daemon.recordFirewallAudit(ctx, actor, now, "firewall.emergency_disable.pending", fingerprint, "approved removal of the verified owned foundation", requestID); err != nil {
+		return err
+	}
+	if err := daemon.disabler.DisableOwnedFoundation(ctx, daemon.firewallPlan); err != nil {
+		failure := err.Error()
+		if len(failure) > 512 {
+			failure = failure[:512]
+		}
+		auditErr := daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.emergency_disable.failed", fingerprint, failure, requestID)
+		if auditErr != nil {
+			return fmt.Errorf("emergency disable firewall: %v; record failure: %w", err, auditErr)
+		}
+		return fmt.Errorf("emergency disable firewall: %w", err)
+	}
+	return daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.emergency_disable.active", fingerprint, "confirmed dedicated table removal", requestID)
+}
+
+// ProvisionFirewallFoundation creates the absent dedicated foundation after an administrator reviewed its exact typed plan.
+func (daemon *Daemon) ProvisionFirewallFoundation(ctx context.Context, actor mitigation.Actor, fingerprint, requestID string) error {
+	if !daemon.firewallOn || daemon.provisioner == nil {
+		return errors.New("nftables mutation is disabled")
+	}
+	currentFingerprint, err := daemon.firewallPlan.Fingerprint()
+	if err != nil {
+		return err
+	}
+	if fingerprint == "" || fingerprint != currentFingerprint {
+		return errors.New("the reviewed firewall plan fingerprint does not match the current plan")
+	}
+	status := daemon.FirewallStatus(ctx)
+	if status.Table.Ownership != firewall.OwnershipAbsent || status.State != "ready" {
+		return errors.New("the firewall foundation is not absent and ready for safe provisioning")
+	}
+	now := time.Now().UTC()
+	if err := daemon.recordFirewallAudit(ctx, actor, now, "firewall.provision.pending", currentFingerprint, "approved creation of an absent typed foundation", requestID); err != nil {
+		return err
+	}
+	if err := daemon.provisioner.ProvisionOwnedFoundation(ctx, daemon.firewallPlan); err != nil {
+		failure := err.Error()
+		if len(failure) > 512 {
+			failure = failure[:512]
+		}
+		auditErr := daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.provision.failed", currentFingerprint, failure, requestID)
+		if auditErr != nil {
+			return fmt.Errorf("provision firewall foundation: %v; record failure: %w", err, auditErr)
+		}
+		return fmt.Errorf("provision firewall foundation: %w", err)
+	}
+	status = daemon.FirewallStatus(ctx)
+	if status.Table.Ownership != firewall.OwnershipCandidate || status.State == "conflict" || status.State == "unavailable" {
+		return errors.New("the firewall foundation did not confirm the required owned structural signature")
+	}
+	return daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.provision.active", currentFingerprint, "confirmed typed foundation", requestID)
 }
 
 // Start begins observe-only source ingestion and returns after workers are running.
@@ -130,6 +269,8 @@ func (daemon *Daemon) Start(parent context.Context) error {
 
 	daemon.workers.Add(1)
 	go daemon.consume(context, parsers)
+	daemon.workers.Add(1)
+	go daemon.persistDecisions(context)
 	daemon.workers.Add(1)
 	go daemon.expirePolicyState(context)
 	for _, configuredSource := range daemon.configuration.Sources {
@@ -200,10 +341,7 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 			Capacity: daemon.queue.Capacity(),
 			Dropped:  daemon.queue.Dropped(),
 		},
-		Enforcement: EnforcementStatus{
-			State:  "unavailable",
-			Reason: "M3 provides inspection and dry-run planning only; no firewall mutation is available",
-		},
+		Enforcement: daemon.enforcementStatus(),
 	}, nil
 }
 
@@ -375,6 +513,9 @@ func (daemon *Daemon) Diagnostics(ctx context.Context) (Diagnostics, error) {
 		{Name: "ingestion", State: daemon.ingestionDiagnosticState(), Detail: daemon.ingestionDiagnosticDetail()},
 		{Name: "firewall", State: firewallDiagnosticState(firewallStatus.State), Detail: firewallStatus.Table.Detail},
 	}
+	if daemon.recoveryError != "" {
+		checks = append(checks, Check{Name: "manual_block_recovery", State: "warn", Detail: "durable manual block recovery did not complete"})
+	}
 	if err := daemon.database.PingContext(ctx); err != nil {
 		checks[2] = Check{Name: "database", State: "fail", Detail: "database health check failed"}
 		return Diagnostics{Overall: "degraded", Checks: checks}, fmt.Errorf("check database health: %w", err)
@@ -410,8 +551,162 @@ func (daemon *Daemon) consume(context context.Context, parsers map[string]*nginx
 			}
 			daemon.decisions.Add(decision)
 			daemon.recordDecision(parsed.SourceID, decision.Action)
+			select {
+			case daemon.decisionWrites <- decision:
+			default:
+				daemon.recordDecisionPersistenceDrop(parsed.SourceID)
+			}
 		}
 	}
+}
+
+func (daemon *Daemon) persistDecisions(context context.Context) {
+	defer daemon.workers.Done()
+	for {
+		select {
+		case <-context.Done():
+			return
+		case decision := <-daemon.decisionWrites:
+			daemon.persistDecision(decision)
+		}
+	}
+}
+
+// BootstrapAdmin creates the one initial local administrator through an authorized control peer.
+func (daemon *Daemon) BootstrapAdmin(ctx context.Context, username, password, actor, requestID string) (User, error) {
+	user, err := daemon.authentication.Bootstrap(ctx, username, password, actor, requestID)
+	if err != nil {
+		return User{}, err
+	}
+	return userSummary(user), nil
+}
+
+// CreateUser creates a local account after transport authorization has confirmed an administrator role.
+func (daemon *Daemon) CreateUser(ctx context.Context, username, password, role, actor, requestID string) (User, error) {
+	user, err := daemon.authentication.CreateUser(ctx, username, password, role, actor, requestID)
+	if err != nil {
+		return User{}, err
+	}
+	return userSummary(user), nil
+}
+
+// Users returns local account summaries without credential hashes.
+func (daemon *Daemon) Users(ctx context.Context) ([]User, error) {
+	users, err := daemon.authentication.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]User, 0, len(users))
+	for _, user := range users {
+		result = append(result, userSummary(user))
+	}
+	return result, nil
+}
+
+// DisableUser disables a local account and revokes every browser session.
+func (daemon *Daemon) DisableUser(ctx context.Context, id, actor, requestID string) error {
+	return daemon.authentication.DisableUser(ctx, id, actor, requestID)
+}
+
+// ResetUserPassword updates one account password and invalidates its browser sessions.
+func (daemon *Daemon) ResetUserPassword(ctx context.Context, id, password, actor, requestID string) error {
+	return daemon.authentication.ResetPassword(ctx, id, password, actor, requestID)
+}
+
+// Login authenticates a local WebUI account and returns opaque values only to the HTTP adapter.
+func (daemon *Daemon) Login(ctx context.Context, username, password, remoteAddr, userAgent, requestID string) (auth.SessionCredentials, error) {
+	return daemon.authentication.Login(ctx, username, password, remoteAddr, userAgent, requestID)
+}
+
+// BrowserPrincipal resolves an active browser session without trusting a client-supplied role.
+func (daemon *Daemon) BrowserPrincipal(ctx context.Context, token string) (auth.Principal, error) {
+	return daemon.authentication.AuthenticateSession(ctx, token)
+}
+
+// ValidateBrowserCSRF verifies the opaque CSRF value against the persisted session hash.
+func (daemon *Daemon) ValidateBrowserCSRF(ctx context.Context, sessionID, token string) error {
+	return daemon.authentication.ValidateCSRF(ctx, sessionID, token)
+}
+
+// Logout revokes one authenticated browser session.
+func (daemon *Daemon) Logout(ctx context.Context, principal auth.Principal, requestID string) error {
+	return daemon.authentication.Logout(ctx, principal, requestID)
+}
+
+// AuthorizeFirewallPlan records explicit administrator approval for the exact typed plan.
+func (daemon *Daemon) AuthorizeFirewallPlan(ctx context.Context, actor mitigation.Actor, requestID string) (string, error) {
+	if !daemon.firewallOn {
+		return "", errors.New("nftables mutation is disabled")
+	}
+	status := daemon.FirewallStatus(ctx)
+	if status.Table.Ownership != firewall.OwnershipCandidate || status.State == "conflict" || status.State == "unavailable" {
+		return "", errors.New("the dedicated firewall foundation is not verified for manual mutation")
+	}
+	return daemon.mitigation.AuthorizePlan(ctx, actor, requestID)
+}
+
+// AddBlock applies one validated temporary manual host block.
+func (daemon *Daemon) AddBlock(ctx context.Context, request mitigation.AddRequest) (Block, error) {
+	if !daemon.firewallOn {
+		return Block{}, errors.New("nftables mutation is disabled")
+	}
+	ban, err := daemon.mitigation.Add(ctx, request)
+	if err != nil {
+		return blockSummary(ban), err
+	}
+	return blockSummary(ban), nil
+}
+
+// RemoveBlock revokes one confirmed active host block.
+func (daemon *Daemon) RemoveBlock(ctx context.Context, request mitigation.RemoveRequest) (Block, error) {
+	if !daemon.firewallOn {
+		return Block{}, errors.New("nftables mutation is disabled")
+	}
+	ban, err := daemon.mitigation.Remove(ctx, request)
+	if err != nil {
+		return blockSummary(ban), err
+	}
+	return blockSummary(ban), nil
+}
+
+// Blocks returns bounded durable manual block history.
+func (daemon *Daemon) Blocks(ctx context.Context, filter BlockFilter) ([]Block, error) {
+	bans, err := daemon.mitigation.List(ctx, store.BanFilter{States: filter.States, Limit: filter.Limit})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]Block, 0, len(bans))
+	for _, ban := range bans {
+		result = append(result, blockSummary(ban))
+	}
+	return result, nil
+}
+
+// AddAllow creates a persistent address or CIDR exemption without changing nftables.
+func (daemon *Daemon) AddAllow(ctx context.Context, request mitigation.AllowRequest) (AllowEntry, error) {
+	entry, err := daemon.mitigation.AddAllow(ctx, request)
+	if err != nil {
+		return AllowEntry{}, err
+	}
+	return allowSummary(entry), nil
+}
+
+// RemoveAllow removes an exemption without creating a block.
+func (daemon *Daemon) RemoveAllow(ctx context.Context, request mitigation.AllowRequest) error {
+	return daemon.mitigation.RemoveAllow(ctx, request)
+}
+
+// Allows returns current durable exemptions.
+func (daemon *Daemon) Allows(ctx context.Context) ([]AllowEntry, error) {
+	entries, err := daemon.mitigation.ListAllows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]AllowEntry, 0, len(entries))
+	for _, entry := range entries {
+		result = append(result, allowSummary(entry))
+	}
+	return result, nil
 }
 
 func (daemon *Daemon) expirePolicyState(context context.Context) {
@@ -479,6 +774,14 @@ func (daemon *Daemon) recordDecision(sourceID, action string) {
 	if action == policy.ActionRecommendBlock {
 		counters.recommendationsTotal++
 	}
+	daemon.sourceCounters[sourceID] = counters
+}
+
+func (daemon *Daemon) recordDecisionPersistenceDrop(sourceID string) {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	counters := daemon.sourceCounters[sourceID]
+	counters.invalidByCode["decision_persistence_dropped"]++
 	daemon.sourceCounters[sourceID] = counters
 }
 
@@ -641,4 +944,167 @@ func buildFirewallPlan(configuration config.Config) (firewall.Plan, error) {
 		EligibleDirectSources: eligibleDirectSources(configuration.Sources),
 		IneligibleSourceCount: ineligibleSources(configuration.Sources),
 	})
+}
+
+func persistPolicySnapshot(ctx context.Context, repository store.PolicyRepository, document policy.Document) (store.PolicySnapshot, error) {
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		return store.PolicySnapshot{}, fmt.Errorf("encode policy snapshot: %w", err)
+	}
+	digest := sha256.Sum256(encoded)
+	snapshot := store.PolicySnapshot{
+		ID:           uuid.NewString(),
+		Version:      document.Version,
+		ContentHash:  hex.EncodeToString(digest[:]),
+		DocumentJSON: string(encoded),
+		LoadedAt:     time.Now().UTC(),
+	}
+	activated, err := repository.Activate(ctx, snapshot)
+	if err != nil {
+		return store.PolicySnapshot{}, fmt.Errorf("persist policy snapshot: %w", err)
+	}
+	return activated, nil
+}
+
+func parsePrefixes(values []string) ([]netip.Prefix, error) {
+	prefixes := make([]netip.Prefix, 0, len(values))
+	for _, value := range values {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || prefix != prefix.Masked() {
+			return nil, fmt.Errorf("parse configured network prefix %q", value)
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes, nil
+}
+
+func manualMinimumDuration(configuration config.PolicyConfig) time.Duration {
+	if configuration.MinimumBanDuration > 0 {
+		return configuration.MinimumBanDuration
+	}
+	return time.Minute
+}
+
+func manualMaximumDuration(configuration config.PolicyConfig) time.Duration {
+	if configuration.MaximumBanDuration > 0 {
+		return configuration.MaximumBanDuration
+	}
+	return 24 * time.Hour
+}
+
+func manualMaximumActiveBans(configuration config.PolicyConfig) int {
+	if configuration.MaximumActiveBans > 0 {
+		return configuration.MaximumActiveBans
+	}
+	return 1
+}
+
+func (daemon *Daemon) enforcementStatus() EnforcementStatus {
+	if !daemon.firewallOn {
+		return EnforcementStatus{State: "disabled", Reason: "nftables.enabled is false; manual firewall mutation is disabled"}
+	}
+	if daemon.recoveryError != "" {
+		return EnforcementStatus{State: "degraded", Reason: "manual block recovery requires operator review"}
+	}
+	status := daemon.FirewallStatus(context.Background())
+	if status.Table.Ownership != firewall.OwnershipCandidate || status.State == "conflict" || status.State == "unavailable" {
+		return EnforcementStatus{State: "degraded", Reason: "manual mutation requires a verified owned firewall foundation"}
+	}
+	return EnforcementStatus{State: "manual_ready", Reason: "manual blocks require explicit plan authorization and a confirmed kernel result; automatic enforcement remains disabled"}
+}
+
+func (daemon *Daemon) persistDecision(decision policy.Decision) {
+	client, err := netip.ParseAddr(decision.ClientIP)
+	if err != nil {
+		return
+	}
+	explanation, err := json.Marshal(struct {
+		Explanation string          `json:"explanation"`
+		Signals     []detect.Signal `json:"signals"`
+	}{Explanation: decision.Explanation, Signals: decision.Signals})
+	if err != nil {
+		return
+	}
+	peer := ""
+	if decision.PeerIP != "" {
+		if parsed, parseErr := netip.ParseAddr(decision.PeerIP); parseErr == nil {
+			peer = parsed.Unmap().String()
+		}
+	}
+	_ = daemon.repositories.Decisions.Create(context.Background(), store.DecisionEvent{
+		ID:                uuid.NewString(),
+		OccurredAt:        decision.OccurredAt,
+		SourceID:          decision.SourceID,
+		VHost:             decision.VHost,
+		ClientIP:          client.Unmap().String(),
+		PeerIP:            peer,
+		Family:            addressFamily(client.Unmap()),
+		Action:            decision.Action,
+		Score:             float64(decision.Score),
+		ReasonCode:        decision.ReasonCode,
+		ExplanationJSON:   string(explanation),
+		PolicyVersionID:   daemon.policySnapshotID,
+		EnforcementResult: "not_attempted",
+	})
+}
+
+func addressFamily(address netip.Addr) int {
+	if address.Is4() {
+		return 4
+	}
+	return 6
+}
+
+func blockSummary(ban store.Ban) Block {
+	return Block{
+		ID:         ban.ID,
+		Family:     ban.Family,
+		Target:     ban.CIDR,
+		State:      ban.State,
+		Origin:     ban.Origin,
+		ReasonCode: ban.ReasonCode,
+		Reason:     ban.ReasonText,
+		CreatedBy:  ban.CreatedBy,
+		CreatedAt:  ban.CreatedAt,
+		AppliedAt:  optionalTime(ban.AppliedAt),
+		ExpiresAt:  optionalTime(ban.ExpiresAt),
+		RevokedAt:  optionalTime(ban.RevokedAt),
+		SyncError:  ban.NFTSyncError,
+	}
+}
+
+func allowSummary(entry store.AllowEntry) AllowEntry {
+	return AllowEntry{ID: entry.ID, Family: entry.Family, Target: entry.CIDR, Reason: entry.Reason, CreatedBy: entry.CreatedBy, CreatedAt: entry.CreatedAt}
+}
+
+func userSummary(user store.User) User {
+	return User{
+		ID:          user.ID,
+		Username:    user.Username,
+		Role:        user.Role,
+		Enabled:     user.Enabled,
+		CreatedAt:   user.CreatedAt,
+		UpdatedAt:   user.UpdatedAt,
+		LastLoginAt: optionalTime(user.LastLoginAt),
+	}
+}
+
+func (daemon *Daemon) recordFirewallAudit(ctx context.Context, actor mitigation.Actor, at time.Time, operation, targetID, reason, requestID string) error {
+	before, _ := json.Marshal(daemon.firewallPlan)
+	if err := daemon.repositories.Audit.Record(ctx, store.AuditRecord{
+		ID:          uuid.NewString(),
+		OccurredAt:  at,
+		Actor:       actor.ID,
+		ActorUID:    actor.UID,
+		ActorUserID: actor.UserID,
+		Operation:   operation,
+		TargetType:  "firewall_plan",
+		TargetID:    targetID,
+		Reason:      reason,
+		AfterJSON:   string(before),
+		RequestID:   requestID,
+	}); err != nil {
+		return fmt.Errorf("record firewall provisioning audit: %w", err)
+	}
+	return nil
 }
