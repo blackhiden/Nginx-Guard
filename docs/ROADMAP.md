@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** M5 implementation in progress; automatic-mitigation and recovery slice delivered, broader WebUI explorer coverage remains
+**Status:** M6 implementation in progress; deployment, metrics, readiness, storage-permission, recovery-runbook, Nginx-example, and release-artifact slices delivered; broader M5 WebUI coverage and operational failure evidence remain
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -170,19 +170,19 @@ Tasks:
 
 Tasks:
 
-- [ ] Add systemd unit and tmpfiles configuration.
-- [ ] Restrict capabilities to the daemon process.
-- [ ] Set secure ownership and permissions for config, database, logs, and socket.
-- [ ] Add metrics endpoint and dashboards / example Prometheus scrape config.
-- [ ] Add health / readiness reporting.
-- [ ] Add database backup and migration procedure.
-- [ ] Add Nginx example configuration and validation checklist.
+- [x] Add systemd unit and tmpfiles configuration.
+- [x] Restrict capabilities to the daemon process.
+- [x] Set secure ownership and permissions for config, database, logs, and socket.
+- [x] Add metrics endpoint and example Prometheus scrape config.
+- [x] Add health / readiness reporting.
+- [x] Add database backup and migration procedure.
+- [x] Add Nginx example configuration and validation checklist.
 - [ ] Test reboot, daemon crash, nftables restart, database outage, log rotation, and full disk behavior.
-- [ ] Add package / binary release process.
+- [x] Add package / binary release process.
 - [ ] Add security review for parser, API, config, firewall adapter, authentication, and WebUI.
 - [ ] Add UI session expiry, logout, CSRF, origin, cookie, and request-size tests.
-- [ ] Keep the HTTP listener bound to loopback by default and document reverse-proxy TLS deployment.
-- [ ] Publish operational runbook and recovery procedures.
+- [x] Keep the HTTP listener bound to loopback by default and document reverse-proxy TLS deployment.
+- [x] Publish operational runbook and recovery procedures.
 
 **Exit criteria:** Installation and upgrade can be performed on a supported test host without manually editing unrelated firewall resources; CLI and WebUI are both usable; rollback is documented and tested.
 

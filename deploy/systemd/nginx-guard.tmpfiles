@@ -1,0 +1,4 @@
+d /run/nginx-guard 0750 nginx-guard nginx-guard -
+d /var/lib/nginx-guard 0750 nginx-guard nginx-guard -
+d /etc/nginx-guard 0750 root nginx-guard -
+d /etc/nginx-guard/policies.d 0750 root nginx-guard -

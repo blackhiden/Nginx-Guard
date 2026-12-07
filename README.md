@@ -1,12 +1,14 @@
 # nginx-guard
 
-`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane and the first M5 automatic-mitigation workflow while preserving a durable observe-only default. The repository includes three separately runnable binaries:
+`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane, the first M5 automatic-mitigation workflow, and the M6 production-hardening slice while preserving a durable observe-only default. The repository includes three separately runnable binaries:
 
 - `nginx-guardd`: daemon that owns application state and will be the only process permitted to control nftables.
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
 - `nginx-guard-web`: loopback-only unprivileged server for WebUI assets and authenticated HTTP-to-daemon forwarding.
 
 M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-only mode transitions, bounded automatic recommendation queueing and batching, direct-source and client/peer eligibility checks, cooldown and duration escalation bounds, automatic decision result metadata, audit inspection, automatic simulation, durable reconciliation/drift reporting, typed automatic rollback, and authenticated WebUI mode/audit/firewall-posture workflows. A fresh database still starts in `observe`; `enforce` requires an explicit administrator transition and a verified authorized firewall plan.
+
+M6 adds loopback-only daemon liveness/readiness/metrics endpoints, bounded low-cardinality Prometheus metrics, strict daemon configuration permission checks, SQLite permission reassertion, systemd/tmpfiles deployment artifacts, separate daemon/WebUI service identities, reproducible release scripts, an Nginx structured-log example, and the production runbook in `docs/OPERATIONS.md`. The repository does not install services or modify a host firewall or Nginx configuration.
 
 ## Quick start
 
@@ -17,6 +19,7 @@ pnpm --dir web install
 make verify
 make build
 cp configs/config.example.yaml /tmp/nginx-guard.yaml
+chmod 0640 /tmp/nginx-guard.yaml
 ```
 
 For a local daemon, edit the copied configuration so `runtime.socket` and `runtime.database` point to writable temporary locations, then run:
@@ -173,6 +176,10 @@ If the daemon is unavailable while automatic enforcement is active, do not modif
 `docs/VALIDATION.md` records the reproducible M0/M2/M3 validation evidence and deployment gates. It includes parser/evaluator benchmark measurements, isolated Nginx structured-log tests, and isolated nftables foundation/timeout-set checks. It also records why the current development host is **not eligible for enforcement**: its host firewall cannot be inspected without privilege, its installed Nginx configuration is inactive/invalid, and no trusted client-to-peer mapping or real structured observe-mode traffic is available.
 
 Before considering a deployment for automatic enforcement, run `policy calibrate` over independently reviewed normal traffic and preserve the result in the deployment's protected evidence store. Do not commit access logs or host-specific evidence to this repository.
+
+## Production hardening
+
+See `docs/OPERATIONS.md` for installation, identity and permission requirements, backup/restore, migrations, Nginx deployment validation, firewall/mode gates, restart recovery, drift handling, emergency rollback, and uninstall. See `docs/RELEASE.md` for reproducible binaries, frontend asset builds, release layout, and artifact verification. The optional daemon endpoints are `/livez`, `/readyz`, and `/metrics`; the default configuration keeps metrics disabled until explicitly enabled.
 
 ## WebUI design decisions
 

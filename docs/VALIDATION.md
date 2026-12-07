@@ -141,3 +141,17 @@ The temporary calibration smoke test used an explicitly synthetic benign fixture
 | M2 parser/evaluator benchmark baseline | Passed | Reproducible Go benchmark results recorded above |
 | M2 representative-rate and cardinality validation | Blocked | The deployment's expected RPS and active-source cardinality are not recorded |
 | M2 real-traffic false-positive validation | Blocked | No reviewed structured observe-mode traffic is available |
+
+## M6 production-hardening slice validation
+
+The first M6 slice was validated on the development host without installing a service, changing Nginx, changing the host firewall, or granting a new host capability:
+
+- `go test ./...` passed, including deployment artifact tests, configuration permission checks, SQLite permission/checksum tests, metrics label checks, liveness/readiness checks, and existing M3-M5 coverage.
+- `go test -race ./...` passed.
+- `go vet ./...`, `go build ./...`, `make verify`, and `make build` passed.
+- `pnpm --dir web format`, `pnpm --dir web lint`, `pnpm --dir web test`, and `pnpm --dir web build` passed. The frontend suite reports 12 passing tests.
+- `go test ./tests/networkns -v` passed in the private user/network namespace harness. No host nftables resource was changed.
+- `sh -n deploy/release/build.sh deploy/release/verify.sh` passed. The release scripts build all three binaries, build frontend assets, inject version metadata, and reject runtime data or credential-like artifact content.
+- `systemd-analyze verify deploy/systemd/nginx-guardd.service deploy/systemd/nginx-guard-web.service` reports only expected missing installed executable warnings because the units were not installed on this host. No systemd service was enabled or started.
+
+The following M6 exit evidence remains intentionally open and must be collected on a supported disposable or target-representative host before claiming M6 completion: daemon crash/restart soak, reboot recovery, nftables service restart/table loss/ownership drift, SQLite outage and full-disk behavior, log rotation/copytruncate under load, migration preflight/restore on the supported distribution, and independently reviewed security and complete WebUI administration/session workflows. The current development host remains ineligible for enforcement as recorded above.

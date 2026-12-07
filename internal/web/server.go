@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nginx-guard/nginx-guard/internal/control"
+	"github.com/nginx-guard/nginx-guard/internal/metrics"
 )
 
 const (
@@ -104,9 +105,33 @@ func newHandler(assetsDirectory string, clients ...*control.Client) http.Handler
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(writer http.ResponseWriter, request *http.Request) {
-		writer.Header().Set("Content-Type", "application/json")
-		writer.WriteHeader(http.StatusOK)
-		_, _ = writer.Write([]byte(`{"state":"ready"}`))
+		writeJSONHealth(writer, http.StatusOK, map[string]string{"state": "live"})
+	})
+	mux.HandleFunc("GET /readyz", func(writer http.ResponseWriter, request *http.Request) {
+		if client == nil {
+			writeJSONHealth(writer, http.StatusServiceUnavailable, map[string]string{"state": "daemon_unavailable", "reason_code": "daemon_client_unavailable"})
+			return
+		}
+		readiness, err := client.Readiness(request.Context())
+		if err != nil {
+			writeJSONHealth(writer, http.StatusServiceUnavailable, map[string]string{"state": "daemon_unavailable", "reason_code": "daemon_unavailable"})
+			return
+		}
+		status := http.StatusOK
+		if !readiness.Readiness.Ready {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSONHealth(writer, status, readiness.Readiness)
+	})
+	mux.HandleFunc("GET /metrics", func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		state := "unavailable"
+		if client != nil {
+			if readiness, err := client.Readiness(request.Context()); err == nil && readiness.Readiness.Ready {
+				state = "ready"
+			}
+		}
+		_ = metrics.RenderWeb(writer, state)
 	})
 	mux.Handle("GET /", spaHandler(assetsDirectory))
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -120,6 +145,13 @@ func newHandler(assetsDirectory string, clients ...*control.Client) http.Handler
 		}
 		mux.ServeHTTP(writer, request)
 	})
+}
+
+func writeJSONHealth(writer http.ResponseWriter, status int, value any) {
+	writer.Header().Set("Content-Type", "application/json")
+	writer.Header().Set("Cache-Control", "no-store")
+	writer.WriteHeader(status)
+	_ = json.NewEncoder(writer).Encode(value)
 }
 
 func apiHandler(client *control.Client) http.Handler {

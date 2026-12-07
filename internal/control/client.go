@@ -146,6 +146,12 @@ func (client *Client) Diagnostics(ctx context.Context) (DiagnosticsResponse, err
 	return response, client.get(ctx, doctorPath, &response)
 }
 
+// Readiness retrieves stable daemon readiness state.
+func (client *Client) Readiness(ctx context.Context) (ReadinessResponse, error) {
+	var response ReadinessResponse
+	return response, client.get(ctx, readinessPath, &response)
+}
+
 // FirewallStatus retrieves read-only firewall inspection results.
 func (client *Client) FirewallStatus(ctx context.Context) (FirewallStatusResponse, error) {
 	var response FirewallStatusResponse
@@ -328,6 +334,7 @@ func (client *Client) Forward(ctx context.Context, forward ForwardRequest) (Forw
 func allowedForwardPath(path string) bool {
 	switch path {
 	case statusPath, sourcesPath, eventsPath, policyPath, decisionsPath, doctorPath,
+		readinessPath,
 		modePath, auditPath,
 		automaticPath, reconcilePath, automaticPath + "/rollback",
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize",

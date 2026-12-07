@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -201,5 +203,29 @@ func TestParseRejectsUnsafeOrDuplicateControlUIDs(t *testing.T) {
 		if _, err := Parse([]byte(input)); err == nil {
 			t.Fatalf("Parse() accepted unsafe runtime UID configuration %q", replacement)
 		}
+	}
+}
+
+func TestLoadDaemonRejectsWorldReadableOrGroupWritableConfiguration(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(validConfiguration), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDaemon(path); err == nil {
+		t.Fatal("LoadDaemon() accepted world-readable configuration")
+	}
+	if err := os.Chmod(path, 0o662); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDaemon(path); err == nil {
+		t.Fatal("LoadDaemon() accepted group-writable configuration")
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDaemon(path); err != nil {
+		t.Fatalf("LoadDaemon() rejected mode 0640: %v", err)
 	}
 }

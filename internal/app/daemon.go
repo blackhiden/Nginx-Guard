@@ -24,6 +24,7 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/event"
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
 	firenftables "github.com/nginx-guard/nginx-guard/internal/firewall/nftables"
+	"github.com/nginx-guard/nginx-guard/internal/metrics"
 	"github.com/nginx-guard/nginx-guard/internal/mitigation"
 	"github.com/nginx-guard/nginx-guard/internal/pipeline"
 	"github.com/nginx-guard/nginx-guard/internal/policy"
@@ -61,6 +62,7 @@ type Daemon struct {
 	modeMu         sync.RWMutex
 	sources        map[string]source.Health
 	sourceCounters map[string]sourceCounters
+	metricCounters metricCounters
 	started        bool
 	cancel         context.CancelFunc
 	workers        sync.WaitGroup
@@ -76,6 +78,15 @@ type sourceCounters struct {
 	recommendationsTotal uint64
 	invalidByCode        map[string]uint64
 	lastEventAt          time.Time
+}
+
+type metricCounters struct {
+	invalidEvents           map[metrics.InvalidEventLabel]uint64
+	detectionSignals        map[string]uint64
+	decisions               map[metrics.DecisionLabel]uint64
+	automaticOutcomes       map[string]uint64
+	firewallOperations      map[metrics.FirewallOperationLabel]uint64
+	firewallReconcileErrors uint64
 }
 
 const maxEventSnapshot = 500
@@ -176,6 +187,7 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		firewallOn:       configuration.NFTables.Enabled,
 		sources:          initialSourceHealth(configuration.Sources),
 		sourceCounters:   initialSourceCounters(configuration.Sources),
+		metricCounters:   initialMetricCounters(),
 	}
 	if configuration.NFTables.Enabled {
 		daemon.firewall = adapter
@@ -296,6 +308,7 @@ func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitiga
 		return err
 	}
 	if err := daemon.disabler.DisableOwnedFoundation(ctx, daemon.firewallPlan); err != nil {
+		daemon.recordFirewallOperation("emergency_disable", "error")
 		failure := err.Error()
 		if len(failure) > 512 {
 			failure = failure[:512]
@@ -306,6 +319,7 @@ func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitiga
 		}
 		return fmt.Errorf("emergency disable firewall: %w", err)
 	}
+	daemon.recordFirewallOperation("emergency_disable", "success")
 	return daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.emergency_disable.active", fingerprint, "confirmed dedicated table removal", requestID)
 }
 
@@ -330,6 +344,7 @@ func (daemon *Daemon) ProvisionFirewallFoundation(ctx context.Context, actor mit
 		return err
 	}
 	if err := daemon.provisioner.ProvisionOwnedFoundation(ctx, daemon.firewallPlan); err != nil {
+		daemon.recordFirewallOperation("provision", "error")
 		failure := err.Error()
 		if len(failure) > 512 {
 			failure = failure[:512]
@@ -340,6 +355,7 @@ func (daemon *Daemon) ProvisionFirewallFoundation(ctx context.Context, actor mit
 		}
 		return fmt.Errorf("provision firewall foundation: %w", err)
 	}
+	daemon.recordFirewallOperation("provision", "success")
 	status = daemon.FirewallStatus(ctx)
 	if status.Table.Ownership != firewall.OwnershipCandidate || status.State == "conflict" || status.State == "unavailable" {
 		return errors.New("the firewall foundation did not confirm the required owned structural signature")
@@ -454,6 +470,136 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 	}, nil
 }
 
+// Readiness reports whether the daemon can safely serve its configured mode.
+func (daemon *Daemon) Readiness(ctx context.Context) metrics.Readiness {
+	readiness := metrics.Readiness{
+		Mode:      daemon.currentMode(),
+		Database:  "ready",
+		Ingestion: daemon.ingestionState(),
+		Topology:  "eligible",
+	}
+	if err := daemon.database.PingContext(ctx); err != nil {
+		readiness.Ready = false
+		readiness.Code = "database_unavailable"
+		readiness.Detail = "SQLite health check failed; new automatic mutation is disabled"
+		readiness.Database = "unavailable"
+		return readiness
+	}
+	if readiness.Ingestion != "running" {
+		readiness.Ready = false
+		readiness.Code = "ingestion_not_ready"
+		readiness.Detail = "one or more configured source workers are not running"
+		return readiness
+	}
+	if daemon.currentMode() == config.ModeEnforce && eligibleDirectSources(daemon.configuration.Sources) == 0 {
+		readiness.Ready = false
+		readiness.Code = "topology_ineligible"
+		readiness.Detail = "enforce mode has no enabled direct source eligible for host enforcement"
+		readiness.Topology = "ineligible"
+		return readiness
+	}
+	if !daemon.firewallOn {
+		readiness.Firewall = "disabled"
+		if daemon.currentMode() == config.ModeObserve {
+			readiness.Ready = true
+			readiness.Code = "ready_observe_only"
+			readiness.Detail = "daemon health is ready; nftables enforcement is disabled in observe mode"
+			return readiness
+		}
+		readiness.Ready = false
+		readiness.Code = "firewall_disabled"
+		readiness.Detail = "nftables is disabled; the configured mode cannot mutate enforcement state"
+		return readiness
+	}
+	status := daemon.FirewallStatus(ctx)
+	readiness.Firewall = status.State
+	switch {
+	case status.State == "unavailable":
+		readiness.Ready = false
+		readiness.Code = "firewall_unavailable"
+		readiness.Detail = "owned nftables inspection is unavailable; mutation is refused"
+		return readiness
+	case status.State == "conflict" || status.Table.Ownership == firewall.OwnershipConflict:
+		readiness.Ready = false
+		readiness.Code = "firewall_ownership_ambiguous"
+		readiness.Detail = "the configured nftables resources do not match the owned structural signature"
+		return readiness
+	case status.Table.Ownership != firewall.OwnershipCandidate:
+		readiness.Ready = false
+		readiness.Code = "firewall_not_authorized"
+		readiness.Detail = "the owned nftables foundation is not ready for mutation"
+		return readiness
+	}
+	fingerprint, err := daemon.firewallPlan.Fingerprint()
+	if err != nil {
+		readiness.Ready = false
+		readiness.Code = "firewall_plan_invalid"
+		readiness.Detail = "the current firewall plan cannot be fingerprinted"
+		return readiness
+	}
+	authorized, err := daemon.repositories.Firewalls.IsAuthorized(ctx, fingerprint)
+	if err != nil || !authorized {
+		readiness.Ready = false
+		readiness.Code = "firewall_not_authorized"
+		readiness.Detail = "the current firewall plan has not been explicitly authorized"
+		return readiness
+	}
+	if reconciliation := daemon.reconciliationStatus(); reconciliation.State == "drift" || reconciliation.State == "conflict" || reconciliation.State == "unavailable" || reconciliation.State == "unknown" {
+		readiness.Ready = false
+		readiness.Code = "firewall_reconciliation_degraded"
+		readiness.Detail = "firewall reconciliation is not safe for mutation"
+		return readiness
+	}
+	readiness.Ready = true
+	readiness.Code = "ready"
+	readiness.Detail = "daemon health and configured safety gates are ready"
+	return readiness
+}
+
+// MetricsSnapshot returns bounded daemon metrics without request-level labels or values.
+func (daemon *Daemon) MetricsSnapshot(ctx context.Context) metrics.Snapshot {
+	readiness := daemon.Readiness(ctx)
+	daemon.mu.RLock()
+	snapshot := metrics.Snapshot{
+		UptimeSeconds:            time.Since(daemon.startedAt).Seconds(),
+		QueueDepth:               daemon.queue.Depth(),
+		QueueCapacity:            daemon.queue.Capacity(),
+		QueueDroppedTotal:        daemon.queue.Dropped(),
+		DatabaseState:            readiness.Database,
+		Readiness:                readiness,
+		EventsTotal:              make(map[string]uint64, len(daemon.sourceCounters)),
+		InvalidEventsTotal:       maps.Clone(daemon.metricCounters.invalidEvents),
+		SourceHealth:             make(map[metrics.SourceHealth]float64, len(daemon.sources)),
+		SourceLagSeconds:         make(map[string]float64, len(daemon.sources)),
+		SourceLastEventTimestamp: make(map[string]float64, len(daemon.sources)),
+		DetectionSignalsTotal:    maps.Clone(daemon.metricCounters.detectionSignals),
+		DecisionsTotal:           maps.Clone(daemon.metricCounters.decisions),
+		AutomaticOutcomesTotal:   maps.Clone(daemon.metricCounters.automaticOutcomes),
+		FirewallOperationsTotal:  maps.Clone(daemon.metricCounters.firewallOperations),
+		FirewallReconcileErrors:  daemon.metricCounters.firewallReconcileErrors,
+		ActiveBlocks:             map[string]int{"ipv4": 0, "ipv6": 0},
+	}
+	now := time.Now().UTC()
+	for sourceID, counters := range daemon.sourceCounters {
+		snapshot.EventsTotal[sourceID] = counters.eventsTotal
+		if !counters.lastEventAt.IsZero() {
+			snapshot.SourceLagSeconds[sourceID] = maxFloat(0, now.Sub(counters.lastEventAt).Seconds())
+			snapshot.SourceLastEventTimestamp[sourceID] = float64(counters.lastEventAt.Unix())
+		}
+	}
+	for _, health := range daemon.sources {
+		if health.State != "" {
+			snapshot.SourceHealth[metrics.SourceHealth{Source: health.SourceID, State: health.State}] = 1
+		}
+	}
+	daemon.mu.RUnlock()
+	if counts, err := daemon.repositories.Bans.CountActiveByFamily(ctx, now); err == nil {
+		snapshot.ActiveBlocks["ipv4"] = counts[4]
+		snapshot.ActiveBlocks["ipv6"] = counts[6]
+	}
+	return snapshot
+}
+
 // AutomaticPlan returns a server-side dry-run of recent recommendations.
 func (daemon *Daemon) AutomaticPlan(ctx context.Context, limit int) (AutomaticPlan, error) {
 	if limit <= 0 || limit > 100 {
@@ -505,12 +651,18 @@ func (daemon *Daemon) ReconcileNow(ctx context.Context) (ReconciliationStatus, e
 // Reconcile inspects only configured owned resources and persists the bounded result.
 func (daemon *Daemon) Reconcile(ctx context.Context) (ReconciliationStatus, error) {
 	if !daemon.firewallOn || daemon.firewall == nil {
+		daemon.recordFirewallOperation("reconcile", "disabled")
 		return daemon.saveReconciliation(ctx, ReconciliationStatus{State: "disabled", Detail: "nftables inspection is disabled"})
 	}
 	status, err := daemon.firewall.Inspect(ctx, daemon.firewallPlan)
 	if err != nil {
+		daemon.recordFirewallOperation("reconcile", "error")
+		daemon.mu.Lock()
+		daemon.metricCounters.firewallReconcileErrors++
+		daemon.mu.Unlock()
 		return daemon.saveReconciliation(ctx, ReconciliationStatus{State: "unavailable", Detail: "owned firewall inspection could not complete"})
 	}
+	daemon.recordFirewallOperation("reconcile", status.State)
 	desired, desiredErr := daemon.repositories.Bans.ListDesiredActive(ctx, time.Now().UTC())
 	if desiredErr != nil {
 		return daemon.saveReconciliation(ctx, ReconciliationStatus{State: "unavailable", Detail: "durable desired block state could not be read"})
@@ -795,11 +947,13 @@ func (daemon *Daemon) consume(runContext context.Context, parsers map[string]*ng
 			decision.Mode = daemon.currentMode()
 			daemon.decisions.Add(decision)
 			daemon.recordDecision(parsed.SourceID, decision.Action)
+			daemon.recordDecisionMetrics(decision)
 			if daemon.currentMode() == config.ModeEnforce && decision.Action == policy.ActionRecommendBlock {
 				select {
 				case daemon.automaticQueue <- automaticWork{Decision: decision}:
 				default:
 					daemon.persistDecision(decision)
+					daemon.recordAutomaticOutcome("queue_full")
 					_ = daemon.repositories.Decisions.UpdateEnforcement(context.Background(), decision.ID, "skipped", "degraded", "automatic enforcement queue is full", "", 0)
 				}
 			} else {
@@ -895,7 +1049,13 @@ func (daemon *Daemon) AuthorizeFirewallPlan(ctx context.Context, actor mitigatio
 	if status.Table.Ownership != firewall.OwnershipCandidate || status.State == "conflict" || status.State == "unavailable" {
 		return "", errors.New("the dedicated firewall foundation is not verified for manual mutation")
 	}
-	return daemon.mitigation.AuthorizePlan(ctx, actor, requestID)
+	fingerprint, err := daemon.mitigation.AuthorizePlan(ctx, actor, requestID)
+	if err != nil {
+		daemon.recordFirewallOperation("authorize", "error")
+		return "", err
+	}
+	daemon.recordFirewallOperation("authorize", "success")
+	return fingerprint, nil
 }
 
 // AddBlock applies one validated temporary manual host block.
@@ -905,8 +1065,10 @@ func (daemon *Daemon) AddBlock(ctx context.Context, request mitigation.AddReques
 	}
 	ban, err := daemon.mitigation.Add(ctx, request)
 	if err != nil {
+		daemon.recordFirewallOperation("add_element", "error")
 		return blockSummary(ban), err
 	}
+	daemon.recordFirewallOperation("add_element", "success")
 	return blockSummary(ban), nil
 }
 
@@ -917,8 +1079,10 @@ func (daemon *Daemon) RemoveBlock(ctx context.Context, request mitigation.Remove
 	}
 	ban, err := daemon.mitigation.Remove(ctx, request)
 	if err != nil {
+		daemon.recordFirewallOperation("remove_element", "error")
 		return blockSummary(ban), err
 	}
+	daemon.recordFirewallOperation("remove_element", "success")
 	return blockSummary(ban), nil
 }
 
@@ -1039,6 +1203,7 @@ func (daemon *Daemon) recordInvalid(sourceID, code string) {
 	}
 	counters.invalidByCode[code]++
 	daemon.sourceCounters[sourceID] = counters
+	daemon.metricCounters.invalidEvents[metrics.InvalidEventLabel{Source: sourceID, Reason: code}]++
 }
 
 func (daemon *Daemon) recordEvent(sourceID string, receivedAt time.Time) {
@@ -1061,12 +1226,40 @@ func (daemon *Daemon) recordDecision(sourceID, action string) {
 	daemon.sourceCounters[sourceID] = counters
 }
 
+func (daemon *Daemon) recordDecisionMetrics(decision policy.Decision) {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	daemon.metricCounters.decisions[metrics.DecisionLabel{Action: decision.Action, Reason: decision.ReasonCode}]++
+	for _, signal := range decision.Signals {
+		daemon.metricCounters.detectionSignals[metricSignalLabel(signal.Code)]++
+	}
+}
+
+func metricSignalLabel(code string) string {
+	if strings.HasPrefix(code, "method_burst_exceeded:") {
+		return "method_burst_exceeded"
+	}
+	return code
+}
+
 func (daemon *Daemon) recordDecisionPersistenceDrop(sourceID string) {
 	daemon.mu.Lock()
 	defer daemon.mu.Unlock()
 	counters := daemon.sourceCounters[sourceID]
 	counters.invalidByCode["decision_persistence_dropped"]++
 	daemon.sourceCounters[sourceID] = counters
+}
+
+func (daemon *Daemon) recordAutomaticOutcome(result string) {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	daemon.metricCounters.automaticOutcomes[result]++
+}
+
+func (daemon *Daemon) recordFirewallOperation(operation, result string) {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	daemon.metricCounters.firewallOperations[metrics.FirewallOperationLabel{Operation: operation, Result: result}]++
 }
 
 func (daemon *Daemon) decisionCapacity() int {
@@ -1144,6 +1337,16 @@ func initialSourceCounters(configuredSources []config.SourceConfig) map[string]s
 	return counters
 }
 
+func initialMetricCounters() metricCounters {
+	return metricCounters{
+		invalidEvents:      make(map[metrics.InvalidEventLabel]uint64),
+		detectionSignals:   make(map[string]uint64),
+		decisions:          make(map[metrics.DecisionLabel]uint64),
+		automaticOutcomes:  make(map[string]uint64),
+		firewallOperations: make(map[metrics.FirewallOperationLabel]uint64),
+	}
+}
+
 func sumCounters(counters map[string]uint64) uint64 {
 	var total uint64
 	for _, count := range counters {
@@ -1191,6 +1394,13 @@ func firewallDiagnosticState(state string) string {
 	default:
 		return "pending"
 	}
+}
+
+func maxFloat(left, right float64) float64 {
+	if left > right {
+		return left
+	}
+	return right
 }
 
 func buildFirewallPlan(configuration config.Config) (firewall.Plan, error) {
@@ -1407,6 +1617,7 @@ func (daemon *Daemon) processAutomatic(runContext context.Context) {
 					reason = result.Err.Error()
 				}
 				_ = daemon.repositories.Decisions.UpdateEnforcement(runContext, requests[index].DecisionID, enforcement, result.Eligibility, reason, banID, requests[index].Duration)
+				daemon.recordAutomaticOutcome(enforcement)
 			}
 		}
 	}

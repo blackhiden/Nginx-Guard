@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nginx-guard/nginx-guard/internal/store"
@@ -13,7 +15,8 @@ import (
 func TestOpenAppliesMigrationsAndEnablesForeignKeys(t *testing.T) {
 	t.Parallel()
 
-	database, err := Open(context.Background(), filepath.Join(t.TempDir(), "guard.db"))
+	path := filepath.Join(t.TempDir(), "guard.db")
+	database, err := Open(context.Background(), path)
 	if err != nil {
 		t.Fatalf("Open() returned an error: %v", err)
 	}
@@ -41,6 +44,20 @@ func TestOpenAppliesMigrationsAndEnablesForeignKeys(t *testing.T) {
 
 	if _, err := database.Exec("INSERT INTO web_sessions(id, user_id, token_hash, created_at_ms, last_seen_at_ms, expires_at_ms) VALUES ('session', 'missing-user', 'hash', 1, 1, 2)"); err == nil {
 		t.Fatal("insert with missing user succeeded, want foreign key failure")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("database mode = %o, want 600", info.Mode().Perm())
+	}
+	directoryInfo, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if directoryInfo.Mode().Perm() != 0o750 {
+		t.Fatalf("database directory mode = %o, want 750", directoryInfo.Mode().Perm())
 	}
 }
 
@@ -72,6 +89,33 @@ func TestOpenPreservesMigrationStateOnRestart(t *testing.T) {
 	}
 	if count != len(migrations) {
 		t.Fatalf("migration count after restart = %d, want %d", count, len(migrations))
+	}
+}
+
+func TestOpenRejectsMigrationChecksumDrift(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "guard.db")
+	database, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tampered, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tampered.Exec("UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1"); err != nil {
+		tampered.Close()
+		t.Fatal(err)
+	}
+	if err := tampered.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(context.Background(), path); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("Open() error = %v, want checksum mismatch", err)
 	}
 }
 

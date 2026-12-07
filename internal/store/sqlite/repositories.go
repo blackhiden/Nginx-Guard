@@ -71,6 +71,31 @@ type UserStore struct{ database *sql.DB }
 // SessionStore persists only hashes of opaque browser session tokens.
 type SessionStore struct{ database *sql.DB }
 
+// CountActiveByFamily returns current unexpired desired blocks grouped by IP family.
+func (repositories *BanStore) CountActiveByFamily(ctx context.Context, at time.Time) (map[int]int, error) {
+	rows, err := repositories.database.QueryContext(ctx, `
+SELECT family, COUNT(*)
+FROM ban_entries
+WHERE state IN (?, ?) AND expires_at_ms IS NOT NULL AND expires_at_ms > ?
+GROUP BY family`, store.BanStatePending, store.BanStateActive, milliseconds(at))
+	if err != nil {
+		return nil, fmt.Errorf("count active bans by family: %w", err)
+	}
+	defer rows.Close()
+	counts := map[int]int{4: 0, 6: 0}
+	for rows.Next() {
+		var family, count int
+		if err := rows.Scan(&family, &count); err != nil {
+			return nil, fmt.Errorf("scan active ban family count: %w", err)
+		}
+		counts[family] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active ban family counts: %w", err)
+	}
+	return counts, nil
+}
+
 // CreatePending persists a desired ban and its pending audit record atomically.
 func (repositories *BanStore) CreatePending(ctx context.Context, ban store.Ban, audit store.AuditRecord) error {
 	return repositories.createPending(ctx, ban, 0, audit)

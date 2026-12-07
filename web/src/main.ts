@@ -226,6 +226,11 @@ async function loadBlocks(): Promise<void> {
       blocksState: response.blocks.length === 0 ? "empty" : "ready",
     };
   } catch (error) {
+    if (error instanceof APIError && error.status === 401) {
+      expireSession();
+      render();
+      return;
+    }
     operations = {
       ...operations,
       blocksState: "error",
@@ -246,6 +251,11 @@ async function loadAllows(): Promise<void> {
       allowsState: response.allows.length === 0 ? "empty" : "ready",
     };
   } catch (error) {
+    if (error instanceof APIError && error.status === 401) {
+      expireSession();
+      render();
+      return;
+    }
     operations = {
       ...operations,
       allowsState: "error",
@@ -344,15 +354,26 @@ async function performOperation(
 
 function handleDataError(error: unknown, fallback: string): void {
   if (error instanceof APIError && error.status === 401) {
-    principal = undefined;
-    sessionState = "unauthenticated";
-    dashboard = emptyDashboard("idle");
+    expireSession();
     render();
     return;
   }
   dashboard = emptyDashboard("error");
   dashboard.error = apiMessage(error, fallback);
   render();
+}
+
+function expireSession(): void {
+  stopPolling();
+  principal = undefined;
+  sessionState = "unauthenticated";
+  dashboard = emptyDashboard("idle");
+  operations = {
+    blocks: [],
+    allows: [],
+    blocksState: "idle",
+    allowsState: "idle",
+  };
 }
 
 function emptyDashboard(state: DataState): DashboardModel {

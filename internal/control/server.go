@@ -20,6 +20,7 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/app"
 	"github.com/nginx-guard/nginx-guard/internal/auth"
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
+	"github.com/nginx-guard/nginx-guard/internal/metrics"
 	"github.com/nginx-guard/nginx-guard/internal/mitigation"
 	"github.com/nginx-guard/nginx-guard/internal/store"
 	"golang.org/x/sys/unix"
@@ -35,6 +36,10 @@ type ReadService interface {
 	Diagnostics(context.Context) (app.Diagnostics, error)
 	FirewallStatus(context.Context) firewall.Status
 	FirewallPlan(context.Context) firewall.PlanResult
+}
+
+type readinessService interface {
+	Readiness(context.Context) metrics.Readiness
 }
 
 type automaticPlanService interface {
@@ -287,6 +292,18 @@ func newHandler(service ReadService, policies ...PeerPolicy) http.Handler {
 		diagnostics, err := service.Diagnostics(request.Context())
 		return DiagnosticsResponse{Diagnostics: diagnostics}, err
 	}))
+	mux.HandleFunc(readinessPath, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "only GET is supported")
+			return
+		}
+		reader, ok := service.(readinessService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		writeJSON(writer, http.StatusOK, ReadinessResponse{Readiness: reader.Readiness(request.Context())})
+	})
 	mux.HandleFunc(firewallPath+"/status", getOnly(func(request *http.Request) (any, error) {
 		return FirewallStatusResponse{Firewall: service.FirewallStatus(request.Context())}, nil
 	}))
@@ -1005,6 +1022,9 @@ func prepareSocketPath(socketPath string) error {
 	}
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
 		return fmt.Errorf("create control socket directory: %w", err)
+	}
+	if err := os.Chmod(filepath.Dir(socketPath), 0o750); err != nil {
+		return fmt.Errorf("secure control socket directory: %w", err)
 	}
 	return removeSocket(socketPath)
 }

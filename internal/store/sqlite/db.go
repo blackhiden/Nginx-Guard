@@ -61,6 +61,9 @@ func ensureDatabasePath(path string) error {
 	if err := os.MkdirAll(parent, 0o750); err != nil {
 		return fmt.Errorf("create database directory %q: %w", parent, err)
 	}
+	if err := os.Chmod(parent, 0o750); err != nil {
+		return fmt.Errorf("secure database directory %q: %w", parent, err)
+	}
 
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {

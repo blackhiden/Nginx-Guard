@@ -1,0 +1,36 @@
+[Unit]
+Description=nginx-guard unprivileged WebUI
+Requires=nginx-guardd.service
+After=nginx-guardd.service
+
+[Service]
+Type=simple
+User=nginx-guard-web
+Group=nginx-guard-web
+SupplementaryGroups=nginx-guard
+ExecStart=/usr/libexec/nginx-guard/nginx-guard-web --assets /usr/share/nginx-guard/web --listen 127.0.0.1:8080 --daemon-socket /run/nginx-guard/daemon.sock
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+KillSignal=SIGTERM
+SendSIGKILL=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ReadOnlyPaths=/usr/share/nginx-guard/web /run/nginx-guard
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

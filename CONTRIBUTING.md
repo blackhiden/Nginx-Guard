@@ -23,6 +23,15 @@ go run ./cmd/nginx-guard config validate --file ./configs/config.example.yaml
 
 Use a copied configuration with temporary socket and database paths when starting the daemon locally. Do not run firewall operations against a development host.
 
+The daemon enforces restrictive configuration permissions when started. For a local copied configuration, use mode `0600` or `0640` and keep the database under a temporary directory. The optional metrics endpoint is loopback-only and must be enabled explicitly.
+
+To inspect packaging artifacts without installing anything:
+
+```bash
+sh -n deploy/release/build.sh deploy/release/verify.sh
+systemd-analyze verify deploy/systemd/nginx-guardd.service deploy/systemd/nginx-guard-web.service
+```
+
 ## Quality requirements
 
 - Keep the daemon as the only future owner of firewall and SQLite access.

@@ -206,6 +206,31 @@ func TestPrepareSocketPathRefusesRegularFile(t *testing.T) {
 	}
 }
 
+func TestNewServerCreatesRestrictiveSocketAndDirectory(t *testing.T) {
+	t.Parallel()
+
+	socketPath := filepath.Join(t.TempDir(), "nested", "daemon.sock")
+	server, err := NewServer(socketPath, stubService{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
+	socketInfo, err := os.Stat(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if socketInfo.Mode().Perm() != 0o660 {
+		t.Fatalf("socket mode = %o, want 660", socketInfo.Mode().Perm())
+	}
+	directoryInfo, err := os.Stat(filepath.Dir(socketPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if directoryInfo.Mode().Perm() != 0o750 {
+		t.Fatalf("socket directory mode = %o, want 750", directoryInfo.Mode().Perm())
+	}
+}
+
 func TestMutationRoutesRejectRequestsWithoutVerifiedPeer(t *testing.T) {
 	t.Parallel()
 

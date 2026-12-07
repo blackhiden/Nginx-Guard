@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
@@ -113,6 +114,9 @@ func validateSources(sources []SourceConfig) error {
 	if len(sources) == 0 {
 		return errors.New("at least one source is required")
 	}
+	if len(sources) > 256 {
+		return errors.New("at most 256 sources are supported")
+	}
 
 	identifiers := make(map[string]struct{}, len(sources))
 	var validationErrors []error
@@ -120,6 +124,8 @@ func validateSources(sources []SourceConfig) error {
 		prefix := fmt.Sprintf("sources[%d]", index)
 		if source.ID == "" {
 			validationErrors = append(validationErrors, fmt.Errorf("%s.id is required", prefix))
+		} else if len(source.ID) > 64 || strings.ContainsAny(source.ID, "\r\n\x00{}\"") {
+			validationErrors = append(validationErrors, fmt.Errorf("%s.id must be at most 64 characters and contain no control or label-delimiter characters", prefix))
 		} else if _, exists := identifiers[source.ID]; exists {
 			validationErrors = append(validationErrors, fmt.Errorf("%s.id %q is duplicated", prefix, source.ID))
 		} else {

@@ -15,6 +15,7 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/config"
 	"github.com/nginx-guard/nginx-guard/internal/control"
 	"github.com/nginx-guard/nginx-guard/internal/logging"
+	"github.com/nginx-guard/nginx-guard/internal/metrics"
 )
 
 const defaultConfigPath = "/etc/nginx-guard/config.yaml"
@@ -31,7 +32,7 @@ func main() {
 }
 
 func run(configPath string) error {
-	configuration, err := config.Load(configPath)
+	configuration, err := config.LoadDaemon(configPath)
 	if err != nil {
 		return err
 	}
@@ -58,6 +59,16 @@ func run(configPath string) error {
 
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve() }()
+	var metricsServer *metrics.Server
+	var metricsDone chan error
+	if configuration.Metrics.Enabled {
+		metricsServer, err = metrics.NewServer(configuration.Metrics.Listen, daemon)
+		if err != nil {
+			return err
+		}
+		metricsDone = make(chan error, 1)
+		go func() { metricsDone <- metricsServer.Serve() }()
+	}
 
 	select {
 	case err := <-serveDone:
@@ -68,6 +79,14 @@ func run(configPath string) error {
 		defer cancel()
 		if err := server.Shutdown(shutdownContext); err != nil {
 			return err
+		}
+		if metricsServer != nil {
+			if err := metricsServer.Shutdown(shutdownContext); err != nil {
+				return err
+			}
+			if err := <-metricsDone; err != nil && !errors.Is(err, context.Canceled) {
+				return err
+			}
 		}
 		if err := <-serveDone; err != nil && !errors.Is(err, context.Canceled) {
 			return err

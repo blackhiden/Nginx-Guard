@@ -1,0 +1,40 @@
+[Unit]
+Description=nginx-guard privileged traffic mitigation daemon
+Wants=network-online.target
+After=local-fs.target network-online.target nginx.service
+ConditionPathExists=/etc/nginx-guard/config.yaml
+
+[Service]
+Type=simple
+User=nginx-guard
+Group=nginx-guard
+SupplementaryGroups=nginx-guard-logs
+ExecStart=/usr/libexec/nginx-guard/nginx-guardd --config /etc/nginx-guard/config.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+SendSIGKILL=yes
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/nginx-guard /run/nginx-guard
+ReadOnlyPaths=/etc/nginx-guard /var/log/nginx
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

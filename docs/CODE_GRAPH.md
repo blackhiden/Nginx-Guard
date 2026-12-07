@@ -28,6 +28,7 @@ nginx-guard/
 │   ├── firewall/                     # Typed plans, ownership, confirmed element mutations, emergency disable
 │   │   └── nftables/                 # Only nftables-library import site
 │   ├── logging/                      # Structured JSON logging
+│   ├── metrics/                      # Loopback liveness/readiness and bounded Prometheus output
 │   ├── pipeline/                     # Bounded nonblocking raw-record queue
 │   ├── policy/                       # Strict policy YAML, evaluator, decision buffer, replay
 │   ├── source/                       # Source contracts and Nginx JSON/tailer implementation
@@ -160,11 +161,10 @@ nginx-guard/
 │   └── policies.d/
 │       └── web-abuse-default.example.yaml
 ├── deploy/
-│   ├── systemd/
-│   │   ├── nginx-guardd.service
-│   │   └── nginx-guard.tmpfiles
-│   └── nginx/
-│       └── access-log.example.conf
+│   ├── nginx/                         # Reviewed structured access-log example
+│   ├── prometheus/                    # Local scrape example
+│   ├── release/                       # Reproducible build and artifact checks
+│   └── systemd/                       # Daemon/WebUI identity and sandbox units
 ├── docs/
 │   ├── PRD.md
 │   ├── ARCHITECTURE.md

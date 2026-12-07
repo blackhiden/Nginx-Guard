@@ -7,6 +7,8 @@ import "github.com/nginx-guard/nginx-guard/internal/auth"
 
 import "github.com/nginx-guard/nginx-guard/internal/firewall"
 
+import "github.com/nginx-guard/nginx-guard/internal/metrics"
+
 const (
 	// APIVersion identifies the local control API contract.
 	APIVersion    = "v1"
@@ -16,6 +18,7 @@ const (
 	policyPath    = "/v1/policy"
 	decisionsPath = "/v1/decisions"
 	doctorPath    = "/v1/diagnostics"
+	readinessPath = "/v1/readiness"
 	modePath      = "/v1/policy/mode"
 	auditPath     = "/v1/audit"
 	automaticPath = "/v1/automatic"
@@ -95,6 +98,11 @@ type DecisionsResponse struct {
 // DiagnosticsResponse returns daemon diagnostics through the local API.
 type DiagnosticsResponse struct {
 	Diagnostics app.Diagnostics `json:"diagnostics"`
+}
+
+// ReadinessResponse returns stable daemon readiness state.
+type ReadinessResponse struct {
+	Readiness metrics.Readiness `json:"readiness"`
 }
 
 // FirewallStatusResponse returns read-only nftables inspection through the local API.

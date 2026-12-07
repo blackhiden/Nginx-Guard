@@ -1,0 +1,138 @@
+# nginx-guard production runbook
+
+This runbook describes a supported Linux deployment shape for the current M6 hardening slice. It does not authorize automatic enforcement on a host. Use the separate target-host validation record for topology, Nginx, kernel, and firewall approval.
+
+## Target-host restrictions
+
+- Run the daemon only on a validated Linux host where the Nginx logged client address is the address visible at the intended nftables input hook.
+- Keep proxied and observe-only sources ineligible for automatic blocks.
+- Do not modify the host firewall, Nginx configuration, or system services from this repository checkout.
+- Never run `nft flush ruleset`, broad table deletion, arbitrary nftables expressions, or shell fragments supplied by an operator.
+- Run destructive firewall tests only in the private user/network-namespace harness or a disposable VM.
+
+## Installation layout and identities
+
+Create these identities through the distribution's account-management procedure, not by copying passwords into this repository:
+
+| Identity | Purpose | Access |
+|---|---|---|
+| `nginx-guard` | privileged daemon | SQLite state, daemon socket, Nginx log read group, nftables through `CAP_NET_ADMIN` |
+| `nginx-guard-web` | browser-facing HTTP bridge | WebUI assets and daemon socket; no SQLite, no nftables, no capabilities |
+| CLI operator | local API client | daemon socket only, according to `runtime.control_uids` and socket permissions |
+| `nginx-guard-logs` | read-only Nginx log group | Nginx access-log files only |
+
+Install the binaries under `/usr/libexec/nginx-guard/`, static assets under `/usr/share/nginx-guard/web/`, configuration under `/etc/nginx-guard/`, and durable state under `/var/lib/nginx-guard/`. Install the unit files under the host's systemd unit directory and the tmpfiles file under the host's tmpfiles.d directory.
+
+Expected permissions:
+
+- Configuration files: owned by `root:nginx-guard`, mode `0640` or stricter. They must not be group- or world-writable.
+- Configuration directories: mode `0750` or stricter.
+- SQLite directory: `0750` or stricter, owned by `nginx-guard`.
+- SQLite database: `0600`, owned by `nginx-guard`. WAL and shared-memory files inherit the database directory boundary.
+- Daemon socket: `0660`, owned by `nginx-guard` and its approved control group. `SO_PEERCRED` remains authoritative for mutation routes.
+- Nginx access logs: readable by the daemon through `nginx-guard-logs`, not writable by the daemon. Nginx configuration must not be writable by that group.
+- Logs: send structured service logs to journald or another protected local sink. Do not include passwords, session tokens, CSRF values, cookies, request bodies, query strings, full user agents, or raw access-log lines.
+
+The daemon unit is the only unit with `CAP_NET_ADMIN` and access to the nftables netlink family. The WebUI unit has an empty capability bounding set and uses the daemon socket. The CLI has no service unit and no capability grant.
+
+## Initial validation
+
+1. Install a copied configuration with the approved paths and distinct numeric `runtime.control_uids` and `runtime.web_uids`.
+2. Set `runtime.mode: observe`; a fresh database remains durably `observe` regardless of YAML mode.
+3. Run `nginx-guard config validate --file /etc/nginx-guard/config.yaml`.
+4. Run `nginx-guard doctor --file /etc/nginx-guard/config.yaml --socket /run/nginx-guard/daemon.sock` after the daemon starts.
+5. Check `GET /livez` and `GET /readyz` on the local metrics listener. Liveness only means the process is serving. Readiness also requires database, ingestion, topology, ownership, authorization, and reconciliation safety.
+6. Scrape `/metrics` from the local monitoring agent. Metric labels are intentionally bounded and never contain IP addresses, paths, user agents, credentials, or tokens.
+
+## Database bootstrap, backup, and restore
+
+The daemon creates the database directory and file with restrictive modes, enables foreign keys and WAL, sets a five-second busy timeout, and applies forward-only embedded migrations before serving the control API.
+
+Before an upgrade, perform a migration preflight against a reviewed backup in a disposable state directory. Start a copy of the daemon with a copied configuration and socket, then run `doctor`, inspect the migration count, verify foreign keys, and confirm the durable mode, audit history, blocks, and reconciliation row before touching the production database. A preflight that cannot start cleanly is a failed upgrade gate.
+
+Stop the daemon before copying a database so the main file and WAL state are consistent:
+
+```bash
+systemctl stop nginx-guard-web.service nginx-guardd.service
+install -d -m 0750 -o nginx-guard -g nginx-guard /var/backups/nginx-guard
+sqlite3 /var/lib/nginx-guard/guard.db '.backup "/var/backups/nginx-guard/guard-$(date -u +%Y%m%dT%H%M%SZ).db"'
+chmod 0600 /var/backups/nginx-guard/guard-*.db
+chown nginx-guard:nginx-guard /var/backups/nginx-guard/guard-*.db
+```
+
+If the `sqlite3` utility is unavailable, use a deployment-approved SQLite backup method while the daemon is stopped. Never copy only `guard.db` while a WAL file may contain committed state.
+
+Restore verification must use a disposable path before replacing production state:
+
+```bash
+install -d -m 0750 /tmp/nginx-guard-restore
+cp /var/backups/nginx-guard/guard-REVIEWED.db /tmp/nginx-guard-restore/guard.db
+chmod 0600 /tmp/nginx-guard-restore/guard.db
+nginx-guardd --config /tmp/nginx-guard-restore/config.yaml
+nginx-guard doctor --file /tmp/nginx-guard-restore/config.yaml --socket /tmp/nginx-guard-restore/daemon.sock
+```
+
+Verify schema migrations, foreign keys, audit rows, durable mode, active/pending blocks, and reconciliation state before an approved replacement. SQLite migrations are forward-only. There is no automatic destructive downgrade. If an upgrade fails, preserve the failed database and logs, restore the pre-migration backup to a new path, and investigate before retrying.
+
+## Nginx deployment
+
+Use `deploy/nginx/access-log.example.conf` as a reviewed example. It emits one JSON object per line, uses `$uri` rather than `$request_uri`, and therefore omits query strings by default. Do not add cookies, authorization headers, request bodies, or arbitrary forwarded headers.
+
+The daemon needs read access to the log file and its parent directories, but must not have write access to Nginx configuration or log files. Configure `set_real_ip_from` only for explicitly trusted proxy ranges. A forwarded address without a validated trusted chain is not eligible for automatic enforcement.
+
+After the host administrator installs the reviewed fragment, validate it with:
+
+```bash
+nginx -t
+```
+
+Then make a controlled request and verify a sanitized record with `events replay`. Do not commit host logs or credentials. Rename rotation is supported. For `copytruncate`, keep the polling tailer enabled and verify truncation counters in `sources status`; avoid copytruncate when the local Nginx deployment can use rename-and-reopen rotation.
+
+## Firewall plan and mode gates
+
+1. Keep `nftables.enabled: false` until host topology and ownership are approved.
+2. Review `nginx-guard firewall plan` and `nginx-guard firewall status`.
+3. On an approved host, provision only the absent exact typed foundation with the reviewed fingerprint.
+4. Run `nginx-guard firewall authorize` through the approved administrator peer.
+5. Use `policy mode preview enforce`. The daemon must report direct-source eligibility, verified ownership, authorization, and reconciliation safety.
+6. Move from `observe` to `manual` first. Review decisions and run `policy calibrate` against independently reviewed normal traffic.
+7. Move from `manual` to `enforce` only after the manual-to-automatic gate is satisfied. Automatic blocks remain temporary, bounded, auditable, and reversible.
+
+If readiness reports `firewall_ownership_ambiguous`, `firewall_unavailable`, `firewall_reconciliation_degraded`, or `topology_ineligible`, do not mutate the firewall. Inspect the exact plan and use the documented recovery path.
+
+## Monitoring and recovery
+
+Monitor:
+
+- `/livez` for process liveness;
+- `/readyz` for safe operational readiness;
+- source health and lag metrics;
+- invalid records, queue depth, and queue drops;
+- detection signals and decisions;
+- automatic outcomes;
+- active blocks by IPv4/IPv6 family;
+- firewall operations and reconciliation errors;
+- WebUI daemon connectivity.
+
+For a daemon crash, systemd restarts `nginx-guardd`. Existing nftables timeout elements remain in the kernel. On restart, SQLite durable blocks are reconciled only after ownership and authorization checks. A database outage disables new automatic mutation while preserving existing kernel state. A lost, drifted, conflicting, or unavailable firewall table is reported as degraded and is not repaired by deleting unknown resources.
+
+For WebUI disconnects, the bridge reports a daemon-unavailable state. The frontend stops polling after logout or session expiry and reconnects only after a new authenticated session. Do not bypass the daemon with direct SQLite or nftables commands.
+
+## Emergency rollback and disable
+
+- Revoke an individual block with `block remove` after confirming the target and reason.
+- Roll back active automatic blocks with `automatic rollback --yes` through the administrator control path.
+- Return the durable mode to `observe` before planned teardown.
+- Use `firewall emergency-disable --yes` only after a fresh complete ownership check, exact plan authorization, and administrator review. It removes only the verified owned `inet nginx_guard` table.
+- If ownership is ambiguous or the daemon is unavailable, stop and preserve state. Do not run a global flush or manually delete resources outside the approved recovery process.
+
+## Upgrade and uninstall
+
+1. Review the release manifest, version metadata, dependency inventory, and release verification output.
+2. Back up SQLite and record the current mode, plan fingerprint, reconciliation state, and audit checkpoint.
+3. Stop WebUI, then daemon. Do not disable or delete firewall state as part of a routine package upgrade.
+4. Install binaries, assets, configuration templates, and units with the documented ownership and modes.
+5. Start the daemon, verify migrations, `/livez`, `/readyz`, `doctor`, status, audit history, block state, and firewall posture.
+6. Start the WebUI and verify authenticated session, RBAC, logout, and reconnect behavior.
+
+For uninstall, return to `observe`, back up the database, stop services, and remove only verified owned firewall resources using the emergency-disable route. Remove files through the package manager or configuration-management system. Never remove a drifted or unowned table to force an uninstall.

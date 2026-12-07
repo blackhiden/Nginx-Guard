@@ -180,6 +180,9 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 - Expose health, source, queue, detection, block, and firewall metrics.
 - Avoid high-cardinality metric labels such as IP, URI, or user-agent.
 - Provide a doctor command that checks configuration, log readability, kernel capabilities, nftables resources, database access, and topology assumptions.
+- Provide loopback-only `/livez`, `/readyz`, and Prometheus-compatible `/metrics` endpoints when metrics are enabled. Liveness must not imply readiness or enforceability.
+- Readiness must return stable reason codes and remain unavailable when SQLite is unhealthy, ingestion is not running, topology is ineligible, nftables ownership is ambiguous/unavailable, the current plan is unauthorized, or reconciliation is degraded.
+- Metric labels must be bounded configured identifiers or fixed enums. They must not contain addresses, paths, user agents, credentials, cookies, session values, CSRF values, or raw request data.
 
 ### FR-013: WebUI and HTTP API (v1)
 

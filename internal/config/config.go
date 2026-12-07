@@ -98,7 +98,7 @@ type NFTablesConfig struct {
 	IPv6Set     string `yaml:"ipv6_set"`
 }
 
-// MetricsConfig describes the future local metrics endpoint.
+// MetricsConfig describes the optional local metrics and health endpoint.
 type MetricsConfig struct {
 	Enabled bool   `yaml:"enabled"`
 	Listen  string `yaml:"listen"`

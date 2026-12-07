@@ -41,7 +41,7 @@ func TestHandlerServesHealthAndSinglePageApplication(t *testing.T) {
 	healthRequest := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	healthResponse := httptest.NewRecorder()
 	handler.ServeHTTP(healthResponse, healthRequest)
-	if healthResponse.Code != http.StatusOK || !strings.Contains(healthResponse.Body.String(), `"state":"ready"`) {
+	if healthResponse.Code != http.StatusOK || !strings.Contains(healthResponse.Body.String(), `"state":"live"`) {
 		t.Fatalf("health response = %d %q", healthResponse.Code, healthResponse.Body.String())
 	}
 
@@ -57,6 +57,26 @@ func TestHandlerServesHealthAndSinglePageApplication(t *testing.T) {
 	handler.ServeHTTP(apiResponse, apiRequest)
 	if apiResponse.Code != http.StatusNotFound {
 		t.Fatalf("API response = %d, want %d", apiResponse.Code, http.StatusNotFound)
+	}
+}
+
+func TestHandlerReadinessReportsDaemonUnavailableWithoutClaimingReady(t *testing.T) {
+	t.Parallel()
+
+	assetsDirectory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(assetsDirectory, "index.html"), []byte("<main>nginx-guard</main>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := control.NewClient(filepath.Join(t.TempDir(), "missing.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newHandler(assetsDirectory, client)
+	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"reason_code":"daemon_unavailable"`) {
+		t.Fatalf("readiness response = %d %s", response.Code, response.Body.String())
 	}
 }
 

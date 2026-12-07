@@ -333,7 +333,7 @@ Batched set updates are required for burst handling. If a backend cannot guarant
 
 ## 8. Process and privilege model
 
-Run one long-lived daemon. The CLI should not need `CAP_NET_ADMIN`; it sends requests to the daemon over a Unix domain socket.
+Run one long-lived daemon. The CLI should not need `CAP_NET_ADMIN`; it sends requests to the daemon over a Unix domain socket. The daemon may expose a separate loopback-only operational listener for `/livez`, `/readyz`, and `/metrics`; this listener does not accept mutations.
 
 Recommended deployment:
 
@@ -346,6 +346,7 @@ Recommended deployment:
 - Configuration under `/etc/nginx-guard/` and state under `/var/lib/nginx-guard/`.
 - No public-facing listener in v1; the separate WebUI HTTP process binds to loopback by default.
 - Structured logs to journald / stderr.
+- Install the daemon as `nginx-guard` with only `CAP_NET_ADMIN`; install the WebUI as a distinct `nginx-guard-web` identity with an empty capability bounding set. Use tmpfiles for `/run/nginx-guard`, `/var/lib/nginx-guard`, and `/etc/nginx-guard` with restrictive modes.
 
 The exact systemd sandbox directives and capability set must be validated on target distributions. Avoid granting the CLI, WebUI process, Nginx worker, or log parser direct firewall capabilities.
 
@@ -417,18 +418,23 @@ The HTTP API is a transport adapter only. It should call the same application se
 
 ## 11. Observability
 
-Expose Prometheus-compatible metrics or an equivalent scrape endpoint over a protected local interface:
+Expose Prometheus-compatible metrics over the daemon's optional loopback listener (`metrics.enabled: true`, default `127.0.0.1:9817`). The daemon serves `/livez`, `/readyz`, and `/metrics`; the unprivileged WebUI exposes its own liveness/readiness and a bounded process/daemon-health metric view. Readiness is separate from liveness and refuses to claim enforceability when SQLite, topology, nftables ownership, plan authorization, or reconciliation safety is unavailable.
 
-- `nginx_guard_events_total{source,vhost}`
+- `nginx_guard_events_total{source}`
 - `nginx_guard_events_invalid_total{source,reason}`
 - `nginx_guard_queue_dropped_total`
 - `nginx_guard_detection_signals_total{signal}`
 - `nginx_guard_decisions_total{action,reason}`
-- `nginx_guard_active_bans{family}`
+- `nginx_guard_active_blocks{family}`
 - `nginx_guard_firewall_operations_total{operation,result}`
 - `nginx_guard_firewall_reconcile_errors_total`
 - `nginx_guard_event_lag_seconds`
 - `nginx_guard_source_last_event_timestamp_seconds`
+- `nginx_guard_database_health{state}`
+- `nginx_guard_ready{state,reason_code}`
+- `nginx_guard_source_health{source,state}`
+- `nginx_guard_automatic_enforcement_total{result}`
+- `nginx_guard_webui_up`
 
 Avoid labels containing IP addresses, full URIs, user-agent strings, or other unbounded values. Those belong in bounded/audited records, not Prometheus labels.
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,6 +20,22 @@ func Load(path string) (Config, error) {
 	}
 
 	return Parse(contents)
+}
+
+// LoadDaemon reads a configuration file and rejects permissions that could
+// expose or allow replacement of daemon settings by unrelated users.
+func LoadDaemon(path string) (Config, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("inspect configuration %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return Config{}, fmt.Errorf("configuration %q is not a regular file", path)
+	}
+	if info.Mode().Perm()&0o037 != 0 || info.Mode().Perm()&0o111 != 0 {
+		return Config{}, fmt.Errorf("configuration %q must be readable by the daemon and not writable by group/other users", filepath.Clean(path))
+	}
+	return Load(path)
 }
 
 // Parse strictly decodes and validates YAML configuration bytes.
