@@ -25,7 +25,7 @@ func TestForwardAllowsModeAndAuditContracts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{modePath, auditPath} {
+	for _, path := range []string{modePath, auditPath, automaticPath, reconcilePath, automaticPath + "/rollback"} {
 		if _, err := client.Forward(context.Background(), ForwardRequest{Method: "GET", Path: path}); err == nil {
 			t.Fatalf("Forward() unexpectedly dialed unconfigured path %q", path)
 		}

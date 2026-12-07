@@ -166,7 +166,7 @@ The Unix socket retains all M3 bounded read routes and adds typed routes for use
 
 #### M5 status
 
-The Unix socket adds `/v1/policy/mode` for server-side mode preview and administrator-only transitions and `/v1/audit` for bounded immutable audit inspection. Automatic recommendations are submitted to a bounded daemon queue and typed firewall batch mutator only in durable `enforce` mode. The daemon records eligibility, duration, ban linkage, and confirmed firewall result in durable decision state. The unprivileged WebUI forwards these fixed routes through the same authenticated bridge.
+The Unix socket adds `/v1/policy/mode` for server-side mode preview and administrator-only transitions and `/v1/audit` for bounded immutable audit inspection. Automatic recommendations are submitted to a bounded daemon queue and typed firewall batch mutator only in durable `enforce` mode. The daemon records eligibility, duration, ban linkage, and confirmed firewall result in durable decision state. `GET /v1/automatic` provides side-effect-free simulation, `GET /v1/firewall/reconcile` exposes cached bounded drift state, `POST /v1/firewall/reconcile` performs a fresh administrator-authorized inspection, and `POST /v1/automatic/rollback` removes only active automatic blocks after typed kernel confirmation. The unprivileged WebUI forwards these fixed routes through the same authenticated bridge.
 
 #### M3 firewall foundation status
 

@@ -180,6 +180,14 @@ func TestPolicyDecisionAndFirewallAuthorizationRepositories(t *testing.T) {
 	if err != nil || !authorized {
 		t.Fatalf("IsAuthorized() = %t, %v", authorized, err)
 	}
+	reconciliation := store.ReconciliationState{State: "drift", Detail: "one owned element is missing", CheckedAt: now, DesiredElements: 2, ObservedElements: 1, MissingElements: 1}
+	if err := repositories.Reconcile.Set(context, reconciliation); err != nil {
+		t.Fatalf("Reconcile.Set() returned an error: %v", err)
+	}
+	storedReconciliation, err := repositories.Reconcile.Get(context)
+	if err != nil || storedReconciliation.State != reconciliation.State || storedReconciliation.MissingElements != 1 {
+		t.Fatalf("Reconcile.Get() = %#v, %v", storedReconciliation, err)
+	}
 }
 
 func audit(id string, at time.Time, operation, targetID string) store.AuditRecord {

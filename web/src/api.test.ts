@@ -135,6 +135,49 @@ describe("API client", () => {
     await expect(api.status()).rejects.toEqual(expect.any(APIError));
   });
 
+  it("requests automatic simulation, fresh reconciliation, and rollback contracts", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ plan: { mode: "manual", candidates: [] } }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ reconciliation: { state: "ready" } }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ blocks: [] }), { status: 200 }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.automaticPlan()).resolves.toMatchObject({
+      plan: { mode: "manual" },
+    });
+    await expect(api.reconcile()).resolves.toMatchObject({
+      reconciliation: { state: "ready" },
+    });
+    await expect(api.rollbackAutomatic()).resolves.toEqual({ blocks: [] });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/v1/automatic?limit=50",
+      expect.anything(),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/v1/firewall/reconcile",
+      expect.anything(),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/v1/automatic/rollback",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
   it("sends the CSRF cookie value only on state-changing typed requests", async () => {
     document.cookie = "nginx_guard_csrf=test-csrf; path=/";
     const fetchMock = vi

@@ -1,6 +1,8 @@
 import type {
   AllowResponse,
+  AutomaticPlanResponse,
   AllowsResponse,
+  Block,
   BlockResponse,
   BlocksResponse,
   DiagnosticsResponse,
@@ -10,6 +12,7 @@ import type {
   AuditResponse,
   ModePreviewResponse,
   PolicyResponse,
+  ReconciliationResponse,
   SessionResponse,
   SourcesResponse,
   StatusResponse,
@@ -117,6 +120,19 @@ export const api = {
     get<DecisionsResponse>("/api/v1/decisions", signal),
   diagnostics: (signal?: AbortSignal) =>
     get<DiagnosticsResponse>("/api/v1/diagnostics", signal),
+  automaticPlan: (signal?: AbortSignal) =>
+    get<AutomaticPlanResponse>("/api/v1/automatic?limit=50", signal),
+  reconcile: (signal?: AbortSignal) =>
+    get<ReconciliationResponse>("/api/v1/firewall/reconcile", signal),
+  firewallStatus: (signal?: AbortSignal) =>
+    get<{
+      firewall: {
+        state: string;
+        read_only: boolean;
+        mutation_allowed: boolean;
+        table: { ownership: string; detail: string };
+      };
+    }>("/api/v1/firewall/status", signal),
   session: (signal?: AbortSignal) =>
     get<SessionResponse>("/api/v1/auth/session", signal),
   login: (username: string, password: string) =>
@@ -142,4 +158,6 @@ export const api = {
   removeAllow: (target: string, reason: string) =>
     request<void>("DELETE", "/api/v1/allows", { target, reason }),
   audit: (signal?: AbortSignal) => get<AuditResponse>("/api/v1/audit", signal),
+  rollbackAutomatic: () =>
+    request<{ blocks: Block[] }>("POST", "/api/v1/automatic/rollback", {}),
 };

@@ -6,7 +6,7 @@
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
 - `nginx-guard-web`: loopback-only unprivileged server for WebUI assets and authenticated HTTP-to-daemon forwarding.
 
-M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-only mode transitions, bounded automatic recommendation queueing and batching, direct-source and client/peer eligibility checks, cooldown and duration escalation bounds, automatic decision result metadata, audit inspection, and authenticated WebUI mode/audit workflows. A fresh database still starts in `observe`; `enforce` requires an explicit administrator transition and a verified authorized firewall plan.
+M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-only mode transitions, bounded automatic recommendation queueing and batching, direct-source and client/peer eligibility checks, cooldown and duration escalation bounds, automatic decision result metadata, audit inspection, automatic simulation, durable reconciliation/drift reporting, typed automatic rollback, and authenticated WebUI mode/audit/firewall-posture workflows. A fresh database still starts in `observe`; `enforce` requires an explicit administrator transition and a verified authorized firewall plan.
 
 ## Quick start
 
@@ -33,6 +33,8 @@ nginx-guard audit list --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard decisions list --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard firewall status --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard firewall plan --socket /tmp/nginx-guard/daemon.sock
+go run ./cmd/nginx-guard firewall reconcile --socket /tmp/nginx-guard/daemon.sock
+go run ./cmd/nginx-guard policy automatic-plan --socket /tmp/nginx-guard/daemon.sock
 ```
 
 Start the WebUI after building it:
@@ -61,15 +63,18 @@ nginx-guard events tail [--socket PATH] [--source ID] [--limit N] [--output text
 nginx-guard events replay --file EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
 nginx-guard policy status [--socket PATH] [--output text|json]
 nginx-guard policy mode show|preview|set observe|manual|enforce [--socket PATH] [--output text|json]
+nginx-guard policy automatic-plan [--socket PATH] [--limit N] [--output text|json]
 nginx-guard policy test --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
 nginx-guard policy calibrate --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--traffic-classification benign|mixed|unknown] [--output text|json]
 nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action allow|observe|recommend_block] [--limit N] [--output text|json]
 nginx-guard audit list [--socket PATH] [--limit N] [--operation OPERATION] [--output text|json]
 nginx-guard firewall status [--socket PATH] [--output text|json]
 nginx-guard firewall plan [--socket PATH] [--output text|json]
+nginx-guard firewall reconcile [--socket PATH] [--output text|json]
 nginx-guard firewall provision --fingerprint FINGERPRINT --yes [--socket PATH] [--output text|json]
 nginx-guard firewall authorize [--socket PATH] [--output text|json]
 nginx-guard firewall emergency-disable --yes [--socket PATH] [--output text|json]
+nginx-guard automatic rollback --yes [--socket PATH] [--output text|json]
 nginx-guard block add IP_OR_HOST_CIDR --duration DURATION --reason TEXT [--socket PATH] [--output text|json]
 nginx-guard block remove IP_OR_HOST_CIDR --reason TEXT [--socket PATH] [--output text|json]
 nginx-guard block list [--socket PATH] [--limit N] [--output text|json]
@@ -83,7 +88,7 @@ nginx-guard user disable USER [--socket PATH]
 nginx-guard user password-reset USER --password-stdin [--socket PATH]
 ```
 
-`events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate. `policy mode preview` is a server-side dry-run; `policy mode set enforce` is administrator-only and refuses unsafe topology, ownership, or authorization state.
+`events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate. `policy mode preview` is a server-side dry-run; `policy mode set enforce` is administrator-only and refuses unsafe topology, ownership, or authorization state. `policy automatic-plan` runs the same server-side eligibility gates without creating bans or changing nftables. `firewall reconcile` performs a fresh administrator-authorized inspection of only the configured owned resources; the WebUI reads the cached bounded result, and automatic polling also refreshes it through the daemon lifecycle. `automatic rollback --yes` removes only active automatic blocks through the typed mutator and records confirmed revocations.
 
 ## M4 manual mitigation workflow
 
@@ -129,6 +134,7 @@ If the daemon is unavailable while automatic enforcement is active, do not modif
 - M4 accepts only a reviewed plan fingerprint for foundation creation, explicit authorization for typed element changes, and administrator-confirmed emergency disable. Every mutation rechecks structural ownership and refuses absent, unowned, drifted, or conflicting state.
 - The adapter batches typed IPv4/IPv6 element additions/removals, verifies kernel state after each batch, and has no raw nftables text, shell, broad flush, replacement, or unrelated-resource mutation path.
 - The plan remains review-required when no enabled source has `topology: direct`; `proxied` and `observe_only` sources are never eligible for host input-hook enforcement.
+- Reconciliation persists a bounded `ready`, `drift`, `conflict`, `unavailable`, or `disabled` result with desired/observed/missing/unknown element counts. A drift or conflict never authorizes mutation, and unknown kernel elements are never deleted.
 
 ### M5 automatic mitigation behavior
 
@@ -137,6 +143,7 @@ If the daemon is unavailable while automatic enforcement is active, do not modif
 - The evaluator returns `allow`, `observe`, or `recommend_block`. In `observe` and `manual`, `recommend_block` remains informational. In `enforce`, eligible direct-source recommendations enter a bounded automatic queue and typed batch mutator; protected, allowlisted, proxied, peer-mismatched, duplicate, cooldown, capacity, drifted, and degraded decisions are skipped with durable reasons.
 - Recent decisions remain in a fixed-capacity in-memory ring buffer for low-latency inspection. M4 also persists bounded decision explanations asynchronously with an immutable policy snapshot; raw log lines and sensitive fields remain excluded.
 - `GET /v1/policy` and `GET /v1/decisions` are daemon-only Unix-socket API routes. Decisions support bounded source, client IP, vhost, and action filtering.
+- `GET /v1/automatic` returns a bounded server-side automatic plan with eligibility explanations and no side effects. `GET /v1/firewall/reconcile` returns the cached reconciliation state; `POST /v1/firewall/reconcile` requires administrator firewall authorization and performs a fresh inspection. `POST /v1/automatic/rollback` is administrator-only and audited.
 - `configs/web-abuse-default.example.yaml` is a complete M2 policy example. The default configuration names its intended installed location; until that file exists, the daemon uses the equivalent conservative built-in observe-only policy.
 
 ## M1 ingestion behavior retained

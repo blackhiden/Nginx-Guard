@@ -58,6 +58,8 @@ func Run(ctx context.Context, arguments []string, stdout, stderr io.Writer) erro
 		return runDecisions(ctx, arguments[1:], stdout)
 	case "firewall":
 		return runFirewall(ctx, arguments[1:], stdout)
+	case "automatic":
+		return runAutomatic(ctx, arguments[1:], stdout)
 	case "block":
 		return runBlocks(ctx, arguments[1:], stdout)
 	case "allow":
@@ -75,13 +77,15 @@ func Run(ctx context.Context, arguments []string, stdout, stderr io.Writer) erro
 
 func runFirewall(ctx context.Context, arguments []string, stdout io.Writer) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: nginx-guard firewall status|plan [--socket PATH] [--output text|json]")
+		return errors.New("usage: nginx-guard firewall status|plan|reconcile [--socket PATH] [--output text|json]")
 	}
 	switch arguments[0] {
 	case "status":
 		return printFirewallStatus(ctx, arguments[1:], stdout)
 	case "plan":
 		return printFirewallPlan(ctx, arguments[1:], stdout)
+	case "reconcile":
+		return reconcileFirewall(ctx, arguments[1:], stdout)
 	case "authorize":
 		return authorizeFirewallPlan(ctx, arguments[1:], stdout)
 	case "provision":
@@ -89,8 +93,58 @@ func runFirewall(ctx context.Context, arguments []string, stdout io.Writer) erro
 	case "emergency-disable":
 		return emergencyDisableFirewall(ctx, arguments[1:], stdout)
 	default:
-		return errors.New("usage: nginx-guard firewall status|plan [--socket PATH] [--output text|json]")
+		return errors.New("usage: nginx-guard firewall status|plan|reconcile [--socket PATH] [--output text|json]")
 	}
+}
+
+func runAutomatic(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 || arguments[0] != "rollback" {
+		return errors.New("usage: nginx-guard automatic rollback --yes [--socket PATH] [--output text|json]")
+	}
+	flags := flag.NewFlagSet("automatic rollback", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	yes := flags.Bool("yes", false, "confirm rollback of all active automatic blocks")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return err
+	}
+	if !*yes {
+		return errors.New("usage: nginx-guard automatic rollback --yes [--socket PATH] [--output text|json]")
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.RollbackAutomatic(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		fmt.Fprintf(writer, "revoked automatic blocks: %d\n", len(response.Blocks))
+	})
+}
+
+func reconcileFirewall(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("firewall reconcile", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.ReconcileNow(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		value := response.Reconciliation
+		fmt.Fprintf(writer, "state=%s detail=%s desired=%d observed=%d missing=%d unknown=%d\n", value.State, value.Detail, value.DesiredElements, value.ObservedElements, value.MissingElements, value.UnknownElements)
+	})
 }
 
 func emergencyDisableFirewall(ctx context.Context, arguments []string, stdout io.Writer) error {
@@ -424,20 +478,50 @@ func printFirewallPlan(ctx context.Context, arguments []string, stdout io.Writer
 
 func runPolicy(ctx context.Context, arguments []string, stdout io.Writer) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: nginx-guard policy status|mode|test|calibrate")
+		return errors.New("usage: nginx-guard policy status|mode|automatic-plan|test|calibrate")
 	}
 	switch arguments[0] {
 	case "status":
 		return printPolicyStatus(ctx, arguments[1:], stdout)
 	case "mode":
 		return runPolicyMode(ctx, arguments[1:], stdout)
+	case "automatic-plan":
+		return printAutomaticPlan(ctx, arguments[1:], stdout)
 	case "test":
 		return testPolicy(ctx, arguments[1:], stdout)
 	case "calibrate":
 		return calibratePolicy(ctx, arguments[1:], stdout)
 	default:
-		return errors.New("usage: nginx-guard policy status|mode|test|calibrate")
+		return errors.New("usage: nginx-guard policy status|mode|automatic-plan|test|calibrate")
 	}
+}
+
+func printAutomaticPlan(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("policy automatic-plan", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	limit := flags.Int("limit", 50, "maximum recommendations to simulate")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *limit < 1 || *limit > 100 {
+		return errors.New("policy automatic-plan --limit must be between 1 and 100")
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.AutomaticPlan(ctx, *limit)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		fmt.Fprintf(writer, "mode=%s firewall_ready=%t plan_authorized=%t reconciliation=%s\n", response.Plan.Mode, response.Plan.FirewallReady, response.Plan.PlanAuthorized, response.Plan.Reconciliation.State)
+		for _, candidate := range response.Plan.Candidates {
+			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n", candidate.DecisionID, candidate.Target, candidate.SourceID, candidate.Eligibility, candidate.ReasonCode, candidate.Detail)
+		}
+	})
 }
 
 func runPolicyMode(ctx context.Context, arguments []string, stdout io.Writer) error {
@@ -1195,7 +1279,7 @@ func oneOf(value string, choices ...string) bool {
 func printUsage(writer io.Writer) {
 	fmt.Fprint(writer, strings.TrimSpace(`Usage:
   nginx-guard version [--output text|json]
-  nginx-guard firewall status|plan [--socket PATH] [--output text|json]
+  nginx-guard firewall status|plan|reconcile [--socket PATH] [--output text|json]
   nginx-guard doctor [--file PATH] [--socket PATH] [--output text|json]
   nginx-guard config validate [--file PATH] [--output text|json]
   nginx-guard sources list [--socket PATH] [--output text|json]
@@ -1205,6 +1289,7 @@ func printUsage(writer io.Writer) {
   nginx-guard events replay --file EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
   nginx-guard policy status [--socket PATH] [--output text|json]
   nginx-guard policy mode show|preview|set observe|manual|enforce [--socket PATH] [--output text|json]
+  nginx-guard policy automatic-plan [--socket PATH] [--limit N] [--output text|json]
   nginx-guard policy test --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
   nginx-guard policy test --file POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
   nginx-guard policy calibrate --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--traffic-classification benign|mixed|unknown] [--output text|json]
@@ -1215,6 +1300,7 @@ func printUsage(writer io.Writer) {
   nginx-guard firewall authorize [--socket PATH] [--output text|json]
   nginx-guard firewall provision --fingerprint FINGERPRINT --yes [--socket PATH] [--output text|json]
   nginx-guard firewall emergency-disable --yes [--socket PATH] [--output text|json]
+  nginx-guard automatic rollback --yes [--socket PATH] [--output text|json]
   nginx-guard block add IP_OR_HOST_CIDR --duration DURATION --reason TEXT [--socket PATH] [--output text|json]
   nginx-guard block remove IP_OR_HOST_CIDR --reason TEXT [--socket PATH] [--output text|json]
   nginx-guard block list [--socket PATH] [--limit N] [--output text|json]

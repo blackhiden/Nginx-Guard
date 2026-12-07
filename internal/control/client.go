@@ -158,6 +158,36 @@ func (client *Client) FirewallPlan(ctx context.Context) (FirewallPlanResponse, e
 	return response, client.get(ctx, firewallPath+"/plan", &response)
 }
 
+// AutomaticPlan retrieves a bounded automatic-enforcement simulation.
+func (client *Client) AutomaticPlan(ctx context.Context, limit int) (AutomaticPlanResponse, error) {
+	var response AutomaticPlanResponse
+	values := url.Values{}
+	if limit > 0 {
+		values.Set("limit", strconv.Itoa(limit))
+	}
+	return response, client.get(ctx, automaticPath+"?"+values.Encode(), &response)
+}
+
+// Reconciliation retrieves the last persisted owned-resource inspection.
+func (client *Client) Reconciliation(ctx context.Context) (struct {
+	Reconciliation app.ReconciliationStatus `json:"reconciliation"`
+}, error) {
+	var response struct {
+		Reconciliation app.ReconciliationStatus `json:"reconciliation"`
+	}
+	return response, client.get(ctx, reconcilePath, &response)
+}
+
+// ReconcileNow requests a fresh administrator-authorized owned-resource inspection.
+func (client *Client) ReconcileNow(ctx context.Context) (struct {
+	Reconciliation app.ReconciliationStatus `json:"reconciliation"`
+}, error) {
+	var response struct {
+		Reconciliation app.ReconciliationStatus `json:"reconciliation"`
+	}
+	return response, client.request(ctx, http.MethodPost, reconcilePath, struct{}{}, &response)
+}
+
 // Blocks retrieves bounded durable manual block history.
 func (client *Client) Blocks(ctx context.Context, filter app.BlockFilter) (BlocksResponse, error) {
 	var response BlocksResponse
@@ -214,6 +244,12 @@ func (client *Client) ProvisionFirewallFoundation(ctx context.Context, request F
 // EmergencyDisableFirewall removes only the verified and explicitly authorized owned foundation.
 func (client *Client) EmergencyDisableFirewall(ctx context.Context) error {
 	return client.request(ctx, http.MethodPost, firewallPath+"/emergency-disable", struct{}{}, nil)
+}
+
+// RollbackAutomatic revokes active automatic blocks after a confirmed typed removal batch.
+func (client *Client) RollbackAutomatic(ctx context.Context) (RollbackResponse, error) {
+	var response RollbackResponse
+	return response, client.request(ctx, http.MethodPost, automaticPath+"/rollback", struct{}{}, &response)
 }
 
 // BootstrapAdmin creates the first local administrator through an authorized direct peer.
@@ -293,6 +329,7 @@ func allowedForwardPath(path string) bool {
 	switch path {
 	case statusPath, sourcesPath, eventsPath, policyPath, decisionsPath, doctorPath,
 		modePath, auditPath,
+		automaticPath, reconcilePath, automaticPath + "/rollback",
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
 		authPath + "/login", authPath + "/session", authPath + "/logout":

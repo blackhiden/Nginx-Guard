@@ -33,7 +33,7 @@ The rolling counters used by detection live in memory. Do not persist every requ
 
 ### Foundation implementation status
 
-Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. M5 adds forward-only migration `0003_automatic_control`, which creates durable `operating_mode` and `reconciliation_state` records and extends decision records with mode, eligibility, enforcement reason, and duration metadata. Fresh `operating_mode` state is explicitly inserted as `observe`. `nginx-guardd` is the only current binary that opens SQLite. It creates the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally.
+Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. M5 adds forward-only migrations `0003_automatic_control` and `0004_reconciliation_counts`, which create durable `operating_mode` and `reconciliation_state` records, extend decision records with mode, eligibility, enforcement reason, and duration metadata, and add bounded reconciliation element counts. Fresh `operating_mode` state is explicitly inserted as `observe`. `nginx-guardd` is the only current binary that opens SQLite. It creates the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally.
 
 M4 implements repositories for policy snapshots, decision events, bans, audit records, users, browser sessions, allowlists, and typed-plan authorization. Policy snapshots and bounded decision explanations are persisted asynchronously; the live in-memory decision buffer remains bounded. Ban creation records `pending`, then becomes `active` only after confirmed kernel state; failed/revoked/expired records are preserved. Raw access-log lines are transient parser input and are never inserted into SQLite. Retention cleanup beyond expiry state remains later hardening work.
 
@@ -293,7 +293,7 @@ CREATE TABLE firewall_authorizations (
 
 ### M5 forward migration additions
 
-Migration `0003_automatic_control` is append-only. It inserts a durable `observe` mode for fresh state, extends decisions with automatic eligibility/enforcement metadata, and initializes reconciliation state as `unknown`:
+Migrations `0003_automatic_control` and `0004_reconciliation_counts` are append-only. They insert a durable `observe` mode for fresh state, extend decisions with automatic eligibility/enforcement metadata, and persist reconciliation state plus bounded desired/observed/missing/unknown element counts:
 
 ```sql
 CREATE TABLE operating_mode (
@@ -314,12 +314,16 @@ ALTER TABLE decision_events ADD COLUMN duration_ms INTEGER;
 CREATE TABLE reconciliation_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     state TEXT NOT NULL,
-    detail TEXT NOT NULL,
+    checked_at_ms   INTEGER NOT NULL,
+    desired_elements INTEGER NOT NULL DEFAULT 0,
+    observed_elements INTEGER NOT NULL DEFAULT 0,
+    missing_elements INTEGER NOT NULL DEFAULT 0,
+    unknown_elements INTEGER NOT NULL DEFAULT 0
     checked_at_ms INTEGER NOT NULL
 );
 ```
 
-The implementation applies stricter checks to the new mode and eligibility values. `reconciliation_state` is durable schema preparation; complete drift persistence remains an open M5 task.
+The implementation applies stricter checks to the new mode and eligibility values. Reconciliation state is updated after bounded owned-resource inspections and remains advisory for mutation safety: absent, drifted, conflicting, or unavailable ownership never authorizes a firewall write.
 
 ### DDL notes
 

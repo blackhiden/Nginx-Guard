@@ -55,6 +55,7 @@ type Daemon struct {
 	provisioner      firewall.FoundationCreator
 	disabler         firewall.FoundationDisabler
 	firewallOn       bool
+	reconciliation   ReconciliationStatus
 
 	mu             sync.RWMutex
 	modeMu         sync.RWMutex
@@ -137,6 +138,7 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		ProtectedPrefixes:    protectedPrefixes,
 		TrustedProxyPrefixes: trustedPrefixes,
 		EnabledDirectSources: eligibleDirectSources(configuration.Sources),
+		Cooldown:             configuration.Policy.Cooldown,
 	}, repositories.Bans, repositories.Allows, repositories.Firewalls, adapter, firewallPlan)
 	if err != nil {
 		database.Close()
@@ -182,6 +184,9 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		if err := daemon.mitigation.Recover(ctx, mitigation.Actor{ID: "daemon"}); err != nil {
 			daemon.setRecoveryError(err)
 		}
+	}
+	if _, err := daemon.Reconcile(ctx); err != nil {
+		daemon.setRecoveryError(err)
 	}
 	return daemon, nil
 }
@@ -444,8 +449,141 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 			Capacity: daemon.queue.Capacity(),
 			Dropped:  daemon.queue.Dropped(),
 		},
-		Enforcement: daemon.enforcementStatus(),
+		Enforcement:    daemon.enforcementStatus(),
+		Reconciliation: daemon.reconciliationStatus(),
 	}, nil
+}
+
+// AutomaticPlan returns a server-side dry-run of recent recommendations.
+func (daemon *Daemon) AutomaticPlan(ctx context.Context, limit int) (AutomaticPlan, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	plan := AutomaticPlan{Mode: daemon.currentMode(), Candidates: make([]AutomaticCandidate, 0, limit), Reconciliation: daemon.reconciliationStatus()}
+	status := daemon.FirewallStatus(ctx)
+	plan.FirewallReady = daemon.firewallOn && status.Table.Ownership == firewall.OwnershipCandidate && status.State != "conflict" && status.State != "unavailable"
+	if daemon.firewallOn {
+		fingerprint, fingerprintErr := daemon.firewallPlan.Fingerprint()
+		if fingerprintErr == nil {
+			plan.PlanAuthorized, _ = daemon.repositories.Firewalls.IsAuthorized(ctx, fingerprint)
+		}
+	}
+	decisions := daemon.decisions.Snapshot(policy.Filter{Action: policy.ActionRecommendBlock, Limit: limit})
+	requests := make([]mitigation.AutomaticRequest, 0, len(decisions))
+	for _, decision := range decisions {
+		requests = append(requests, mitigation.AutomaticRequest{
+			DecisionID: decision.ID, Target: decision.ClientIP, Duration: daemon.configuration.Policy.DefaultBanDuration,
+			ReasonCode: decision.ReasonCode, Reason: decision.ReasonCode + ": " + decision.Explanation, SourceID: decision.SourceID, VHostScope: decision.VHost,
+			PolicyVersionID: daemon.policySnapshotID, Actor: mitigation.Actor{ID: "simulation"},
+			SourceEligible: daemon.sourceIsDirect(decision.SourceID), PeerMatchesClient: daemon.peerMatchesClient(decision), MultipleSignals: len(decision.Signals) >= 2,
+		})
+	}
+	results := daemon.mitigation.SimulateAutomaticBatch(ctx, requests)
+	for index, result := range results {
+		request := requests[index]
+		candidate := AutomaticCandidate{DecisionID: request.DecisionID, Target: request.Target, SourceID: request.SourceID, VHost: request.VHostScope, ReasonCode: request.ReasonCode, Reason: request.Reason}
+		candidate.Eligibility = result.Eligibility
+		candidate.DurationMS = request.Duration.Milliseconds()
+		if result.Err != nil {
+			candidate.Detail = result.Err.Error()
+		}
+		plan.Candidates = append(plan.Candidates, candidate)
+	}
+	return plan, nil
+}
+
+// Reconciliation returns the last persisted owned-resource inspection.
+func (daemon *Daemon) Reconciliation(_ context.Context) ReconciliationStatus {
+	return daemon.reconciliationStatus()
+}
+
+// ReconcileNow performs a fresh bounded inspection for control-plane callers.
+func (daemon *Daemon) ReconcileNow(ctx context.Context) (ReconciliationStatus, error) {
+	return daemon.Reconcile(ctx)
+}
+
+// Reconcile inspects only configured owned resources and persists the bounded result.
+func (daemon *Daemon) Reconcile(ctx context.Context) (ReconciliationStatus, error) {
+	if !daemon.firewallOn || daemon.firewall == nil {
+		return daemon.saveReconciliation(ctx, ReconciliationStatus{State: "disabled", Detail: "nftables inspection is disabled"})
+	}
+	status, err := daemon.firewall.Inspect(ctx, daemon.firewallPlan)
+	if err != nil {
+		return daemon.saveReconciliation(ctx, ReconciliationStatus{State: "unavailable", Detail: "owned firewall inspection could not complete"})
+	}
+	desired, desiredErr := daemon.repositories.Bans.ListDesiredActive(ctx, time.Now().UTC())
+	if desiredErr != nil {
+		return daemon.saveReconciliation(ctx, ReconciliationStatus{State: "unavailable", Detail: "durable desired block state could not be read"})
+	}
+	observed := 0
+	for _, set := range status.Table.Sets {
+		observed += set.ElementCount
+	}
+	desiredCount := len(desired)
+	result := ReconciliationStatus{State: status.State, Detail: status.Table.Detail, DesiredElements: desiredCount, ObservedElements: observed, CheckedAt: timePointer(time.Now().UTC())}
+	if desiredCount > observed {
+		result.MissingElements = desiredCount - observed
+	} else if observed > desiredCount {
+		result.UnknownElements = observed - desiredCount
+	}
+	if status.Table.Ownership == firewall.OwnershipConflict || status.State == "conflict" {
+		result.State = "conflict"
+	} else if observed != len(desired) && status.Table.Ownership == firewall.OwnershipCandidate {
+		result.State = "drift"
+		result.Detail = "owned firewall element count differs from durable desired state"
+	}
+	return daemon.saveReconciliation(ctx, result)
+}
+
+// RollbackAutomatic revokes active automatic blocks through the typed mutator.
+func (daemon *Daemon) RollbackAutomatic(ctx context.Context, actor mitigation.Actor, requestID string) ([]Block, error) {
+	if !daemon.firewallOn {
+		return nil, errors.New("nftables mutation is disabled")
+	}
+	bans, err := daemon.mitigation.RollbackAutomatic(ctx, actor, requestID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]Block, 0, len(bans))
+	for _, ban := range bans {
+		result = append(result, blockSummary(ban))
+	}
+	return result, nil
+}
+
+func (daemon *Daemon) saveReconciliation(ctx context.Context, value ReconciliationStatus) (ReconciliationStatus, error) {
+	state := store.ReconciliationState{State: value.State, Detail: value.Detail, DesiredElements: value.DesiredElements, ObservedElements: value.ObservedElements, MissingElements: value.MissingElements, UnknownElements: value.UnknownElements}
+	if value.CheckedAt != nil {
+		state.CheckedAt = *value.CheckedAt
+	} else {
+		state.CheckedAt = time.Now().UTC()
+		value.CheckedAt = &state.CheckedAt
+	}
+	if err := daemon.repositories.Reconcile.Set(ctx, state); err != nil {
+		return value, err
+	}
+	daemon.mu.Lock()
+	daemon.reconciliation = value
+	daemon.mu.Unlock()
+	return value, nil
+}
+
+func (daemon *Daemon) reconciliationStatus() ReconciliationStatus {
+	daemon.mu.RLock()
+	value := daemon.reconciliation
+	daemon.mu.RUnlock()
+	if value.State != "" {
+		return value
+	}
+	state, err := daemon.repositories.Reconcile.Get(context.Background())
+	if err != nil {
+		return ReconciliationStatus{State: "unknown", Detail: "reconciliation state is unavailable"}
+	}
+	value = ReconciliationStatus{State: state.State, Detail: state.Detail, DesiredElements: state.DesiredElements, ObservedElements: state.ObservedElements, MissingElements: state.MissingElements, UnknownElements: state.UnknownElements}
+	if !state.CheckedAt.IsZero() {
+		value.CheckedAt = &state.CheckedAt
+	}
+	return value
 }
 
 // FirewallStatus inspects the configured dedicated table without modifying nftables.
@@ -842,12 +980,19 @@ func (daemon *Daemon) expirePolicyState(context context.Context) {
 				daemon.setRecoveryError(err)
 			}
 			if daemon.firewallOn {
+				if _, err := daemon.Reconcile(context); err != nil {
+					daemon.setRecoveryError(err)
+				}
 				if err := daemon.mitigation.Recover(context, mitigation.Actor{ID: "daemon"}); err != nil {
 					daemon.setRecoveryError(err)
 				}
 			}
 		}
 	}
+}
+
+func timePointer(value time.Time) *time.Time {
+	return &value
 }
 
 func (daemon *Daemon) setRecoveryError(err error) {
@@ -1236,8 +1381,8 @@ func (daemon *Daemon) processAutomatic(runContext context.Context) {
 				daemon.persistDecision(item.Decision)
 				requests = append(requests, mitigation.AutomaticRequest{
 					DecisionID: item.Decision.ID, Target: item.Decision.ClientIP,
-					Duration: daemon.configuration.Policy.DefaultBanDuration,
-					Reason:   item.Decision.ReasonCode + ": " + item.Decision.Explanation,
+					Duration:   daemon.configuration.Policy.DefaultBanDuration,
+					ReasonCode: item.Decision.ReasonCode, Reason: item.Decision.ReasonCode + ": " + item.Decision.Explanation,
 					SourceID: item.Decision.SourceID, VHostScope: item.Decision.VHost,
 					PolicyVersionID: daemon.policySnapshotID, Actor: mitigation.Actor{ID: "daemon"},
 					SourceEligible:    daemon.sourceIsDirect(item.Decision.SourceID),

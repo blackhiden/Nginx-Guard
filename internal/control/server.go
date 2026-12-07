@@ -37,6 +37,18 @@ type ReadService interface {
 	FirewallPlan(context.Context) firewall.PlanResult
 }
 
+type automaticPlanService interface {
+	AutomaticPlan(context.Context, int) (app.AutomaticPlan, error)
+}
+
+type reconciliationService interface {
+	Reconciliation(context.Context) app.ReconciliationStatus
+}
+
+type reconciliationMutationService interface {
+	ReconcileNow(context.Context) (app.ReconciliationStatus, error)
+}
+
 type modeService interface {
 	ModePreview(context.Context, string) (app.ModePreview, error)
 }
@@ -65,6 +77,10 @@ type MutationService interface {
 	AddAllow(context.Context, mitigation.AllowRequest) (app.AllowEntry, error)
 	RemoveAllow(context.Context, mitigation.AllowRequest) error
 	Allows(context.Context) ([]app.AllowEntry, error)
+}
+
+type automaticRollbackService interface {
+	RollbackAutomatic(context.Context, mitigation.Actor, string) ([]app.Block, error)
 }
 
 type modeMutationService interface {
@@ -282,6 +298,60 @@ func newHandler(service ReadService, policies ...PeerPolicy) http.Handler {
 		}
 		return FirewallPlanResponse{Result: result, PlanFingerprint: fingerprint}, nil
 	}))
+	mux.HandleFunc(automaticPath, getOnly(func(request *http.Request) (any, error) {
+		planner, ok := service.(automaticPlanService)
+		if !ok {
+			return nil, &apiError{status: http.StatusServiceUnavailable, code: "service_unavailable"}
+		}
+		limit := 50
+		if value := request.URL.Query().Get("limit"); value != "" {
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 1 || parsed > 100 {
+				return nil, &requestError{err: errors.New("automatic plan limit must be between 1 and 100")}
+			}
+			limit = parsed
+		}
+		plan, err := planner.AutomaticPlan(request.Context(), limit)
+		return AutomaticPlanResponse{Plan: plan}, err
+	}))
+	mux.HandleFunc(reconcilePath, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodGet:
+			reconciler, ok := service.(reconciliationService)
+			if !ok {
+				writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+				return
+			}
+			writeJSON(writer, http.StatusOK, struct {
+				Reconciliation app.ReconciliationStatus `json:"reconciliation"`
+			}{Reconciliation: reconciler.Reconciliation(request.Context())})
+		case http.MethodPost:
+			reconciler, ok := service.(reconciliationMutationService)
+			if !ok {
+				writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+				return
+			}
+			mutation, ok := service.(MutationService)
+			if !ok {
+				writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+				return
+			}
+			if _, err := authorizeMutation(request, mutation, policy, auth.PermissionAuthorizeFirewall); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			value, err := reconciler.ReconcileNow(request.Context())
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusOK, struct {
+				Reconciliation app.ReconciliationStatus `json:"reconciliation"`
+			}{Reconciliation: value})
+		default:
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+		}
+	})
 	if mutations, ok := service.(MutationService); ok {
 		registerMutationRoutes(mux, mutations, policy)
 	}
@@ -529,6 +599,28 @@ func registerMutationRoutes(mux *http.ServeMux, service MutationService, policy 
 			return
 		}
 		writeJSON(writer, http.StatusNoContent, nil)
+	})
+	mux.HandleFunc(automaticPath+"/rollback", func(writer http.ResponseWriter, request *http.Request) {
+		rollbacker, ok := service.(automaticRollbackService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		actor, err := authorizeMutation(request, service, policy, auth.PermissionAuthorizeFirewall)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		blocks, err := rollbacker.RollbackAutomatic(request.Context(), actor, requestID(request))
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, RollbackResponse{Blocks: blocks})
 	})
 	registerUserRoutes(mux, service, policy)
 	registerAuthRoutes(mux, service, policy)

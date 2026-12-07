@@ -47,7 +47,7 @@ nginx-guard/
 
 M2 implements a polling Nginx file tailer, strict parser, parser-only JSONL replay, bounded raw-record pipeline, bounded in-memory aggregation, pure detection, strict YAML policy validation, deterministic policy replay, aggregate policy calibration, and fixed-capacity recent decisions. The database migration establishes the later durable schema, but M2 adds no repository methods or domain-table writes; user/session flows remain M4. `policy calibrate` aggregates action/reason counts and an input fingerprint without retaining individual decisions or raw input.
 
-M4 adds domain repositories, `internal/auth`, and `internal/mitigation`. M5 adds durable mode/reconciliation schema, automatic decision batching, mode/audit control contracts, and authenticated WebUI mode/audit workflows. `internal/firewall/nftables` remains the sole nftables-library import site. Automatic requests still use only typed timeout-element batches and verified kernel results; the unprivileged WebUI forwards fixed contracts and never accesses SQLite/netlink.
+M4 adds domain repositories, `internal/auth`, and `internal/mitigation`. M5 adds durable mode/reconciliation schema, automatic decision batching, simulation, typed rollback, mode/audit/reconcile control contracts, bounded authenticated polling, and authenticated WebUI mode/audit/firewall-posture workflows. `internal/firewall/nftables` remains the sole nftables-library import site. Automatic requests still use only typed timeout-element batches and verified kernel results; the unprivileged WebUI forwards fixed contracts and never accesses SQLite/netlink.
 
 ### Planned layout
 

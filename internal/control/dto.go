@@ -18,6 +18,8 @@ const (
 	doctorPath    = "/v1/diagnostics"
 	modePath      = "/v1/policy/mode"
 	auditPath     = "/v1/audit"
+	automaticPath = "/v1/automatic"
+	reconcilePath = "/v1/firewall/reconcile"
 	firewallPath  = "/v1/firewall"
 	blocksPath    = "/v1/blocks"
 	allowsPath    = "/v1/allows"
@@ -43,6 +45,16 @@ type ErrorResponse struct {
 // StatusResponse returns daemon status through the local API.
 type StatusResponse struct {
 	Status app.Status `json:"status"`
+}
+
+// AutomaticPlanResponse returns a server-side automatic enforcement dry run.
+type AutomaticPlanResponse struct {
+	Plan app.AutomaticPlan `json:"plan"`
+}
+
+// RollbackResponse returns automatic blocks revoked by a confirmed rollback.
+type RollbackResponse struct {
+	Blocks []app.Block `json:"blocks"`
 }
 
 // SourcesResponse returns configured source status through the local API.

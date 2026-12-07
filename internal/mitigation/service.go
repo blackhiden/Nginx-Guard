@@ -19,6 +19,7 @@ import (
 const (
 	ReasonManualOperatorRequest = "manual_operator_request"
 	ReasonAutomaticPolicy       = "automatic_policy"
+	ReasonAutomaticRollback     = "automatic_rollback"
 	maxReasonLength             = 512
 )
 
@@ -99,6 +100,7 @@ type AutomaticRequest struct {
 	DecisionID        string
 	Target            string
 	Duration          time.Duration
+	ReasonCode        string
 	Reason            string
 	SourceID          string
 	VHostScope        string
@@ -117,6 +119,98 @@ type AutomaticResult struct {
 	Eligibility string
 	Applied     bool
 	Err         error
+}
+
+// SimulateAutomaticBatch evaluates automatic recommendations without persistence or firewall mutation.
+func (service *Service) SimulateAutomaticBatch(ctx context.Context, requests []AutomaticRequest) []AutomaticResult {
+	results := make([]AutomaticResult, len(requests))
+	if len(requests) == 0 {
+		return results
+	}
+	allows, err := service.allows.List(ctx)
+	if err != nil {
+		for index, request := range requests {
+			results[index] = AutomaticResult{DecisionID: request.DecisionID, Eligibility: "degraded", Err: err}
+		}
+		return results
+	}
+	now := service.now().UTC()
+	for index, request := range requests {
+		result := AutomaticResult{DecisionID: request.DecisionID, Eligibility: "eligible"}
+		prefix, validationErr := parseHostPrefix(request.Target)
+		if validationErr != nil {
+			result.Eligibility = "ineligible"
+			result.Err = validationErr
+			results[index] = result
+			continue
+		}
+		if !request.SourceEligible || !request.PeerMatchesClient || !request.MultipleSignals || service.configuration.EnabledDirectSources == 0 {
+			result.Eligibility = "ineligible"
+			result.Err = ErrAutomaticIneligible
+			results[index] = result
+			continue
+		}
+		if request.Duration < service.configuration.MinimumDuration || request.Duration > service.configuration.MaximumDuration {
+			result.Eligibility = "ineligible"
+			result.Err = ErrDurationOutOfBounds
+			results[index] = result
+			continue
+		}
+		if service.isProtected(prefix.Addr()) {
+			result.Eligibility = "protected"
+			result.Err = ErrProtectedTarget
+			results[index] = result
+			continue
+		}
+		if containsAllowEntry(allows, prefix.Addr()) {
+			result.Eligibility = "allowlisted"
+			result.Err = ErrAllowlistedTarget
+			results[index] = result
+			continue
+		}
+		if _, findErr := service.bans.FindCurrent(ctx, familyFor(prefix.Addr()), prefix.String()); findErr == nil {
+			result.Eligibility = "duplicate"
+			result.Err = ErrDuplicateBlock
+			results[index] = result
+			continue
+		} else if !errors.Is(findErr, store.ErrNotFound) {
+			result.Eligibility = "degraded"
+			result.Err = findErr
+			results[index] = result
+			continue
+		}
+		history, listErr := service.bans.List(ctx, store.BanFilter{Origin: store.BanOriginAutomatic, Target: prefix.String(), Limit: 500})
+		if listErr != nil {
+			result.Eligibility = "degraded"
+			result.Err = listErr
+			results[index] = result
+			continue
+		}
+		if service.configuration.Cooldown > 0 {
+			for _, previous := range history {
+				if now.Sub(previous.CreatedAt) < service.configuration.Cooldown {
+					result.Eligibility = "cooldown"
+					result.Err = ErrAutomaticCooldown
+					break
+				}
+			}
+			if result.Err != nil {
+				results[index] = result
+				continue
+			}
+		}
+		reason, reasonErr := validateReason(request.Reason)
+		if reasonErr != nil {
+			result.Eligibility = "ineligible"
+			result.Err = reasonErr
+			results[index] = result
+			continue
+		}
+		duration := automaticDuration(request.Duration, service.configuration.MaximumDuration, len(history))
+		result.Ban = store.Ban{Family: familyFor(prefix.Addr()), CIDR: prefix.String(), State: store.BanStatePending, Origin: store.BanOriginAutomatic, ReasonCode: ReasonAutomaticPolicy, ReasonText: reason, SourceID: request.SourceID, VHostScope: request.VHostScope, PolicyVersionID: request.PolicyVersionID, CreatedBy: request.Actor.ID, CreatedAt: now, ExpiresAt: now.Add(duration), UpdatedAt: now}
+		results[index] = result
+	}
+	return results
 }
 
 // Service applies all manual-mitigation validation before persistence or firewall operations.
@@ -648,6 +742,55 @@ func (service *Service) Recover(ctx context.Context, actor Actor) error {
 		}
 	}
 	return nil
+}
+
+// RollbackAutomatic revokes every active automatic block in one confirmed typed removal batch.
+func (service *Service) RollbackAutomatic(ctx context.Context, actor Actor, requestID string) ([]store.Ban, error) {
+	if err := service.validateActor(actor); err != nil {
+		return nil, err
+	}
+	if err := service.requirePlanAuthorization(ctx); err != nil {
+		return nil, err
+	}
+	bans, err := service.bans.List(ctx, store.BanFilter{States: []string{store.BanStateActive}, Origin: store.BanOriginAutomatic, Limit: service.configuration.MaximumActiveBans})
+	if err != nil {
+		return nil, fmt.Errorf("list automatic blocks for rollback: %w", err)
+	}
+	if len(bans) == 0 {
+		return bans, nil
+	}
+	elements := make([]firewall.Element, 0, len(bans))
+	for _, ban := range bans {
+		prefix, parseErr := parseHostPrefix(ban.CIDR)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse automatic block %q for rollback: %w", ban.ID, parseErr)
+		}
+		elements = append(elements, firewall.Element{Address: prefix.Addr()})
+	}
+	if err := service.mutator.Mutate(ctx, service.plan, firewall.Change{Operation: firewall.MutationRemove, Elements: elements}); err != nil {
+		failure := stableFailure(err)
+		at := service.now().UTC()
+		for _, ban := range bans {
+			audit, auditErr := service.audit(actor, at, "block.rollback.failed", "ban", ban.ID, failure, ban, ban, requestID)
+			if auditErr == nil {
+				_ = service.bans.RecordSyncError(ctx, ban.ID, failure, at, audit)
+			}
+		}
+		return nil, fmt.Errorf("rollback automatic blocks: %w", err)
+	}
+	at := service.now().UTC()
+	for index := range bans {
+		audit, auditErr := service.audit(actor, at, "block.rollback.revoked", "ban", bans[index].ID, ReasonAutomaticRollback, bans[index], store.Ban{ID: bans[index].ID, State: store.BanStateRevoked, RevokedAt: at}, requestID)
+		if auditErr != nil {
+			return bans, auditErr
+		}
+		if err := service.bans.MarkRevoked(ctx, bans[index].ID, at, audit); err != nil {
+			return bans, fmt.Errorf("record automatic rollback for %q: %w", bans[index].ID, err)
+		}
+		bans[index].State = store.BanStateRevoked
+		bans[index].RevokedAt = at
+	}
+	return bans, nil
 }
 
 func (service *Service) requirePlanAuthorization(ctx context.Context) error {

@@ -205,6 +205,48 @@ func TestAutomaticDurationEscalationStopsAtConfiguredCeiling(t *testing.T) {
 	}
 }
 
+func TestSimulationDoesNotPersistOrMutate(t *testing.T) {
+	t.Parallel()
+
+	bans := &memoryBanStore{}
+	mutator := &recordingMutator{}
+	service := newTestService(t, bans, &memoryAllowStore{}, &memoryAuthorizationStore{}, mutator)
+	results := service.SimulateAutomaticBatch(context.Background(), []AutomaticRequest{{
+		DecisionID: "simulation", Target: "203.0.113.8", Duration: time.Minute, ReasonCode: "recommendation_threshold_met", Reason: "two independent signals", SourceID: "nginx-main", Actor: Actor{ID: "simulation"}, SourceEligible: true, PeerMatchesClient: true, MultipleSignals: true,
+	}})
+	if len(results) != 1 || results[0].Eligibility != "eligible" {
+		t.Fatalf("simulation results = %#v", results)
+	}
+	if results[0].Ban.ID != "" || len(bans.bans) != 0 || len(mutator.changes) != 0 {
+		t.Fatalf("simulation changed durable or firewall state: result=%#v bans=%#v mutations=%#v", results[0], bans.bans, mutator.changes)
+	}
+}
+
+func TestAutomaticRollbackRevokesOnlyActiveAutomaticBlocks(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	bans := &memoryBanStore{bans: map[string]store.Ban{
+		"automatic": {ID: "automatic", Family: 4, CIDR: "203.0.113.8/32", State: store.BanStateActive, Origin: store.BanOriginAutomatic, ExpiresAt: now.Add(time.Hour)},
+		"manual":    {ID: "manual", Family: 4, CIDR: "203.0.113.9/32", State: store.BanStateActive, Origin: store.BanOriginManual, ExpiresAt: now.Add(time.Hour)},
+	}}
+	mutator := &recordingMutator{}
+	service := newTestService(t, bans, &memoryAllowStore{}, &memoryAuthorizationStore{}, mutator)
+	if _, err := service.AuthorizePlan(context.Background(), testActor, "authorize"); err != nil {
+		t.Fatal(err)
+	}
+	rolledBack, err := service.RollbackAutomatic(context.Background(), testActor, "rollback")
+	if err != nil {
+		t.Fatalf("RollbackAutomatic() returned an error: %v", err)
+	}
+	if len(rolledBack) != 1 || rolledBack[0].ID != "automatic" || bans.bans["automatic"].State != store.BanStateRevoked || bans.bans["manual"].State != store.BanStateActive {
+		t.Fatalf("rollback result=%#v bans=%#v", rolledBack, bans.bans)
+	}
+	if len(mutator.changes) != 1 || len(mutator.changes[0].Elements) != 1 || mutator.changes[0].Operation != firewall.MutationRemove {
+		t.Fatalf("rollback mutation=%#v", mutator.changes)
+	}
+}
+
 var testActor = Actor{ID: "local:1000"}
 
 func validAddRequest(target string) AddRequest {
@@ -402,6 +444,24 @@ func (repository *memoryBanStore) FindCurrent(_ context.Context, family int, cid
 func (repository *memoryBanStore) List(_ context.Context, filter store.BanFilter) ([]store.Ban, error) {
 	result := make([]store.Ban, 0, len(repository.bans))
 	for _, ban := range repository.bans {
+		if filter.Origin != "" && ban.Origin != filter.Origin {
+			continue
+		}
+		if len(filter.States) > 0 {
+			matchesState := false
+			for _, state := range filter.States {
+				if ban.State == state {
+					matchesState = true
+					break
+				}
+			}
+			if !matchesState {
+				continue
+			}
+		}
+		if filter.Target != "" && ban.CIDR != filter.Target {
+			continue
+		}
 		result = append(result, ban)
 	}
 	return result, nil

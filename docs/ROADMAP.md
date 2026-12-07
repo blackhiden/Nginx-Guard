@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** M5 implementation in progress; automatic-mitigation first vertical slice delivered
+**Status:** M5 implementation in progress; automatic-mitigation and recovery slice delivered, broader WebUI explorer coverage remains
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -151,16 +151,16 @@ Tasks:
 - [x] Implement duration escalation with a strict ceiling.
 - [x] Implement set batching and bounded enforcement queue.
 - [x] Implement periodic expiry/recovery cleanup.
-- [ ] Implement periodic reconciliation and durable drift reporting.
-- [ ] Add a simulation mode that estimates blocks without applying them.
-- [ ] Add rollback / emergency unban for an incorrect policy rollout.
+- [x] Implement periodic reconciliation and durable drift reporting.
+- [x] Add a simulation mode that estimates blocks without applying them.
+- [x] Add rollback / emergency unban for an incorrect policy rollout.
 - [ ] Add dashboard views for daemon health, Nginx sources, event throughput, detections, active bans, and firewall status.
 - [ ] Add decision explorer with time, source IP, vhost, action, and reason filters.
 - [ ] Add WebUI block / unblock and allowlist workflows with role checks and audit records.
 - [x] Add policy and operating-mode views with validation / preview before changes.
-- [ ] Add bounded near-real-time UI updates using SSE or polling.
+- [x] Add bounded near-real-time UI updates using SSE or polling.
 
-**Current status:** The first vertical slice satisfies mode persistence/transition, bounded automatic decision processing, direct-source/client-peer eligibility, protection and allowlist checks, multiple-signal enforcement, duration escalation, durable decision enforcement metadata, expiry/recovery scheduling, CLI mode/audit commands, and authenticated WebUI mode/audit controls. M5 remains open for simulation/plan output, complete reconciliation/drift reporting, automatic rollback/emergency-unban workflow, and the remaining full dashboard/explorer workflow coverage.
+**Current status:** The delivered slice satisfies mode persistence/transition, bounded automatic decision processing, direct-source/client-peer eligibility, protection and allowlist checks, multiple-signal enforcement, duration escalation, durable decision enforcement metadata, expiry/recovery scheduling, simulation/plan output, periodic durable reconciliation/drift reporting, typed automatic rollback, CLI mode/audit/reconcile/plan commands, authenticated WebUI mode/audit/firewall-posture workflows, and bounded authenticated polling. M5 remains open for broader full dashboard/explorer coverage and complete user/session administration workflows.
 
 **Exit criteria:** Automatic enforcement works only for eligible direct sources, every block is explainable and auditable, and the WebUI can perform the same authorized operator actions as the CLI without direct database or firewall access. Do not mark M5 complete until the remaining tasks above and their isolated tests are complete.
 

@@ -49,12 +49,13 @@ type User struct {
 
 // Status summarizes daemon state without exposing implementation internals.
 type Status struct {
-	Version     string            `json:"version"`
-	StartedAt   time.Time         `json:"started_at"`
-	Mode        string            `json:"mode"`
-	Health      Health            `json:"health"`
-	Queue       QueueStatus       `json:"queue"`
-	Enforcement EnforcementStatus `json:"enforcement"`
+	Version        string               `json:"version"`
+	StartedAt      time.Time            `json:"started_at"`
+	Mode           string               `json:"mode"`
+	Health         Health               `json:"health"`
+	Queue          QueueStatus          `json:"queue"`
+	Enforcement    EnforcementStatus    `json:"enforcement"`
+	Reconciliation ReconciliationStatus `json:"reconciliation"`
 }
 
 // ModePreview reports the server-side checks required before an enforce transition.
@@ -101,6 +102,39 @@ type Health struct {
 type EnforcementStatus struct {
 	State  string `json:"state"`
 	Reason string `json:"reason"`
+}
+
+// ReconciliationStatus reports the last bounded inspection of owned firewall resources.
+type ReconciliationStatus struct {
+	State            string     `json:"state"`
+	Detail           string     `json:"detail"`
+	CheckedAt        *time.Time `json:"checked_at,omitempty"`
+	DesiredElements  int        `json:"desired_elements"`
+	ObservedElements int        `json:"observed_elements"`
+	MissingElements  int        `json:"missing_elements"`
+	UnknownElements  int        `json:"unknown_elements"`
+}
+
+// AutomaticPlan is a dry-run view of recent recommendations and server-side eligibility.
+type AutomaticPlan struct {
+	Mode           string               `json:"mode"`
+	FirewallReady  bool                 `json:"firewall_ready"`
+	PlanAuthorized bool                 `json:"plan_authorized"`
+	Reconciliation ReconciliationStatus `json:"reconciliation"`
+	Candidates     []AutomaticCandidate `json:"candidates"`
+}
+
+// AutomaticCandidate describes one recommendation without claiming a firewall mutation.
+type AutomaticCandidate struct {
+	DecisionID  string `json:"decision_id"`
+	Target      string `json:"target"`
+	SourceID    string `json:"source_id"`
+	VHost       string `json:"vhost,omitempty"`
+	ReasonCode  string `json:"reason_code"`
+	Reason      string `json:"reason"`
+	Eligibility string `json:"eligibility"`
+	Detail      string `json:"detail,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
 }
 
 // QueueStatus reports bounded ingestion queue behavior.

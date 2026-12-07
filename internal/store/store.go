@@ -113,6 +113,17 @@ type OperatingMode struct {
 	ChangedBy string
 }
 
+// ReconciliationState records the last safe inspection of the owned firewall resources.
+type ReconciliationState struct {
+	State            string
+	Detail           string
+	CheckedAt        time.Time
+	DesiredElements  int
+	ObservedElements int
+	MissingElements  int
+	UnknownElements  int
+}
+
 // AuditFilter bounds immutable audit history queries.
 type AuditFilter struct {
 	Operation  string
@@ -224,6 +235,12 @@ type AuditRepository interface {
 type OperatingModeRepository interface {
 	Get(context.Context) (OperatingMode, error)
 	Set(context.Context, OperatingMode, AuditRecord) error
+}
+
+// ReconciliationRepository owns the durable firewall drift state.
+type ReconciliationRepository interface {
+	Get(context.Context) (ReconciliationState, error)
+	Set(context.Context, ReconciliationState) error
 }
 
 // DecisionUpdateRepository updates the confirmed automatic enforcement result for a decision.

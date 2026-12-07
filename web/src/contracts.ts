@@ -70,6 +70,44 @@ export interface StatusResponse {
   status: DaemonStatus;
 }
 
+export interface ReconciliationStatus {
+  state: string;
+  detail: string;
+  checked_at?: string;
+  desired_elements: number;
+  observed_elements: number;
+  missing_elements: number;
+  unknown_elements: number;
+}
+
+export interface ReconciliationResponse {
+  reconciliation: ReconciliationStatus;
+}
+
+export interface AutomaticCandidate {
+  decision_id: string;
+  target: string;
+  source_id: string;
+  vhost?: string;
+  reason_code: string;
+  reason: string;
+  eligibility: string;
+  detail?: string;
+  duration_ms?: number;
+}
+
+export interface AutomaticPlan {
+  mode: "observe" | "manual" | "enforce";
+  firewall_ready: boolean;
+  plan_authorized: boolean;
+  reconciliation: ReconciliationStatus;
+  candidates: AutomaticCandidate[];
+}
+
+export interface AutomaticPlanResponse {
+  plan: AutomaticPlan;
+}
+
 export interface SourcesResponse {
   sources: SourceStatus[];
 }
@@ -182,7 +220,7 @@ export interface Block {
   family: 4 | 6;
   target: string;
   state: "pending" | "active" | "expired" | "revoked" | "failed";
-  origin: "manual";
+  origin: "manual" | "automatic";
   reason_code: string;
   reason: string;
   created_by: string;

@@ -55,6 +55,40 @@ const dashboardResponses: Record<string, unknown> = {
   },
   "/api/v1/decisions": { decisions: [] },
   "/api/v1/diagnostics": { diagnostics: { overall: "ready", checks: [] } },
+  "/api/v1/automatic?limit=50": {
+    plan: {
+      mode: "observe",
+      firewall_ready: false,
+      plan_authorized: false,
+      reconciliation: {
+        state: "disabled",
+        detail: "nftables inspection is disabled",
+        desired_elements: 0,
+        observed_elements: 0,
+        missing_elements: 0,
+        unknown_elements: 0,
+      },
+      candidates: [],
+    },
+  },
+  "/api/v1/firewall/reconcile": {
+    reconciliation: {
+      state: "disabled",
+      detail: "nftables inspection is disabled",
+      desired_elements: 0,
+      observed_elements: 0,
+      missing_elements: 0,
+      unknown_elements: 0,
+    },
+  },
+  "/api/v1/firewall/status": {
+    firewall: {
+      state: "disabled",
+      read_only: true,
+      mutation_allowed: false,
+      table: { ownership: "not_inspected", detail: "nftables disabled" },
+    },
+  },
 };
 
 function response(body: unknown, status = 200): Response {

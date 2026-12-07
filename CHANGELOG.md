@@ -6,7 +6,7 @@ All notable changes to this project are recorded in this file.
 
 ### Added
 
-- M5 automatic-mitigation slice: durable effective operating modes with fresh-install `observe` default, administrator-only mode preview/transition and audit history, bounded automatic decision queue/batching, direct client/peer eligibility checks, protected/allowlist/duplicate/cooldown/capacity enforcement, bounded duration escalation, automatic decision enforcement metadata, expiry/recovery scheduling, CLI mode/audit commands, and authenticated WebUI mode/audit workflows. Full M5 remains open pending the remaining reconciliation, simulation, rollback, and complete workflow gates.
+ - M5 automatic-mitigation slice: durable effective operating modes with fresh-install `observe` default, administrator-only mode preview/transition and audit history, bounded automatic decision queue/batching, direct client/peer eligibility checks, protected/allowlist/duplicate/cooldown/capacity enforcement, bounded duration escalation, automatic decision enforcement metadata, expiry/recovery scheduling, side-effect-free automatic simulation, durable reconciliation/drift counts, typed automatic rollback, CLI mode/audit/reconcile/plan commands, bounded authenticated polling, and authenticated WebUI mode/audit/firewall-posture workflows. Broader M5 explorer and user/session administration coverage remains open.
 
 - Observe-only foundation with daemon, CLI, WebUI server, strict configuration validation, SQLite migration infrastructure, and local status diagnostics.
 - M1 Nginx JSON ingestion: bounded polling tailers, canonical parsing, rotation and truncation recovery, source health counters, bounded recent events, offline JSONL replay, and read-only CLI/API event inspection.

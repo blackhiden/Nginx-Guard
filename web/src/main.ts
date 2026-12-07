@@ -6,8 +6,10 @@ import type {
   DecisionSummary,
   DiagnosticCheck,
   AuditRecord,
+  AutomaticPlan,
   PolicyStatus,
   Principal,
+  ReconciliationStatus,
   SourceStatus,
 } from "./contracts";
 import { hrefForRoute, routeFromHash, type Route } from "./router";
@@ -25,6 +27,14 @@ interface DashboardModel {
   decisions: DecisionSummary[];
   checks: DiagnosticCheck[];
   audit: AuditRecord[];
+  automaticPlan?: AutomaticPlan;
+  reconciliation?: ReconciliationStatus;
+  firewall?: {
+    state: string;
+    read_only: boolean;
+    mutation_allowed: boolean;
+    table: { ownership: string; detail: string };
+  };
   error?: string;
 }
 
@@ -56,6 +66,7 @@ let operations: OperationsModel = {
   allowsState: "idle",
 };
 let activeRequest: AbortController | undefined;
+let pollTimer: number | undefined;
 
 applyTheme(currentTheme);
 render();
@@ -77,6 +88,7 @@ async function bootstrapSession(): Promise<void> {
     const response = await api.session();
     principal = response.principal;
     sessionState = "authenticated";
+    startPolling();
     await loadRouteData();
   } catch (error) {
     principal = undefined;
@@ -107,6 +119,7 @@ async function login(form: HTMLFormElement): Promise<void> {
     const response = await api.login(username, password);
     principal = response.principal;
     sessionState = "authenticated";
+    startPolling();
     await loadRouteData();
   } catch (error) {
     if (errorElement)
@@ -125,6 +138,7 @@ async function logout(): Promise<void> {
   try {
     await api.logout();
   } finally {
+    stopPolling();
     principal = undefined;
     sessionState = "unauthenticated";
     dashboard = emptyDashboard("idle");
@@ -162,12 +176,18 @@ async function loadDashboard(): Promise<void> {
       policyResponse,
       decisionsResponse,
       diagnosticsResponse,
+      automaticPlanResponse,
+      reconciliationResponse,
+      firewallResponse,
     ] = await Promise.all([
       api.status(activeRequest.signal),
       api.sources(activeRequest.signal),
       api.policy(activeRequest.signal),
       api.decisions(activeRequest.signal),
       api.diagnostics(activeRequest.signal),
+      api.automaticPlan(activeRequest.signal),
+      api.reconcile(activeRequest.signal),
+      api.firewallStatus(activeRequest.signal),
     ]);
     dashboard = {
       state: sourcesResponse.sources.length === 0 ? "empty" : "ready",
@@ -177,6 +197,9 @@ async function loadDashboard(): Promise<void> {
       decisions: decisionsResponse.decisions,
       checks: diagnosticsResponse.diagnostics.checks,
       audit: [],
+      automaticPlan: automaticPlanResponse.plan,
+      reconciliation: reconciliationResponse.reconciliation,
+      firewall: firewallResponse.firewall,
     };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") return;
@@ -336,6 +359,19 @@ function emptyDashboard(state: DataState): DashboardModel {
   return { state, sources: [], decisions: [], checks: [], audit: [] };
 }
 
+function startPolling(): void {
+  if (pollTimer !== undefined) return;
+  pollTimer = window.setInterval(() => {
+    if (sessionState === "authenticated") void loadRouteData();
+  }, 30_000);
+}
+
+function stopPolling(): void {
+  if (pollTimer === undefined) return;
+  window.clearInterval(pollTimer);
+  pollTimer = undefined;
+}
+
 function render(): void {
   if (sessionState !== "authenticated" || !principal) {
     appRoot.innerHTML = loginView();
@@ -443,7 +479,16 @@ function dashboardStateView(): string {
       "error",
       true,
     );
-  return `<section class="focus-panel" aria-labelledby="service-summary-title"><div class="focus-copy"><p class="eyebrow">CURRENT OPERATING MODE</p><h2 id="service-summary-title">${escapeHTML(status.mode)}</h2><p>${escapeHTML(status.enforcement.reason)}</p></div><dl class="service-facts"><div><dt>Daemon health</dt><dd>${escapeHTML(status.health.state)}</dd></div><div><dt>Database</dt><dd>${escapeHTML(status.health.database)}</dd></div><div><dt>Ingestion</dt><dd>${escapeHTML(status.health.ingestion)}</dd></div><div><dt>Firewall</dt><dd>${escapeHTML(status.health.firewall)}</dd></div><div><dt>Queue</dt><dd>${status.queue.depth} / ${status.queue.capacity}</dd></div><div><dt>Dropped</dt><dd>${status.queue.dropped}</dd></div></dl></section><section class="content-section" aria-labelledby="sources-title"><div class="section-heading"><div><p class="eyebrow">CONFIGURATION</p><h2 id="sources-title">Configured sources</h2></div><a class="text-link" href="${hrefForRoute("system")}">Review diagnostics</a></div><div class="source-list">${dashboard.sources.map(sourceRow).join("")}</div></section>${recommendationSummary()}`;
+  return `<section class="focus-panel" aria-labelledby="service-summary-title"><div class="focus-copy"><p class="eyebrow">CURRENT OPERATING MODE</p><h2 id="service-summary-title">${escapeHTML(status.mode)}</h2><p>${escapeHTML(status.enforcement.reason)}</p></div><dl class="service-facts"><div><dt>Daemon health</dt><dd>${escapeHTML(status.health.state)}</dd></div><div><dt>Database</dt><dd>${escapeHTML(status.health.database)}</dd></div><div><dt>Ingestion</dt><dd>${escapeHTML(status.health.ingestion)}</dd></div><div><dt>Firewall</dt><dd>${escapeHTML(status.health.firewall)}</dd></div><div><dt>Queue</dt><dd>${status.queue.depth} / ${status.queue.capacity}</dd></div><div><dt>Dropped</dt><dd>${status.queue.dropped}</dd></div></dl></section><section class="content-section" aria-labelledby="sources-title"><div class="section-heading"><div><p class="eyebrow">CONFIGURATION</p><h2 id="sources-title">Configured sources</h2></div><a class="text-link" href="${hrefForRoute("system")}">Review diagnostics</a></div><div class="source-list">${dashboard.sources.map(sourceRow).join("")}</div></section>${automaticPlanSummary()}${recommendationSummary()}`;
+}
+
+function automaticPlanSummary(): string {
+  const plan = dashboard.automaticPlan;
+  if (!plan) return "";
+  const eligible = plan.candidates.filter(
+    (candidate) => candidate.eligibility === "eligible",
+  ).length;
+  return `<section class="content-section" aria-labelledby="automatic-plan-title"><div class="section-heading"><div><p class="eyebrow">AUTOMATIC MITIGATION PREVIEW</p><h2 id="automatic-plan-title">${eligible} candidate${eligible === 1 ? "" : "s"} would pass current gates</h2></div><a class="text-link" href="${hrefForRoute("system")}">Review safety posture</a></div><div class="recommendation-panel"><div><p class="recommendation-detail">Mode <strong>${escapeHTML(plan.mode)}</strong>. Firewall ${escapeHTML(plan.firewall_ready ? "ready" : "not ready")}; plan ${escapeHTML(plan.plan_authorized ? "authorized" : "not authorized")}; reconciliation ${escapeHTML(plan.reconciliation.state)}.</p></div><dl class="policy-facts"><div><dt>Simulated</dt><dd>${plan.candidates.length}</dd></div><div><dt>Eligible</dt><dd>${eligible}</dd></div><div><dt>Skipped</dt><dd>${plan.candidates.length - eligible}</dd></div></dl></div></section>`;
 }
 
 function sourceRow(source: SourceStatus): string {
@@ -601,7 +646,19 @@ function systemStateView(): string {
       "The daemon returned no diagnostic records for this session.",
       "empty",
     );
-  return `${modeControls()}<section class="diagnostic-list" aria-label="Diagnostic checks">${dashboard.checks.map(diagnosticRow).join("")}</section>${auditPanel()}`;
+  return `${modeControls()}${firewallPosture()}${automaticRollbackControl()}<section class="diagnostic-list" aria-label="Diagnostic checks">${dashboard.checks.map(diagnosticRow).join("")}</section>${auditPanel()}`;
+}
+
+function firewallPosture(): string {
+  const firewall = dashboard.firewall;
+  const reconciliation = dashboard.reconciliation;
+  if (!firewall || !reconciliation) return "";
+  return `<section class="content-section" aria-labelledby="firewall-posture-title"><div class="section-heading"><div><p class="eyebrow">FIREWALL POSTURE</p><h2 id="firewall-posture-title">Owned resources and drift</h2></div></div><div class="focus-panel posture-panel"><dl class="service-facts"><div><dt>Inspection</dt><dd>${escapeHTML(firewall.state)}</dd></div><div><dt>Ownership</dt><dd>${escapeHTML(firewall.table.ownership)}</dd></div><div><dt>Reconciliation</dt><dd>${escapeHTML(reconciliation.state)}</dd></div><div><dt>Desired</dt><dd>${reconciliation.desired_elements}</dd></div><div><dt>Observed</dt><dd>${reconciliation.observed_elements}</dd></div><div><dt>Unknown</dt><dd>${reconciliation.unknown_elements}</dd></div></dl><p class="posture-detail">${escapeHTML(reconciliation.detail || firewall.table.detail)}</p></div></section>`;
+}
+
+function automaticRollbackControl(): string {
+  if (principal?.role !== "admin") return "";
+  return `<section class="operation-form"><div><p class="eyebrow">RECOVERY</p><h2>Rollback automatic blocks</h2><p>Remove active automatic blocks through the daemon's typed batch mutator. Unknown or drifted firewall state is refused server-side.</p></div><div><button class="secondary-button" type="button" data-action="rollback-automatic">Review and rollback automatic blocks</button><p class="form-error" data-rollback-error aria-live="polite"></p></div></section>`;
 }
 
 function modeControls(): string {
@@ -764,6 +821,33 @@ function bindInteractions(): void {
         () => void removeAllow(button.dataset.removeAllow || ""),
       ),
     );
+  document
+    .querySelector<HTMLButtonElement>("[data-action='rollback-automatic']")
+    ?.addEventListener("click", () => void rollbackAutomatic());
+}
+
+async function rollbackAutomatic(): Promise<void> {
+  const errorElement = document.querySelector<HTMLElement>(
+    "[data-rollback-error]",
+  );
+  if (errorElement) errorElement.textContent = "";
+  if (
+    !window.confirm(
+      "Rollback every active automatic block after reviewing the recovery path?",
+    )
+  )
+    return;
+  try {
+    const response = await api.rollbackAutomatic();
+    operations.notice = `The daemon revoked ${response.blocks.length} automatic block${response.blocks.length === 1 ? "" : "s"}.`;
+    await loadDashboard();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "Automatic rollback could not be completed.",
+      );
+  }
 }
 
 async function changeMode(form: HTMLFormElement): Promise<void> {

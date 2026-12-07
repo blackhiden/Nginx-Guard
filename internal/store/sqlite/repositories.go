@@ -19,6 +19,7 @@ type Repositories struct {
 	Decisions *DecisionStore
 	Audit     *AuditStore
 	Mode      *OperatingModeStore
+	Reconcile *ReconciliationStore
 	Firewalls *FirewallAuthorizationStore
 	Users     *UserStore
 	Sessions  *SessionStore
@@ -33,6 +34,7 @@ func NewRepositories(database *sql.DB) *Repositories {
 		Decisions: &DecisionStore{database: database},
 		Audit:     &AuditStore{database: database},
 		Mode:      &OperatingModeStore{database: database},
+		Reconcile: &ReconciliationStore{database: database},
 		Firewalls: &FirewallAuthorizationStore{database: database},
 		Users:     &UserStore{database: database},
 		Sessions:  &SessionStore{database: database},
@@ -56,6 +58,9 @@ type AuditStore struct{ database *sql.DB }
 
 // OperatingModeStore persists the effective operating mode.
 type OperatingModeStore struct{ database *sql.DB }
+
+// ReconciliationStore persists the last owned-resource inspection.
+type ReconciliationStore struct{ database *sql.DB }
 
 // FirewallAuthorizationStore persists explicit typed firewall plan approvals.
 type FirewallAuthorizationStore struct{ database *sql.DB }
@@ -465,6 +470,39 @@ func (repositories *OperatingModeStore) Set(ctx context.Context, mode store.Oper
 		}
 		return insertAudit(ctx, transaction, audit)
 	})
+}
+
+// Get returns the last durable reconciliation result.
+func (repositories *ReconciliationStore) Get(ctx context.Context) (store.ReconciliationState, error) {
+	var state, detail string
+	var checkedAt int64
+	var desired, observed, missing, unknown int
+	if err := repositories.database.QueryRowContext(ctx, "SELECT state, detail, checked_at_ms, desired_elements, observed_elements, missing_elements, unknown_elements FROM reconciliation_state WHERE id = 1").Scan(&state, &detail, &checkedAt, &desired, &observed, &missing, &unknown); err != nil {
+		return store.ReconciliationState{}, fmt.Errorf("get reconciliation state: %w", err)
+	}
+	return store.ReconciliationState{State: state, Detail: detail, CheckedAt: timeFromMilliseconds(checkedAt), DesiredElements: desired, ObservedElements: observed, MissingElements: missing, UnknownElements: unknown}, nil
+}
+
+// Set replaces the current reconciliation result without deleting audit history.
+func (repositories *ReconciliationStore) Set(ctx context.Context, state store.ReconciliationState) error {
+	if strings.TrimSpace(state.State) == "" || len(state.State) > 64 || len(state.Detail) > 1024 {
+		return store.ErrConflict
+	}
+	result, err := repositories.database.ExecContext(ctx, `
+UPDATE reconciliation_state
+SET state = ?, detail = ?, checked_at_ms = ?, desired_elements = ?, observed_elements = ?, missing_elements = ?, unknown_elements = ?
+WHERE id = 1`, state.State, state.Detail, milliseconds(state.CheckedAt), state.DesiredElements, state.ObservedElements, state.MissingElements, state.UnknownElements)
+	if err != nil {
+		return fmt.Errorf("set reconciliation state: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count reconciliation update: %w", err)
+	}
+	if changed != 1 {
+		return store.ErrNotFound
+	}
+	return nil
 }
 
 // Authorize records explicit approval for one exact typed firewall plan and an audit event atomically.
