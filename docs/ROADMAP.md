@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** Brainstorm / proposed delivery plan  
+**Status:** M5 implementation in progress; automatic-mitigation first vertical slice delivered
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -143,24 +143,26 @@ Tasks:
 
 Tasks:
 
-- [ ] Implement `manual` mode recommendation workflow.
-- [ ] Implement `enforce` mode behind explicit opt-in.
-- [ ] Enforce topology eligibility checks for every decision.
-- [ ] Enforce allowlists, duration limits, max active blocks, and cooldowns.
-- [ ] Require multiple independent signals by default.
-- [ ] Implement duration escalation with a strict ceiling.
-- [ ] Implement set batching and bounded enforcement queue.
-- [ ] Implement periodic reconciliation and drift reporting.
-- [ ] Implement block expiry and cleanup.
+- [x] Implement `manual` mode recommendation workflow.
+- [x] Implement `enforce` mode behind explicit opt-in.
+- [x] Enforce topology eligibility checks for every decision.
+- [x] Enforce allowlists, duration limits, max active blocks, and cooldowns.
+- [x] Require multiple independent signals by default.
+- [x] Implement duration escalation with a strict ceiling.
+- [x] Implement set batching and bounded enforcement queue.
+- [x] Implement periodic expiry/recovery cleanup.
+- [ ] Implement periodic reconciliation and durable drift reporting.
 - [ ] Add a simulation mode that estimates blocks without applying them.
 - [ ] Add rollback / emergency unban for an incorrect policy rollout.
 - [ ] Add dashboard views for daemon health, Nginx sources, event throughput, detections, active bans, and firewall status.
 - [ ] Add decision explorer with time, source IP, vhost, action, and reason filters.
 - [ ] Add WebUI block / unblock and allowlist workflows with role checks and audit records.
-- [ ] Add policy and operating-mode views with validation / preview before changes.
+- [x] Add policy and operating-mode views with validation / preview before changes.
 - [ ] Add bounded near-real-time UI updates using SSE or polling.
 
-**Exit criteria:** Automatic enforcement works only for eligible direct sources, every block is explainable and auditable, and the WebUI can perform the same authorized operator actions as the CLI without direct database or firewall access.
+**Current status:** The first vertical slice satisfies mode persistence/transition, bounded automatic decision processing, direct-source/client-peer eligibility, protection and allowlist checks, multiple-signal enforcement, duration escalation, durable decision enforcement metadata, expiry/recovery scheduling, CLI mode/audit commands, and authenticated WebUI mode/audit controls. M5 remains open for simulation/plan output, complete reconciliation/drift reporting, automatic rollback/emergency-unban workflow, and the remaining full dashboard/explorer workflow coverage.
+
+**Exit criteria:** Automatic enforcement works only for eligible direct sources, every block is explainable and auditable, and the WebUI can perform the same authorized operator actions as the CLI without direct database or firewall access. Do not mark M5 complete until the remaining tasks above and their isolated tests are complete.
 
 ## M6: Production hardening
 

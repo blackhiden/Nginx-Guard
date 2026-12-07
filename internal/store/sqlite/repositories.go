@@ -18,6 +18,7 @@ type Repositories struct {
 	Policies  *PolicyStore
 	Decisions *DecisionStore
 	Audit     *AuditStore
+	Mode      *OperatingModeStore
 	Firewalls *FirewallAuthorizationStore
 	Users     *UserStore
 	Sessions  *SessionStore
@@ -31,6 +32,7 @@ func NewRepositories(database *sql.DB) *Repositories {
 		Policies:  &PolicyStore{database: database},
 		Decisions: &DecisionStore{database: database},
 		Audit:     &AuditStore{database: database},
+		Mode:      &OperatingModeStore{database: database},
 		Firewalls: &FirewallAuthorizationStore{database: database},
 		Users:     &UserStore{database: database},
 		Sessions:  &SessionStore{database: database},
@@ -51,6 +53,9 @@ type DecisionStore struct{ database *sql.DB }
 
 // AuditStore appends audit records.
 type AuditStore struct{ database *sql.DB }
+
+// OperatingModeStore persists the effective operating mode.
+type OperatingModeStore struct{ database *sql.DB }
 
 // FirewallAuthorizationStore persists explicit typed firewall plan approvals.
 type FirewallAuthorizationStore struct{ database *sql.DB }
@@ -199,6 +204,22 @@ func (repositories *BanStore) List(ctx context.Context, filter store.BanFilter) 
 		}
 		query += " WHERE state IN (" + strings.Join(placeholders, ",") + ")"
 	}
+	if filter.Origin != "" {
+		if strings.Contains(query, " WHERE ") {
+			query += " AND origin = ?"
+		} else {
+			query += " WHERE origin = ?"
+		}
+		arguments = append(arguments, filter.Origin)
+	}
+	if filter.Target != "" {
+		if strings.Contains(query, " WHERE ") {
+			query += " AND cidr = ?"
+		} else {
+			query += " WHERE cidr = ?"
+		}
+		arguments = append(arguments, filter.Target)
+	}
 	arguments = append(arguments, limit)
 	query += " ORDER BY created_at_ms DESC LIMIT ?"
 	rows, err := repositories.database.QueryContext(ctx, query, arguments...)
@@ -329,16 +350,30 @@ VALUES (?, ?, ?, ?, ?, 1)`, snapshot.ID, snapshot.Version, snapshot.ContentHash,
 // Create stores one bounded decision explanation.
 func (repositories *DecisionStore) Create(ctx context.Context, decision store.DecisionEvent) error {
 	_, err := repositories.database.ExecContext(ctx, `
-INSERT INTO decision_events(
-    id, occurred_at_ms, source_id, vhost, client_ip, peer_ip, family, action, score,
-    reason_code, explanation_json, policy_version_id, ban_entry_id, enforcement_result
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		decision.ID, milliseconds(decision.OccurredAt), decision.SourceID, nullableString(decision.VHost), decision.ClientIP,
+	INSERT INTO decision_events(
+    id, occurred_at_ms, mode, source_id, vhost, client_ip, peer_ip, family, action, score,
+    reason_code, explanation_json, policy_version_id, ban_entry_id, enforcement_result,
+    eligibility_result, enforcement_reason, duration_ms
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		decision.ID, milliseconds(decision.OccurredAt), defaultMode(decision.Mode), decision.SourceID, nullableString(decision.VHost), decision.ClientIP,
 		nullableString(decision.PeerIP), decision.Family, decision.Action, decision.Score, decision.ReasonCode,
-		decision.ExplanationJSON, nullableString(decision.PolicyVersionID), nullableString(decision.BanEntryID), decision.EnforcementResult,
+		decision.ExplanationJSON, nullableString(decision.PolicyVersionID), nullableString(decision.BanEntryID), defaultDecisionResult(decision.EnforcementResult),
+		defaultEligibilityResult(decision.EligibilityResult), nullableString(decision.EnforcementReason), millisecondsDuration(decision.Duration),
 	)
 	if err != nil {
 		return classifyWriteError("create decision event", err)
+	}
+	return nil
+}
+
+// UpdateEnforcement records the durable result of one automatic decision.
+func (repositories *DecisionStore) UpdateEnforcement(ctx context.Context, id, result, eligibility, reason, banID string, duration time.Duration) error {
+	_, err := repositories.database.ExecContext(ctx, `
+UPDATE decision_events
+SET enforcement_result = ?, eligibility_result = ?, enforcement_reason = ?, ban_entry_id = ?, duration_ms = ?
+WHERE id = ?`, defaultDecisionResult(result), defaultEligibilityResult(eligibility), nullableString(reason), nullableString(banID), millisecondsDuration(duration), id)
+	if err != nil {
+		return fmt.Errorf("update decision enforcement: %w", err)
 	}
 	return nil
 }
@@ -349,6 +384,87 @@ func (repositories *AuditStore) Record(ctx context.Context, audit store.AuditRec
 		return err
 	}
 	return nil
+}
+
+// List returns bounded newest-first audit history without exposing credential material.
+func (repositories *AuditStore) List(ctx context.Context, filter store.AuditFilter) ([]store.AuditRecord, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	query := `
+SELECT id, occurred_at_ms, actor, actor_uid, actor_user_id, operation, target_type, target_id,
+       reason, before_json, after_json, request_id
+FROM audit_log`
+	arguments := make([]any, 0, 3)
+	conditions := make([]string, 0, 2)
+	if filter.Operation != "" {
+		conditions = append(conditions, "operation = ?")
+		arguments = append(arguments, filter.Operation)
+	}
+	if filter.TargetType != "" {
+		conditions = append(conditions, "target_type = ?")
+		arguments = append(arguments, filter.TargetType)
+	}
+	if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
+	query += " ORDER BY occurred_at_ms DESC LIMIT ?"
+	arguments = append(arguments, limit)
+	rows, err := repositories.database.QueryContext(ctx, query, arguments...)
+	if err != nil {
+		return nil, fmt.Errorf("list audit records: %w", err)
+	}
+	defer rows.Close()
+	result := make([]store.AuditRecord, 0, limit)
+	for rows.Next() {
+		var record store.AuditRecord
+		var occurredAt int64
+		var actorUID sql.NullInt64
+		var actorUserID, targetID, reason, beforeJSON, afterJSON, requestID sql.NullString
+		if err := rows.Scan(&record.ID, &occurredAt, &record.Actor, &actorUID, &actorUserID, &record.Operation, &record.TargetType, &targetID, &reason, &beforeJSON, &afterJSON, &requestID); err != nil {
+			return nil, fmt.Errorf("scan audit record: %w", err)
+		}
+		record.OccurredAt = timeFromMilliseconds(occurredAt)
+		if actorUID.Valid {
+			uid := int(actorUID.Int64)
+			record.ActorUID = &uid
+		}
+		record.ActorUserID = actorUserID.String
+		record.TargetID = targetID.String
+		record.Reason = reason.String
+		record.BeforeJSON = beforeJSON.String
+		record.AfterJSON = afterJSON.String
+		record.RequestID = requestID.String
+		result = append(result, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate audit records: %w", err)
+	}
+	return result, nil
+}
+
+// Get returns the effective durable mode. A fresh migration always inserts observe.
+func (repositories *OperatingModeStore) Get(ctx context.Context) (store.OperatingMode, error) {
+	var mode, changedBy string
+	var changedAt int64
+	if err := repositories.database.QueryRowContext(ctx, "SELECT mode, changed_at_ms, changed_by FROM operating_mode WHERE id = 1").Scan(&mode, &changedAt, &changedBy); err != nil {
+		return store.OperatingMode{}, fmt.Errorf("get operating mode: %w", err)
+	}
+	return store.OperatingMode{Mode: mode, ChangedAt: timeFromMilliseconds(changedAt), ChangedBy: changedBy}, nil
+}
+
+// Set changes the effective durable mode and appends its audit record atomically.
+func (repositories *OperatingModeStore) Set(ctx context.Context, mode store.OperatingMode, audit store.AuditRecord) error {
+	if mode.Mode != store.ModeObserve && mode.Mode != store.ModeManual && mode.Mode != store.ModeEnforce {
+		return store.ErrConflict
+	}
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		if _, err := transaction.ExecContext(ctx, "UPDATE operating_mode SET mode = ?, changed_at_ms = ?, changed_by = ? WHERE id = 1", mode.Mode, milliseconds(mode.ChangedAt), mode.ChangedBy); err != nil {
+			return fmt.Errorf("set operating mode: %w", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
 }
 
 // Authorize records explicit approval for one exact typed firewall plan and an audit event atomically.
@@ -748,6 +864,36 @@ func nullableString(value string) any {
 		return nil
 	}
 	return value
+}
+
+func defaultMode(value string) string {
+	if value == store.ModeManual || value == store.ModeEnforce {
+		return value
+	}
+	return store.ModeObserve
+}
+
+func defaultDecisionResult(value string) string {
+	if value == "applied" || value == "failed" || value == "skipped" {
+		return value
+	}
+	return "not_attempted"
+}
+
+func defaultEligibilityResult(value string) string {
+	switch value {
+	case "eligible", "ineligible", "protected", "allowlisted", "duplicate", "cooldown", "capacity", "degraded":
+		return value
+	default:
+		return "not_evaluated"
+	}
+}
+
+func millisecondsDuration(value time.Duration) any {
+	if value <= 0 {
+		return nil
+	}
+	return value.Milliseconds()
 }
 
 func boolInteger(value bool) int {

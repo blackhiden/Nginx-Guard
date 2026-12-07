@@ -3,38 +3,31 @@ package app
 import (
 	"context"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/nginx-guard/nginx-guard/internal/config"
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
+	"github.com/nginx-guard/nginx-guard/internal/mitigation"
 	"github.com/nginx-guard/nginx-guard/internal/policy"
 )
 
-func TestNewRejectsUnsupportedMode(t *testing.T) {
+func TestNewUsesDurableObserveModeForFreshDatabase(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name          string
-		configuration config.Config
-		want          string
-	}{
-		{
-			name: "manual mode",
-			configuration: config.Config{
-				Runtime: config.RuntimeConfig{Mode: config.ModeManual},
-			},
-			want: "supports observe mode only",
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			_, err := New(context.Background(), test.configuration)
-			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("New() error = %v, want %q", err, test.want)
+	for _, mode := range []string{config.ModeObserve, config.ModeManual, config.ModeEnforce} {
+		t.Run(mode, func(t *testing.T) {
+			configuration := config.Config{
+				Runtime: config.RuntimeConfig{Mode: mode, Database: filepath.Join(t.TempDir(), "guard.db")},
+				Policy:  config.PolicyConfig{DefaultBanDuration: time.Minute, MaximumActiveBans: 1},
+			}
+			daemon, err := New(context.Background(), configuration)
+			if err != nil {
+				t.Fatalf("New() returned an error: %v", err)
+			}
+			t.Cleanup(func() { _ = daemon.Close() })
+			if daemon.configuration.Runtime.Mode != config.ModeObserve {
+				t.Fatalf("fresh database mode = %q, want observe", daemon.configuration.Runtime.Mode)
 			}
 		})
 	}
@@ -104,5 +97,41 @@ func TestNewPersistsPolicySnapshotAndDecisionReference(t *testing.T) {
 	}
 	if clientIP != "203.0.113.8" || policyVersionID != daemon.policySnapshotID {
 		t.Fatalf("durable decision = client %q policy %q", clientIP, policyVersionID)
+	}
+}
+
+func TestModeTransitionPersistsAndAuditsManualMode(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "guard.db")
+	configuration := config.Config{
+		Runtime: config.RuntimeConfig{Mode: config.ModeObserve, Database: path},
+		Policy:  config.PolicyConfig{DefaultBanDuration: time.Minute, MaximumActiveBans: 1},
+	}
+	daemon, err := New(context.Background(), configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := daemon.SetMode(context.Background(), config.ModeManual, mitigation.Actor{ID: "local:1000"}, "mode-change"); err != nil {
+		t.Fatalf("SetMode() returned an error: %v", err)
+	}
+	if daemon.currentMode() != config.ModeManual {
+		t.Fatalf("effective mode = %q, want manual", daemon.currentMode())
+	}
+	if err := daemon.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := New(context.Background(), configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	if restarted.currentMode() != config.ModeManual {
+		t.Fatalf("restarted mode = %q, want manual", restarted.currentMode())
+	}
+	var operation string
+	if err := restarted.database.QueryRow("SELECT operation FROM audit_log WHERE operation = 'policy.mode.change'").Scan(&operation); err != nil {
+		t.Fatalf("read mode audit: %v", err)
 	}
 }

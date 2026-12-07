@@ -16,6 +16,8 @@ const (
 	policyPath    = "/v1/policy"
 	decisionsPath = "/v1/decisions"
 	doctorPath    = "/v1/diagnostics"
+	modePath      = "/v1/policy/mode"
+	auditPath     = "/v1/audit"
 	firewallPath  = "/v1/firewall"
 	blocksPath    = "/v1/blocks"
 	allowsPath    = "/v1/allows"
@@ -56,6 +58,21 @@ type EventsResponse struct {
 // PolicyResponse returns active observe-only policy status.
 type PolicyResponse struct {
 	Policy app.PolicyStatus `json:"policy"`
+}
+
+// ModePreviewResponse returns server-side operating-mode safety checks.
+type ModePreviewResponse struct {
+	Preview app.ModePreview `json:"preview"`
+}
+
+// ModeChangeRequest requests an explicit administrator-controlled mode transition.
+type ModeChangeRequest struct {
+	Mode string `json:"mode"`
+}
+
+// AuditResponse returns bounded immutable audit history.
+type AuditResponse struct {
+	Records []app.AuditRecord `json:"records"`
 }
 
 // DecisionsResponse returns a bounded snapshot of recent policy outcomes.

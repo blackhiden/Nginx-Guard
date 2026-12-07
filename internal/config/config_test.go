@@ -133,15 +133,18 @@ func TestParseRejectsUnsafeIngestionBounds(t *testing.T) {
 	}
 }
 
-func TestParseRejectsEnforceModeForProxiedSource(t *testing.T) {
+func TestParseAcceptsAdvisoryEnforceModeForProxiedSource(t *testing.T) {
 	t.Parallel()
 
 	input := strings.Replace(validConfiguration, "  mode: observe", "  mode: enforce", 1)
 	input = strings.Replace(input, "    topology: direct", "    topology: proxied", 1)
 
-	_, err := Parse([]byte(input))
-	if err == nil || !strings.Contains(err.Error(), "requires every enabled source") {
-		t.Fatalf("Parse() error = %v, want topology safety error", err)
+	configuration, err := Parse([]byte(input))
+	if err != nil {
+		t.Fatalf("Parse() returned an error: %v", err)
+	}
+	if configuration.Runtime.Mode != ModeEnforce || configuration.Sources[0].Topology != "proxied" {
+		t.Fatalf("configuration = %#v, want advisory enforce request with proxied source", configuration)
 	}
 }
 

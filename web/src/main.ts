@@ -5,6 +5,7 @@ import type {
   DaemonStatus,
   DecisionSummary,
   DiagnosticCheck,
+  AuditRecord,
   PolicyStatus,
   Principal,
   SourceStatus,
@@ -23,6 +24,7 @@ interface DashboardModel {
   sources: SourceStatus[];
   decisions: DecisionSummary[];
   checks: DiagnosticCheck[];
+  audit: AuditRecord[];
   error?: string;
 }
 
@@ -174,11 +176,18 @@ async function loadDashboard(): Promise<void> {
       sources: sourcesResponse.sources,
       decisions: decisionsResponse.decisions,
       checks: diagnosticsResponse.diagnostics.checks,
+      audit: [],
     };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") return;
     handleDataError(error, "The WebUI could not load daemon data.");
     return;
+  }
+  try {
+    const auditResponse = await api.audit();
+    dashboard.audit = auditResponse.records;
+  } catch {
+    dashboard.audit = [];
   }
   render();
 }
@@ -324,7 +333,7 @@ function handleDataError(error: unknown, fallback: string): void {
 }
 
 function emptyDashboard(state: DataState): DashboardModel {
-  return { state, sources: [], decisions: [], checks: [] };
+  return { state, sources: [], decisions: [], checks: [], audit: [] };
 }
 
 function render(): void {
@@ -403,7 +412,7 @@ function navLink(route: Route, label: string): string {
 }
 
 function overviewView(): string {
-  return `<section class="page-heading" aria-labelledby="overview-title"><div><p class="eyebrow">SERVICE STATE</p><h1 id="overview-title">Observe safely. Intervene deliberately.</h1><p class="lede">The daemon owns policy, durable state, authorization, audit records, and firewall confirmation. Automatic enforcement remains disabled.</p></div><button class="primary-button" type="button" data-action="refresh">Refresh live state</button></section>${dashboardStateView()}`;
+  return `<section class="page-heading" aria-labelledby="overview-title"><div><p class="eyebrow">SERVICE STATE</p><h1 id="overview-title">Observe safely. Intervene deliberately.</h1><p class="lede">The daemon owns policy, durable state, authorization, audit records, and firewall confirmation.</p></div><button class="primary-button" type="button" data-action="refresh">Refresh live state</button></section>${dashboardStateView()}`;
 }
 
 function dashboardStateView(): string {
@@ -592,7 +601,28 @@ function systemStateView(): string {
       "The daemon returned no diagnostic records for this session.",
       "empty",
     );
-  return `<section class="diagnostic-list" aria-label="Diagnostic checks">${dashboard.checks.map(diagnosticRow).join("")}</section>`;
+  return `${modeControls()}<section class="diagnostic-list" aria-label="Diagnostic checks">${dashboard.checks.map(diagnosticRow).join("")}</section>${auditPanel()}`;
+}
+
+function modeControls(): string {
+  const canManage = principal?.role === "admin";
+  return `<section class="operation-form"><div><p class="eyebrow">OPERATING MODE</p><h2>Automatic mitigation gate</h2><p>Observe and manual modes never create automatic blocks. Enforce requires server-side topology, ownership, and plan authorization checks.</p></div>${canManage ? `<form data-form="mode"><label>Requested mode<select name="mode"><option value="observe">observe</option><option value="manual">manual</option><option value="enforce">enforce</option></select></label><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Preview and apply mode</button></form>` : permissionNote("Only administrators can change the operating mode.")}</section>`;
+}
+
+function auditPanel(): string {
+  if (dashboard.audit.length === 0)
+    return panel(
+      "No audit records returned",
+      "State-changing activity will appear here after the daemon records it.",
+      "empty",
+    );
+  return `<section class="content-section" aria-labelledby="audit-title"><div class="section-heading"><div><p class="eyebrow">AUDIT HISTORY</p><h2 id="audit-title">Recent state changes</h2></div></div><div class="operation-list">${dashboard.audit
+    .slice(0, 20)
+    .map(
+      (record) =>
+        `<article class="operation-row"><div><div class="operation-row-heading"><code>${escapeHTML(record.operation)}</code><span class="status-label state-observe">${escapeHTML(record.target_type)}</span></div><p>${escapeHTML(record.reason || "No reason recorded")}</p><dl class="operation-meta"><div><dt>Actor</dt><dd>${escapeHTML(record.actor)}</dd></div><div><dt>Occurred</dt><dd>${escapeHTML(formatTimestamp(record.occurred_at))}</dd></div></dl></div></article>`,
+    )
+    .join("")}</div></section>`;
 }
 
 function diagnosticRow(check: DiagnosticCheck): string {
@@ -684,6 +714,14 @@ function bindInteractions(): void {
       button.addEventListener("click", () => void loadDashboard()),
     );
   document
+    .querySelector<HTMLFormElement>("[data-form='mode']")
+    ?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      if (!(form instanceof HTMLFormElement)) return;
+      void changeMode(form);
+    });
+  document
     .querySelector<HTMLButtonElement>("[data-action='refresh-blocks']")
     ?.addEventListener("click", () => void loadBlocks());
   document
@@ -726,6 +764,40 @@ function bindInteractions(): void {
         () => void removeAllow(button.dataset.removeAllow || ""),
       ),
     );
+}
+
+async function changeMode(form: HTMLFormElement): Promise<void> {
+  const mode = String(new FormData(form).get("mode") || "") as
+    | "observe"
+    | "manual"
+    | "enforce";
+  const errorElement = form.querySelector<HTMLElement>("[data-form-error]");
+  const submit = form.querySelector<HTMLButtonElement>("button[type='submit']");
+  if (errorElement) errorElement.textContent = "";
+  if (submit) submit.disabled = true;
+  try {
+    const preview = await api.modePreview(mode);
+    if (mode === "enforce" && !preview.preview.safe) {
+      throw new APIError(preview.preview.reason, 409, "conflict");
+    }
+    if (
+      mode === "enforce" &&
+      !window.confirm(
+        "Enable automatic mitigation after reviewing the server safety checks?",
+      )
+    )
+      return;
+    await api.setMode(mode);
+    await loadDashboard();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "The operating mode could not be changed.",
+      );
+  } finally {
+    if (submit) submit.disabled = false;
+  }
 }
 
 function escapeHTML(value: string): string {

@@ -17,3 +17,17 @@ func TestForwardRejectsPathsOutsideWebUIAllowlistBeforeDialing(t *testing.T) {
 		t.Fatal("Forward() accepted an unlisted WebUI forwarding path")
 	}
 }
+
+func TestForwardAllowsModeAndAuditContracts(t *testing.T) {
+	t.Parallel()
+
+	client, err := NewClient(filepath.Join(t.TempDir(), "missing.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{modePath, auditPath} {
+		if _, err := client.Forward(context.Background(), ForwardRequest{Method: "GET", Path: path}); err == nil {
+			t.Fatalf("Forward() unexpectedly dialed unconfigured path %q", path)
+		}
+	}
+}

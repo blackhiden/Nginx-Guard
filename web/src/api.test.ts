@@ -92,6 +92,43 @@ describe("API client", () => {
     );
   });
 
+  it("requests server-side mode preview and audit records", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            preview: { requested_mode: "enforce", safe: false },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ records: [{ operation: "policy.mode.change" }] }),
+          { status: 200 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.modePreview("enforce")).resolves.toMatchObject({
+      preview: { requested_mode: "enforce", safe: false },
+    });
+    await expect(api.audit()).resolves.toMatchObject({
+      records: [{ operation: "policy.mode.change" }],
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/v1/policy/mode?mode=enforce",
+      expect.anything(),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/v1/audit",
+      expect.anything(),
+    );
+  });
+
   it("returns a stable error when the API is unavailable", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
 

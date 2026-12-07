@@ -76,4 +76,10 @@ func (configuration *Config) applyDefaults() {
 	if configuration.Policy.RecentDecisions == 0 {
 		configuration.Policy.RecentDecisions = 512
 	}
+	if configuration.Policy.AutomaticQueueCapacity == 0 {
+		configuration.Policy.AutomaticQueueCapacity = 256
+	}
+	if configuration.Policy.AutomaticBatchSize == 0 {
+		configuration.Policy.AutomaticBatchSize = 32
+	}
 }

@@ -73,14 +73,16 @@ type AggregationConfig struct {
 
 // PolicyConfig bounds future manual and automatic mitigation policy.
 type PolicyConfig struct {
-	DefaultAction      string        `yaml:"default_action"`
-	MinimumBanDuration time.Duration `yaml:"minimum_ban_duration"`
-	DefaultBanDuration time.Duration `yaml:"default_ban_duration"`
-	MaximumBanDuration time.Duration `yaml:"maximum_ban_duration"`
-	MaximumActiveBans  int           `yaml:"maximum_active_bans"`
-	Cooldown           time.Duration `yaml:"cooldown"`
-	RulesFile          string        `yaml:"rules_file"`
-	RecentDecisions    int           `yaml:"recent_decisions"`
+	DefaultAction          string        `yaml:"default_action"`
+	MinimumBanDuration     time.Duration `yaml:"minimum_ban_duration"`
+	DefaultBanDuration     time.Duration `yaml:"default_ban_duration"`
+	MaximumBanDuration     time.Duration `yaml:"maximum_ban_duration"`
+	MaximumActiveBans      int           `yaml:"maximum_active_bans"`
+	Cooldown               time.Duration `yaml:"cooldown"`
+	AutomaticQueueCapacity int           `yaml:"automatic_queue_capacity"`
+	AutomaticBatchSize     int           `yaml:"automatic_batch_size"`
+	RulesFile              string        `yaml:"rules_file"`
+	RecentDecisions        int           `yaml:"recent_decisions"`
 }
 
 // NFTablesConfig describes owned resources for a future adapter.

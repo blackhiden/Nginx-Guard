@@ -86,6 +86,38 @@ func (client *Client) Policy(ctx context.Context) (PolicyResponse, error) {
 	return response, client.get(ctx, policyPath, &response)
 }
 
+// ModePreview retrieves server-side safety checks for an operating mode.
+func (client *Client) ModePreview(ctx context.Context, mode string) (ModePreviewResponse, error) {
+	var response ModePreviewResponse
+	values := url.Values{}
+	if mode != "" {
+		values.Set("mode", mode)
+	}
+	return response, client.get(ctx, modePath+"?"+values.Encode(), &response)
+}
+
+// SetMode requests an explicit administrator-controlled operating-mode transition.
+func (client *Client) SetMode(ctx context.Context, request ModeChangeRequest) (ModePreviewResponse, error) {
+	var response ModePreviewResponse
+	return response, client.request(ctx, http.MethodPost, modePath, request, &response)
+}
+
+// Audit retrieves bounded immutable audit history.
+func (client *Client) Audit(ctx context.Context, filter app.AuditFilter) (AuditResponse, error) {
+	var response AuditResponse
+	values := url.Values{}
+	if filter.Operation != "" {
+		values.Set("operation", filter.Operation)
+	}
+	if filter.TargetType != "" {
+		values.Set("target_type", filter.TargetType)
+	}
+	if filter.Limit > 0 {
+		values.Set("limit", strconv.Itoa(filter.Limit))
+	}
+	return response, client.get(ctx, auditPath+"?"+values.Encode(), &response)
+}
+
 // Decisions retrieves a bounded snapshot of recent policy outcomes.
 func (client *Client) Decisions(ctx context.Context, filter app.DecisionFilter) (DecisionsResponse, error) {
 	var response DecisionsResponse
@@ -260,6 +292,7 @@ func (client *Client) Forward(ctx context.Context, forward ForwardRequest) (Forw
 func allowedForwardPath(path string) bool {
 	switch path {
 	case statusPath, sourcesPath, eventsPath, policyPath, decisionsPath, doctorPath,
+		modePath, auditPath,
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
 		authPath + "/login", authPath + "/session", authPath + "/logout":

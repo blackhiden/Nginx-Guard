@@ -20,6 +20,8 @@ const (
 	maxRecordBytes           = 1 << 20
 	maxRecentEvents          = 5_000
 	maxRecentDecisions       = 5_000
+	maxAutomaticQueue        = 4_096
+	maxAutomaticBatch        = 256
 )
 
 // Validate checks semantic and safety constraints after YAML decoding.
@@ -42,9 +44,6 @@ func (configuration Config) Validate() error {
 	add(validatePolicy(configuration.Policy))
 	add(validateNFTables(configuration.NFTables))
 	add(validateMetrics(configuration.Metrics))
-	if configuration.Runtime.Mode == ModeEnforce && hasIneligibleSource(configuration.Sources) {
-		add(errors.New("runtime.mode enforce requires every enabled source to use direct topology"))
-	}
 
 	return errors.Join(validationErrors...)
 }
@@ -207,6 +206,12 @@ func validatePolicy(policy PolicyConfig) error {
 	}
 	if policy.Cooldown < 0 {
 		validationErrors = append(validationErrors, errors.New("policy.cooldown must not be negative"))
+	}
+	if policy.AutomaticQueueCapacity <= 0 || policy.AutomaticQueueCapacity > maxAutomaticQueue {
+		validationErrors = append(validationErrors, fmt.Errorf("policy.automatic_queue_capacity must be between 1 and %d", maxAutomaticQueue))
+	}
+	if policy.AutomaticBatchSize <= 0 || policy.AutomaticBatchSize > maxAutomaticBatch || policy.AutomaticBatchSize > policy.AutomaticQueueCapacity {
+		validationErrors = append(validationErrors, fmt.Errorf("policy.automatic_batch_size must be between 1 and %d and no greater than automatic_queue_capacity", maxAutomaticBatch))
 	}
 	if !filepath.IsAbs(policy.RulesFile) {
 		validationErrors = append(validationErrors, errors.New("policy.rules_file must be an absolute path"))

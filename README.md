@@ -1,12 +1,12 @@
 # nginx-guard
 
-`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It currently includes **M4 authenticated manual mitigation** while preserving an observe-only default for automatic policy enforcement. The repository includes three separately runnable binaries:
+`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane and the first M5 automatic-mitigation workflow while preserving a durable observe-only default. The repository includes three separately runnable binaries:
 
 - `nginx-guardd`: daemon that owns application state and will be the only process permitted to control nftables.
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
 - `nginx-guard-web`: loopback-only unprivileged server for WebUI assets and authenticated HTTP-to-daemon forwarding.
 
-Automatic policy enforcement remains M5 work. M4 adds durable policy snapshots and decisions, local accounts, Argon2id password hashes, hash-only browser sessions, peer/RBAC authorization, audit records, temporary manual host-address blocks, allowlists, restart recovery, and an explicit emergency-disable path. The daemon remains in `observe` mode; no policy recommendation can create a block automatically.
+M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-only mode transitions, bounded automatic recommendation queueing and batching, direct-source and client/peer eligibility checks, cooldown and duration escalation bounds, automatic decision result metadata, audit inspection, and authenticated WebUI mode/audit workflows. A fresh database still starts in `observe`; `enforce` requires an explicit administrator transition and a verified authorized firewall plan.
 
 ## Quick start
 
@@ -26,7 +26,10 @@ go run ./cmd/nginx-guardd --config /tmp/nginx-guard.yaml
 go run ./cmd/nginx-guard status --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard doctor --socket /tmp/nginx-guard/daemon.sock --file /tmp/nginx-guard.yaml
 go run ./cmd/nginx-guard events tail --socket /tmp/nginx-guard/daemon.sock
+nginx-guard policy mode show --socket /tmp/nginx-guard/daemon.sock
+nginx-guard policy mode preview enforce --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard policy status --socket /tmp/nginx-guard/daemon.sock
+nginx-guard audit list --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard decisions list --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard firewall status --socket /tmp/nginx-guard/daemon.sock
 go run ./cmd/nginx-guard firewall plan --socket /tmp/nginx-guard/daemon.sock
@@ -57,9 +60,11 @@ nginx-guard sources status [--socket PATH] [--output text|json]
 nginx-guard events tail [--socket PATH] [--source ID] [--limit N] [--output text|json]
 nginx-guard events replay --file EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
 nginx-guard policy status [--socket PATH] [--output text|json]
+nginx-guard policy mode show|preview|set observe|manual|enforce [--socket PATH] [--output text|json]
 nginx-guard policy test --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
 nginx-guard policy calibrate --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--traffic-classification benign|mixed|unknown] [--output text|json]
 nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action allow|observe|recommend_block] [--limit N] [--output text|json]
+nginx-guard audit list [--socket PATH] [--limit N] [--operation OPERATION] [--output text|json]
 nginx-guard firewall status [--socket PATH] [--output text|json]
 nginx-guard firewall plan [--socket PATH] [--output text|json]
 nginx-guard firewall provision --fingerprint FINGERPRINT --yes [--socket PATH] [--output text|json]
@@ -78,7 +83,7 @@ nginx-guard user disable USER [--socket PATH]
 nginx-guard user password-reset USER --password-stdin [--socket PATH]
 ```
 
-`events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate.
+`events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate. `policy mode preview` is a server-side dry-run; `policy mode set enforce` is administrator-only and refuses unsafe topology, ownership, or authorization state.
 
 ## M4 manual mitigation workflow
 
@@ -106,12 +111,15 @@ For individual recovery, use `block remove`. For an emergency stop, an administr
 
 ### Uninstall procedure
 
-1. Back up the SQLite database and record the reviewed plan/audit history required by local policy.
-2. Stop the daemon using the host's approved service procedure so no new control requests race the teardown.
-3. If `firewall status` confirms the exact owned structural signature and the plan is still explicitly authorized, run `nginx-guard firewall emergency-disable --yes` through the approved direct-control UID. If inspection reports drift, conflict, or unknown ownership, stop and investigate; do not force removal.
-4. Remove service/config/state artifacts only through the deployment's approved package or configuration-management process.
+1. While the daemon is healthy, explicitly return the effective mode to observe: `nginx-guard policy mode set observe --socket /run/nginx-guard/daemon.sock`. Confirm the audit record and status show `observe` before teardown.
+2. Back up the SQLite database and record the reviewed plan/audit history required by local policy.
+3. Stop the daemon using the host's approved service procedure so no new control requests race the teardown.
+4. If `firewall status` confirms the exact owned structural signature and the plan is still explicitly authorized, run `nginx-guard firewall emergency-disable --yes` through the approved direct-control UID. If inspection reports drift, conflict, or unknown ownership, stop and investigate; do not force removal.
+5. Remove service/config/state artifacts only through the deployment's approved package or configuration-management process.
 
 The tool has no global flush or force-delete path. An absent, conflicting, or drifted table is intentionally not removed by the procedure.
+
+If the daemon is unavailable while automatic enforcement is active, do not modify the host firewall manually. Stop the service through the approved deployment procedure, preserve the database and audit history, inspect the owned table in an isolated/reviewed recovery process, and use the verified-owned emergency-disable command only after the exact plan authorization and structural ownership checks succeed.
 
 ## M3/M4 firewall safety
 
@@ -122,11 +130,11 @@ The tool has no global flush or force-delete path. An absent, conflicting, or dr
 - The adapter batches typed IPv4/IPv6 element additions/removals, verifies kernel state after each batch, and has no raw nftables text, shell, broad flush, replacement, or unrelated-resource mutation path.
 - The plan remains review-required when no enabled source has `topology: direct`; `proxied` and `observe_only` sources are never eligible for host input-hook enforcement.
 
-## M2 detection behavior
+### M5 automatic mitigation behavior
 
 - The live parser feeds bounded rolling windows keyed by normalized client IP. Host scope combines configured sources and vhosts; a per-vhost override isolates its own vhost key.
 - Policies support weighted request-rate, 401/403/404/429 status-ratio, path-diversity, method-burst, and Nginx connection-request-burst signals. Every active signal reports its observed value, threshold, window, weight, stable code, and explanation.
-- The evaluator returns `allow`, `observe`, or `recommend_block`. `recommend_block` remains informational only: it never invokes automatic mitigation.
+- The evaluator returns `allow`, `observe`, or `recommend_block`. In `observe` and `manual`, `recommend_block` remains informational. In `enforce`, eligible direct-source recommendations enter a bounded automatic queue and typed batch mutator; protected, allowlisted, proxied, peer-mismatched, duplicate, cooldown, capacity, drifted, and degraded decisions are skipped with durable reasons.
 - Recent decisions remain in a fixed-capacity in-memory ring buffer for low-latency inspection. M4 also persists bounded decision explanations asynchronously with an immutable policy snapshot; raw log lines and sensitive fields remain excluded.
 - `GET /v1/policy` and `GET /v1/decisions` are daemon-only Unix-socket API routes. Decisions support bounded source, client IP, vhost, and action filtering.
 - `configs/web-abuse-default.example.yaml` is a complete M2 policy example. The default configuration names its intended installed location; until that file exists, the daemon uses the equivalent conservative built-in observe-only policy.
@@ -142,10 +150,10 @@ The tool has no global flush or force-delete path. An absent, conflicting, or dr
 
 ## Security posture
 
-- Fresh configuration defaults to `observe` mode.
-- The daemon starts only in `observe` mode during this milestone.
+- Fresh SQLite state defaults to `observe` mode. YAML cannot implicitly enable persisted enforcement on a fresh install or restart.
+- `manual` permits operator-controlled mitigation but never automatic mutation. `enforce` requires an explicit administrator transition and remains degraded when safety gates are not satisfied.
 - Only `internal/firewall/nftables` imports the pinned `github.com/google/nftables` library. CLI and WebUI remain Unix-socket/API clients and do not access netlink.
-- Only explicit M4 administrator/operator routes can provision an absent reviewed foundation, authorize the exact plan, add/remove typed temporary host elements, or emergency-disable the verified owned table. Automatic policy enforcement remains disabled.
+- Explicit administrator/operator routes provision reviewed foundations and manage manual blocks; only administrators can transition operating mode. Automatic enforcement uses the same daemon-owned typed mutator and cannot bypass ownership, plan authorization, protection, or confirmation checks.
 - The production adapter does not shell out to `nft`; the executable is used only by the fixed-argument, disposable-network-namespace integration test.
 - SQLite is opened only by `nginx-guardd`; CLI and WebUI are transport clients.
 - SQLite stores policy snapshots, bounded decisions, bans, allowlists, audit records, users, hash-only session/CSRF values, and plan authorizations through versioned migrations.

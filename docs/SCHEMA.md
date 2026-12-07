@@ -33,7 +33,7 @@ The rolling counters used by detection live in memory. Do not persist every requ
 
 ### Foundation implementation status
 
-Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. `nginx-guardd` is the only current binary that opens SQLite. It creates the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally.
+Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. M5 adds forward-only migration `0003_automatic_control`, which creates durable `operating_mode` and `reconciliation_state` records and extends decision records with mode, eligibility, enforcement reason, and duration metadata. Fresh `operating_mode` state is explicitly inserted as `observe`. `nginx-guardd` is the only current binary that opens SQLite. It creates the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally.
 
 M4 implements repositories for policy snapshots, decision events, bans, audit records, users, browser sessions, allowlists, and typed-plan authorization. Policy snapshots and bounded decision explanations are persisted asynchronously; the live in-memory decision buffer remains bounded. Ban creation records `pending`, then becomes `active` only after confirmed kernel state; failed/revoked/expired records are preserved. Raw access-log lines are transient parser input and are never inserted into SQLite. Retention cleanup beyond expiry state remains later hardening work.
 
@@ -69,9 +69,13 @@ erDiagram
     DECISION_EVENTS {
         text id PK
         integer occurred_at_ms
+        text mode
         text source_ip
         text action
         text reason_code
+        text eligibility_result
+        text enforcement_reason
+        integer duration_ms
     }
     AUDIT_LOG {
         text id PK
@@ -287,6 +291,36 @@ CREATE TABLE firewall_authorizations (
 );
 ```
 
+### M5 forward migration additions
+
+Migration `0003_automatic_control` is append-only. It inserts a durable `observe` mode for fresh state, extends decisions with automatic eligibility/enforcement metadata, and initializes reconciliation state as `unknown`:
+
+```sql
+CREATE TABLE operating_mode (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mode TEXT NOT NULL CHECK (mode IN ('observe', 'manual', 'enforce')),
+    changed_at_ms INTEGER NOT NULL,
+    changed_by TEXT NOT NULL
+);
+
+INSERT INTO operating_mode(id, mode, changed_at_ms, changed_by)
+VALUES (1, 'observe', 0, 'system:fresh_install');
+
+ALTER TABLE decision_events ADD COLUMN mode TEXT NOT NULL DEFAULT 'observe';
+ALTER TABLE decision_events ADD COLUMN eligibility_result TEXT NOT NULL DEFAULT 'not_evaluated';
+ALTER TABLE decision_events ADD COLUMN enforcement_reason TEXT;
+ALTER TABLE decision_events ADD COLUMN duration_ms INTEGER;
+
+CREATE TABLE reconciliation_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    checked_at_ms INTEGER NOT NULL
+);
+```
+
+The implementation applies stricter checks to the new mode and eligibility values. `reconciliation_state` is durable schema preparation; complete drift persistence remains an open M5 task.
+
 ### DDL notes
 
 - The partial unique index prevents two simultaneously pending / active entries for the same family and CIDR. If a block is re-applied after expiration, create a new history row.
@@ -482,11 +516,11 @@ A firewall write must not be reported as successful until the backend returns su
 
 ### Decision event
 
-Possible actions: `allow`, `observe`, `recommend_block`, `block`, `error`.
+- Possible actions: `allow`, `observe`, `recommend_block`, `block`, `error`.
 
 A decision is an explanation record, not a packet log. Store only enough data to reproduce the policy outcome and support the operator's investigation.
 
-During M2, `allow`, `observe`, and `recommend_block` are process-local records only. `recommend_block` means weighted signals reached the configured recommendation threshold; it neither creates a ban nor attempts a firewall update. M4 will implement durable `decision_events` through a repository and M5 will add the separately gated automatic-mitigation behavior.
+In `observe` and `manual`, `recommend_block` is informational and does not create a ban. In `enforce`, eligible direct-source recommendations enter a bounded queue and may create a temporary automatic ban only after topology, client/peer, protection, allowlist, duration, cooldown, duplicate, capacity, ownership, authorization, and confirmed-kernel checks. The durable decision row records eligibility and enforcement result; skipped or failed decisions never become active blocks.
 
 ## 9. Retention and privacy
 

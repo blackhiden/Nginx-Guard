@@ -2,7 +2,7 @@ package app
 
 import "time"
 
-// Block is the transport-safe manual mitigation record returned to adapters.
+// Block is the transport-safe mitigation record returned to adapters.
 type Block struct {
 	ID         string     `json:"id"`
 	Family     int        `json:"family"`
@@ -19,9 +19,10 @@ type Block struct {
 	SyncError  string     `json:"sync_error,omitempty"`
 }
 
-// BlockFilter constrains durable manual block history.
+// BlockFilter constrains durable block history.
 type BlockFilter struct {
 	States []string
+	Origin string
 	Limit  int
 }
 
@@ -54,6 +55,38 @@ type Status struct {
 	Health      Health            `json:"health"`
 	Queue       QueueStatus       `json:"queue"`
 	Enforcement EnforcementStatus `json:"enforcement"`
+}
+
+// ModePreview reports the server-side checks required before an enforce transition.
+type ModePreview struct {
+	CurrentMode           string `json:"current_mode"`
+	RequestedMode         string `json:"requested_mode"`
+	EligibleDirectSources int    `json:"eligible_direct_sources"`
+	FirewallReady         bool   `json:"firewall_ready"`
+	PlanAuthorized        bool   `json:"plan_authorized"`
+	Safe                  bool   `json:"safe"`
+	Reason                string `json:"reason"`
+}
+
+// AuditRecord is a transport-safe immutable audit entry.
+type AuditRecord struct {
+	ID          string    `json:"id"`
+	OccurredAt  time.Time `json:"occurred_at"`
+	Actor       string    `json:"actor"`
+	ActorUID    *int      `json:"actor_uid,omitempty"`
+	ActorUserID string    `json:"actor_user_id,omitempty"`
+	Operation   string    `json:"operation"`
+	TargetType  string    `json:"target_type"`
+	TargetID    string    `json:"target_id,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	RequestID   string    `json:"request_id,omitempty"`
+}
+
+// AuditFilter constrains bounded audit history.
+type AuditFilter struct {
+	Operation  string
+	TargetType string
+	Limit      int
 }
 
 // Health reports daemon readiness and component-level health.
@@ -116,7 +149,7 @@ type DecisionFilter struct {
 	Limit    int
 }
 
-// PolicyStatus describes the active bounded observe-only policy runtime.
+// PolicyStatus describes the active bounded policy runtime.
 type PolicyStatus struct {
 	ID               string `json:"id"`
 	Version          int    `json:"version"`
@@ -132,6 +165,7 @@ type PolicyStatus struct {
 
 // DecisionSummary is a privacy-preserving, transport-safe policy outcome.
 type DecisionSummary struct {
+	ID            string          `json:"id,omitempty"`
 	OccurredAt    time.Time       `json:"occurred_at"`
 	PolicyID      string          `json:"policy_id"`
 	PolicyVersion int             `json:"policy_version"`

@@ -164,6 +164,47 @@ func TestServiceAllowsCanonicalPrefixExemptionsButNeverCreatesABlockOnRemoval(t 
 	}
 }
 
+func TestServiceAppliesAutomaticBatchOnlyForEligibleDirectSources(t *testing.T) {
+	t.Parallel()
+
+	bans := &memoryBanStore{}
+	mutator := &recordingMutator{}
+	service := newTestService(t, bans, &memoryAllowStore{}, &memoryAuthorizationStore{}, mutator)
+	if _, err := service.AuthorizePlan(context.Background(), testActor, "authorize"); err != nil {
+		t.Fatal(err)
+	}
+	results := service.ApplyAutomaticBatch(context.Background(), []AutomaticRequest{
+		{DecisionID: "eligible", Target: "203.0.113.8", Duration: time.Minute, Reason: "two independent signals", SourceID: "nginx-main", PolicyVersionID: "policy-1", Actor: Actor{ID: "daemon"}, SourceEligible: true, PeerMatchesClient: true, MultipleSignals: true},
+		{DecisionID: "proxied", Target: "203.0.113.9", Duration: time.Minute, Reason: "proxy recommendation", SourceID: "nginx-proxy", Actor: Actor{ID: "daemon"}, SourceEligible: false, PeerMatchesClient: false, MultipleSignals: true},
+	})
+	if len(results) != 2 {
+		t.Fatalf("automatic results = %#v", results)
+	}
+	if !results[0].Applied || results[0].Ban.State != store.BanStateActive {
+		t.Fatalf("eligible result = %#v, want active confirmed block", results[0])
+	}
+	if !errors.Is(results[1].Err, ErrAutomaticIneligible) || results[1].Eligibility != "ineligible" {
+		t.Fatalf("ineligible result = %#v", results[1])
+	}
+	if len(mutator.changes) != 1 || len(mutator.changes[0].Elements) != 1 {
+		t.Fatalf("automatic firewall changes = %#v, want one batched eligible element", mutator.changes)
+	}
+}
+
+func TestAutomaticDurationEscalationStopsAtConfiguredCeiling(t *testing.T) {
+	t.Parallel()
+
+	if got := automaticDuration(time.Minute, 10*time.Minute, 0); got != time.Minute {
+		t.Fatalf("first automatic duration = %s", got)
+	}
+	if got := automaticDuration(time.Minute, 10*time.Minute, 2); got != 4*time.Minute {
+		t.Fatalf("escalated automatic duration = %s, want 4m", got)
+	}
+	if got := automaticDuration(time.Minute, 10*time.Minute, 8); got != 10*time.Minute {
+		t.Fatalf("capped automatic duration = %s, want 10m", got)
+	}
+}
+
 var testActor = Actor{ID: "local:1000"}
 
 func validAddRequest(target string) AddRequest {

@@ -265,6 +265,48 @@ func TestMutationRoutesValidateJSONAndBrowserAuthorization(t *testing.T) {
 	}
 }
 
+func TestModeAndAuditRoutesRequireAdminForMutationAndExposeBoundedReadData(t *testing.T) {
+	t.Parallel()
+
+	service := &mutationStubService{}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	preview := httptest.NewRequest(http.MethodGet, modePath+"?mode=manual", nil).WithContext(browserContext)
+	preview.Header.Set(SessionHeader, "operator")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, preview)
+	if response.Code != http.StatusOK {
+		t.Fatalf("mode preview status = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	change := httptest.NewRequest(http.MethodPost, modePath, strings.NewReader(`{"mode":"enforce"}`)).WithContext(browserContext)
+	change.Header.Set("Content-Type", "application/json")
+	change.Header.Set(SessionHeader, "operator")
+	change.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, change)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	adminChange := httptest.NewRequest(http.MethodPost, modePath, strings.NewReader(`{"mode":"manual"}`)).WithContext(browserContext)
+	adminChange.Header.Set("Content-Type", "application/json")
+	adminChange.Header.Set(SessionHeader, "admin")
+	adminChange.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, adminChange)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin mode transition status = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	audit := httptest.NewRequest(http.MethodGet, auditPath+"?limit=1", nil).WithContext(browserContext)
+	audit.Header.Set(SessionHeader, "operator")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, audit)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "policy.mode.change") {
+		t.Fatalf("audit response = %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestPeerAuthorizationExtractsLinuxUnixCredentials(t *testing.T) {
 	t.Parallel()
 
@@ -318,6 +360,8 @@ func (service mutationStubService) BrowserPrincipal(_ context.Context, token str
 	switch token {
 	case "operator":
 		return auth.Principal{UserID: "operator", Role: "operator", SessionID: "session"}, nil
+	case "admin":
+		return auth.Principal{UserID: "admin", Role: "admin", SessionID: "admin-session"}, nil
 	case "viewer":
 		return auth.Principal{UserID: "viewer", Role: "viewer", SessionID: "viewer-session"}, nil
 	default:
@@ -380,6 +424,16 @@ func (service mutationStubService) FirewallStatus(context.Context) firewall.Stat
 }
 func (service mutationStubService) FirewallPlan(context.Context) firewall.PlanResult {
 	return firewall.PlanResult{}
+}
+
+func (service mutationStubService) ModePreview(context.Context, string) (app.ModePreview, error) {
+	return app.ModePreview{CurrentMode: "observe", RequestedMode: "manual", Safe: true, Reason: "test"}, nil
+}
+func (service mutationStubService) Audit(context.Context, app.AuditFilter) ([]app.AuditRecord, error) {
+	return []app.AuditRecord{{Operation: "policy.mode.change", TargetType: "operating_mode"}}, nil
+}
+func (service *mutationStubService) SetMode(context.Context, string, mitigation.Actor, string) (app.ModePreview, error) {
+	return app.ModePreview{CurrentMode: "manual", RequestedMode: "manual", Safe: true, Reason: "test"}, nil
 }
 
 func assertErrorCode(t *testing.T, response *http.Response, status int, code string) {

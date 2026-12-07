@@ -7,6 +7,8 @@ import type {
   DecisionsResponse,
   EventsResponse,
   LoginResponse,
+  AuditResponse,
+  ModePreviewResponse,
   PolicyResponse,
   SessionResponse,
   SourcesResponse,
@@ -104,6 +106,13 @@ export const api = {
     get<EventsResponse>("/api/v1/events", signal),
   policy: (signal?: AbortSignal) =>
     get<PolicyResponse>("/api/v1/policy", signal),
+  modePreview: (mode: "observe" | "manual" | "enforce", signal?: AbortSignal) =>
+    get<ModePreviewResponse>(
+      `/api/v1/policy/mode?mode=${encodeURIComponent(mode)}`,
+      signal,
+    ),
+  setMode: (mode: "observe" | "manual" | "enforce") =>
+    request<ModePreviewResponse>("POST", "/api/v1/policy/mode", { mode }),
   decisions: (signal?: AbortSignal) =>
     get<DecisionsResponse>("/api/v1/decisions", signal),
   diagnostics: (signal?: AbortSignal) =>
@@ -132,4 +141,5 @@ export const api = {
     request<AllowResponse>("POST", "/api/v1/allows", { target, reason }),
   removeAllow: (target: string, reason: string) =>
     request<void>("DELETE", "/api/v1/allows", { target, reason }),
+  audit: (signal?: AbortSignal) => get<AuditResponse>("/api/v1/audit", signal),
 };

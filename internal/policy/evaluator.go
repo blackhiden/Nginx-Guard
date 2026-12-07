@@ -12,6 +12,8 @@ import (
 
 // Decision contains an explainable observe-only policy outcome.
 type Decision struct {
+	ID            string          `json:"id,omitempty"`
+	Mode          string          `json:"mode,omitempty"`
 	OccurredAt    time.Time       `json:"occurred_at"`
 	PolicyID      string          `json:"policy_id"`
 	PolicyVersion int             `json:"policy_version"`

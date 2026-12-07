@@ -60,6 +60,7 @@ const (
 	PermissionManageAllowlists  Permission = "manage_allowlists"
 	PermissionManageUsers       Permission = "manage_users"
 	PermissionAuthorizeFirewall Permission = "authorize_firewall"
+	PermissionManageMode        Permission = "manage_mode"
 )
 
 // Principal is a verified user and optional session identity suitable for downstream authorization/audit.
@@ -82,14 +83,14 @@ type SessionCredentials struct {
 type Service struct {
 	users    store.UserRepository
 	sessions store.SessionRepository
-	audit    store.AuditRepository
+	audit    store.AuditWriter
 	now      func() time.Time
 	newID    func() (string, error)
 	newToken func() (string, error)
 }
 
 // NewService validates daemon-owned authentication dependencies.
-func NewService(users store.UserRepository, sessions store.SessionRepository, audit store.AuditRepository) (*Service, error) {
+func NewService(users store.UserRepository, sessions store.SessionRepository, audit store.AuditWriter) (*Service, error) {
 	if users == nil || sessions == nil || audit == nil {
 		return nil, errors.New("authentication repositories are required")
 	}
@@ -319,7 +320,7 @@ func Authorize(principal Principal, permission Permission) error {
 		if principal.Role == store.RoleAdmin || principal.Role == store.RoleOperator {
 			return nil
 		}
-	case PermissionManageUsers, PermissionAuthorizeFirewall:
+	case PermissionManageUsers, PermissionAuthorizeFirewall, PermissionManageMode:
 		if principal.Role == store.RoleAdmin {
 			return nil
 		}

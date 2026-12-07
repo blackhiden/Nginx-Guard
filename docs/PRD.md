@@ -43,6 +43,7 @@ The product should make safe observation useful before automatic enforcement is 
 - Support IPv4 and IPv6 consistently.
 - Apply temporary IP/CIDR blocks through application-owned nftables sets.
 - Provide `observe`, `manual`, and explicitly opted-in `enforce` modes.
+- Keep the effective operating mode durable and default fresh installations to `observe`; configuration alone must not silently promote enforcement.
 - Provide a CLI and authenticated WebUI in v1.
 - Preserve operator trust through dry-run, allowlists, protected networks, audit records, and safe recovery.
 - Keep raw request data collection and durable storage minimal by default.
@@ -118,6 +119,7 @@ The initial product is intended for one Linux host managed by one local administ
 - Support protected networks, trusted proxy ranges, and allowlists.
 - Maintain separate IPv4 and IPv6 nftables sets with element timeouts.
 - Provide firewall status, plan, dry-run, reconciliation, and safe emergency-disable workflows.
+- Provide bounded automatic decision queueing, eligibility explanations, expiry cleanup, and durable enforcement outcomes.
 - Never flush the full ruleset or alter unrelated tables / chains / sets.
 
 **CLI**

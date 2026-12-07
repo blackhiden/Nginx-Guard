@@ -18,6 +18,7 @@ import (
 
 const (
 	ReasonManualOperatorRequest = "manual_operator_request"
+	ReasonAutomaticPolicy       = "automatic_policy"
 	maxReasonLength             = 512
 )
 
@@ -44,6 +45,10 @@ var (
 	ErrPlanNotAuthorized = errors.New("the current firewall plan has not been explicitly authorized for mutation")
 	// ErrInvalidReason indicates missing, oversized, or unsafe operator explanation text.
 	ErrInvalidReason = errors.New("reason is invalid")
+	// ErrAutomaticIneligible indicates a decision that cannot be safely enforced.
+	ErrAutomaticIneligible = errors.New("automatic decision is not eligible for enforcement")
+	// ErrAutomaticCooldown indicates a recent automatic action for the same address.
+	ErrAutomaticCooldown = errors.New("automatic enforcement cooldown is active")
 )
 
 // Config defines safety constraints for manual mitigation.
@@ -54,6 +59,7 @@ type Config struct {
 	ProtectedPrefixes    []netip.Prefix
 	TrustedProxyPrefixes []netip.Prefix
 	EnabledDirectSources int
+	Cooldown             time.Duration
 }
 
 // Actor identifies an authenticated local peer or browser account without recording credentials.
@@ -86,6 +92,31 @@ type AllowRequest struct {
 	Reason    string
 	Actor     Actor
 	RequestID string
+}
+
+// AutomaticRequest carries one server-side policy recommendation to the mitigation boundary.
+type AutomaticRequest struct {
+	DecisionID        string
+	Target            string
+	Duration          time.Duration
+	Reason            string
+	SourceID          string
+	VHostScope        string
+	PolicyVersionID   string
+	Actor             Actor
+	RequestID         string
+	SourceEligible    bool
+	PeerMatchesClient bool
+	MultipleSignals   bool
+}
+
+// AutomaticResult reports an automatic decision's durable enforcement outcome.
+type AutomaticResult struct {
+	DecisionID  string
+	Ban         store.Ban
+	Eligibility string
+	Applied     bool
+	Err         error
 }
 
 // Service applies all manual-mitigation validation before persistence or firewall operations.
@@ -218,6 +249,219 @@ func (service *Service) Add(ctx context.Context, request AddRequest) (store.Ban,
 	ban.State = store.BanStateActive
 	ban.AppliedAt = activatedAt
 	return ban, nil
+}
+
+// ApplyAutomaticBatch validates and applies a bounded batch of automatic blocks in one firewall mutation.
+func (service *Service) ApplyAutomaticBatch(ctx context.Context, requests []AutomaticRequest) []AutomaticResult {
+	results := make([]AutomaticResult, len(requests))
+	if len(requests) == 0 {
+		return results
+	}
+	maximumBatch := service.planMaximumElements()
+	if err := service.requirePlanAuthorization(ctx); err != nil {
+		for index := range results {
+			results[index] = AutomaticResult{DecisionID: requests[index].DecisionID, Eligibility: "degraded", Err: err}
+		}
+		return results
+	}
+	allows, err := service.allows.List(ctx)
+	if err != nil {
+		for index := range results {
+			results[index] = AutomaticResult{DecisionID: requests[index].DecisionID, Eligibility: "degraded", Err: err}
+		}
+		return results
+	}
+	now := service.now().UTC()
+	pending := make([]pendingAutomatic, 0, len(requests))
+	for index, request := range requests {
+		result := AutomaticResult{DecisionID: request.DecisionID, Eligibility: "eligible"}
+		prefix, validationErr := parseHostPrefix(request.Target)
+		if validationErr != nil {
+			result.Eligibility = "ineligible"
+			result.Err = validationErr
+			results[index] = result
+			continue
+		}
+		if !request.SourceEligible || !request.PeerMatchesClient || !request.MultipleSignals || service.configuration.EnabledDirectSources == 0 {
+			result.Eligibility = "ineligible"
+			result.Err = ErrAutomaticIneligible
+			results[index] = result
+			continue
+		}
+		if request.Duration < service.configuration.MinimumDuration || request.Duration > service.configuration.MaximumDuration {
+			result.Eligibility = "ineligible"
+			result.Err = ErrDurationOutOfBounds
+			results[index] = result
+			continue
+		}
+		if service.isProtected(prefix.Addr()) {
+			result.Eligibility = "protected"
+			result.Err = ErrProtectedTarget
+			results[index] = result
+			continue
+		}
+		if containsAllowEntry(allows, prefix.Addr()) {
+			result.Eligibility = "allowlisted"
+			result.Err = ErrAllowlistedTarget
+			results[index] = result
+			continue
+		}
+		if _, findErr := service.bans.FindCurrent(ctx, familyFor(prefix.Addr()), prefix.String()); findErr == nil {
+			result.Eligibility = "duplicate"
+			result.Err = ErrDuplicateBlock
+			results[index] = result
+			continue
+		} else if !errors.Is(findErr, store.ErrNotFound) {
+			result.Eligibility = "degraded"
+			result.Err = findErr
+			results[index] = result
+			continue
+		}
+		history, listErr := service.bans.List(ctx, store.BanFilter{Origin: store.BanOriginAutomatic, Target: prefix.String(), Limit: 500})
+		if listErr != nil {
+			result.Eligibility = "degraded"
+			result.Err = listErr
+			results[index] = result
+			continue
+		}
+		if service.configuration.Cooldown > 0 {
+			for _, previous := range history {
+				if now.Sub(previous.CreatedAt) < service.configuration.Cooldown {
+					result.Eligibility = "cooldown"
+					result.Err = ErrAutomaticCooldown
+					break
+				}
+			}
+			if result.Err != nil {
+				results[index] = result
+				continue
+			}
+		}
+		id, idErr := service.newID()
+		if idErr != nil {
+			result.Eligibility = "degraded"
+			result.Err = idErr
+			results[index] = result
+			continue
+		}
+		reason, reasonErr := validateReason(request.Reason)
+		if reasonErr != nil {
+			result.Eligibility = "ineligible"
+			result.Err = reasonErr
+			results[index] = result
+			continue
+		}
+		duration := automaticDuration(request.Duration, service.configuration.MaximumDuration, len(history))
+		ban := store.Ban{ID: id, Family: familyFor(prefix.Addr()), CIDR: prefix.String(), State: store.BanStatePending, Origin: store.BanOriginAutomatic, ReasonCode: ReasonAutomaticPolicy, ReasonText: reason, SourceID: request.SourceID, VHostScope: request.VHostScope, PolicyVersionID: request.PolicyVersionID, CreatedBy: request.Actor.ID, CreatedAt: now, ExpiresAt: now.Add(duration), UpdatedAt: now}
+		pending = append(pending, pendingAutomatic{index: index, request: request, ban: ban, address: prefix.Addr()})
+	}
+	if len(pending) == 0 {
+		return results
+	}
+	if len(pending) > maximumBatch {
+		for _, item := range pending[maximumBatch:] {
+			results[item.index] = AutomaticResult{DecisionID: item.request.DecisionID, Eligibility: "capacity", Err: ErrBlockCapacity}
+		}
+		pending = pending[:maximumBatch]
+	}
+	for _, item := range pending {
+		audit, auditErr := service.audit(item.request.Actor, now, "block.create.pending", "ban", item.ban.ID, item.ban.ReasonText, "", item.ban, item.request.RequestID)
+		if auditErr != nil {
+			results[item.index] = AutomaticResult{DecisionID: item.request.DecisionID, Eligibility: "degraded", Err: auditErr}
+			continue
+		}
+		if createErr := service.bans.CreatePendingWithinLimit(ctx, item.ban, service.configuration.MaximumActiveBans, audit); createErr != nil {
+			if errors.Is(createErr, store.ErrCapacity) {
+				createErr = ErrBlockCapacity
+				results[item.index].Eligibility = "capacity"
+			} else if errors.Is(createErr, store.ErrConflict) {
+				createErr = ErrDuplicateBlock
+				results[item.index].Eligibility = "duplicate"
+			}
+			results[item.index] = AutomaticResult{DecisionID: item.request.DecisionID, Eligibility: "capacity", Err: createErr}
+			continue
+		}
+		results[item.index] = AutomaticResult{DecisionID: item.request.DecisionID, Ban: item.ban, Eligibility: "eligible"}
+	}
+	active := make([]pendingAutomatic, 0, len(pending))
+	for _, item := range pending {
+		if results[item.index].Ban.ID == item.ban.ID {
+			active = append(active, item)
+		}
+	}
+	if len(active) == 0 {
+		return results
+	}
+	elements := make([]firewall.Element, 0, len(active))
+	for _, item := range active {
+		elements = append(elements, firewall.Element{Address: item.address, ExpiresAt: item.ban.ExpiresAt})
+	}
+	mutationErr := service.mutator.Mutate(ctx, service.plan, firewall.Change{Operation: firewall.MutationAdd, Elements: elements})
+	for _, item := range active {
+		if mutationErr != nil {
+			failure := stableFailure(mutationErr)
+			at := service.now().UTC()
+			audit, auditErr := service.audit(item.request.Actor, at, "block.create.failed", "ban", item.ban.ID, failure, item.ban, store.Ban{ID: item.ban.ID, State: store.BanStateFailed, NFTSyncError: failure}, item.request.RequestID)
+			if auditErr == nil {
+				_ = service.bans.MarkFailed(ctx, item.ban.ID, failure, at, audit)
+			}
+			results[item.index].Ban.State = store.BanStateFailed
+			results[item.index].Ban.NFTSyncError = failure
+			results[item.index].Err = mutationErr
+			continue
+		}
+		at := service.now().UTC()
+		audit, auditErr := service.audit(item.request.Actor, at, "block.create.active", "ban", item.ban.ID, item.ban.ReasonText, item.ban, store.Ban{ID: item.ban.ID, State: store.BanStateActive, ExpiresAt: item.ban.ExpiresAt, AppliedAt: at}, item.request.RequestID)
+		if auditErr != nil {
+			results[item.index].Err = auditErr
+			continue
+		}
+		if markErr := service.bans.MarkActive(ctx, item.ban.ID, at, audit); markErr != nil {
+			results[item.index].Err = markErr
+			continue
+		}
+		results[item.index].Ban.State = store.BanStateActive
+		results[item.index].Ban.AppliedAt = at
+		results[item.index].Applied = true
+	}
+	return results
+}
+
+func automaticDuration(base, maximum time.Duration, priorCount int) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	duration := base
+	for index := 0; index < priorCount && duration < maximum; index++ {
+		if duration > maximum/2 {
+			return maximum
+		}
+		duration *= 2
+	}
+	if duration > maximum {
+		return maximum
+	}
+	return duration
+}
+
+type pendingAutomatic struct {
+	index   int
+	request AutomaticRequest
+	ban     store.Ban
+	address netip.Addr
+}
+
+func (service *Service) planMaximumElements() int {
+	maximum := 0
+	for _, set := range service.plan.Sets {
+		if maximum == 0 || set.MaximumElements < maximum {
+			maximum = set.MaximumElements
+		}
+	}
+	if maximum <= 0 {
+		return 1
+	}
+	return maximum
 }
 
 // Remove confirms kernel removal before recording an active block as revoked.

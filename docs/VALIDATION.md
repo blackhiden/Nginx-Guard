@@ -80,6 +80,12 @@ The test passed. It is evidence for the pinned `github.com/google/nftables v0.3.
 
 Focused Go and frontend tests validate the forward-only `0001` to `0002` SQLite upgrade, foreign keys and transactional audit persistence, Argon2id hashes, hash-only session/CSRF persistence, account disable/password-reset revocation, RBAC, Unix `SO_PEERCRED` policy, malformed/oversized typed mutation requests, browser origin/cookie/CSRF/login-rate-limit forwarding, protected/allowlisted/direct-source validation, pending/active/failed/revoked/expired transitions, and SQLite-backed restart recovery through the typed mutator interface. The restart test reopens the same SQLite state, re-applies an unexpired desired block idempotently, and expires elapsed state without a mutation. These tests use SQLite temp databases and in-memory adapters except for the separate private network-namespace nftables test above.
 
+## M5 automatic-mitigation slice validation
+
+The current M5 implementation adds forward-only migration `0003_automatic_control` and focused tests for fresh/upgrade mode state, durable mode changes and audit records, administrator-only control routes, bounded automatic eligibility, direct client/peer mapping, protected and allowlisted rejection, multiple-signal requirements, cooldown and capacity rejection, duration escalation ceilings, typed automatic batch mutation, decision enforcement metadata, expiry/recovery scheduling, and authenticated WebUI mode/audit presentation. The existing private network-namespace test remains the only destructive nftables test and continues to validate that the production typed mutator preserves unrelated resources.
+
+M5 is not complete yet. Simulation/plan output, complete durable reconciliation and drift reporting, automatic rollback/emergency-unban workflow, and the remaining complete dashboard/explorer workflow tests are still open. No host firewall, Nginx configuration, or system service was modified during this implementation.
+
 ## M2 performance baseline
 
 The following benchmarks ran on the development host above with Go's standard benchmark harness:

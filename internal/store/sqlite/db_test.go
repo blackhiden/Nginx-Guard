@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/nginx-guard/nginx-guard/internal/store"
 )
 
 func TestOpenAppliesMigrationsAndEnablesForeignKeys(t *testing.T) {
@@ -114,6 +116,19 @@ func TestOpenUpgradesFoundationDatabaseToManualControlPlane(t *testing.T) {
 		if err := upgraded.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
 			t.Fatalf("upgraded database is missing %q: %v", table, err)
 		}
+	}
+	for _, table := range []string{"operating_mode", "reconciliation_state"} {
+		var name string
+		if err := upgraded.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
+			t.Fatalf("upgraded database is missing %q: %v", table, err)
+		}
+	}
+	var mode string
+	if err := upgraded.QueryRow("SELECT mode FROM operating_mode WHERE id = 1").Scan(&mode); err != nil {
+		t.Fatalf("read fresh effective mode: %v", err)
+	}
+	if mode != store.ModeObserve {
+		t.Fatalf("fresh effective mode = %q, want observe", mode)
 	}
 	var count int
 	if err := upgraded.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {

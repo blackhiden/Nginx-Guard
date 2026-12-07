@@ -51,7 +51,7 @@ The product is designed for near-real-time mitigation. It does not inspect packe
 | `manual` | Yes | Yes | Yes | No |
 | `enforce` | Yes | Yes | Yes | Yes, only for enabled policy rules |
 
-Fresh installs must default to `observe`. Changing to `enforce` must require an explicit CLI command and be recorded in the audit log.
+Fresh installs and fresh SQLite databases must default to durable `observe`. The daemon restores the effective mode from SQLite; YAML mode is advisory for startup and cannot implicitly enable `enforce`. Changing to `manual` or `enforce` requires an explicit administrator-authorized CLI or WebUI action and is recorded in the audit log. `enforce` preview must report direct-source eligibility, ownership, and exact-plan authorization before a transition is accepted.
 
 ## 6. Functional requirements
 
@@ -164,6 +164,10 @@ The CLI retains the M1–M3 inspection and offline commands and adds Unix-socket
 
 The Unix socket retains all M3 bounded read routes and adds typed routes for users, sessions, firewall provisioning/authorization/emergency disable, blocks, and allowlists. Socket paths must be absolute, are created with mode `0660`, and stale paths are removed only when verified as Unix sockets. `SO_PEERCRED` is required for M4 mutations: `runtime.control_uids` allows direct local control, and distinct `runtime.web_uids` identifies the unprivileged WebUI forwarder. Browser-forwarded operations additionally require a validated daemon-side session, CSRF token, and role. Requests are JSON/content-type/size constrained and return stable non-sensitive error payloads. The API never accepts raw nftables syntax, shell fragments, arbitrary routes, or database data structures.
 
+#### M5 status
+
+The Unix socket adds `/v1/policy/mode` for server-side mode preview and administrator-only transitions and `/v1/audit` for bounded immutable audit inspection. Automatic recommendations are submitted to a bounded daemon queue and typed firewall batch mutator only in durable `enforce` mode. The daemon records eligibility, duration, ban linkage, and confirmed firewall result in durable decision state. The unprivileged WebUI forwards these fixed routes through the same authenticated bridge.
+
 #### M3 firewall foundation status
 
 `nftables.enabled` enables a daemon-owned, read-only netlink adapter. It builds a typed plan constrained to the `inet nginx_guard` table, a configured chain, exactly two distinct timeout sets (one `ipv4` and one `ipv6`), and exactly two fixed rules. Each fixed rule first guards the network family, then loads the matching source address, looks it up only in the matching family set, and drops a match. Plan validation restricts the managed-base-chain hook to `input`, bounds its priority to `-1000..1000`, requires positive timeout and element caps, and rejects a table name other than `nginx_guard`. `manual_jump` creates a regular chain plan with no hook or priority, leaving the external jump solely to the operator.
@@ -203,7 +207,7 @@ The Unix socket retains all M3 bounded read routes and adds typed routes for use
 
 M2 policy files are one strict YAML document. The top-level document contains `id`, positive `version`, `limits.max_tracked_keys`, `limits.max_events_per_key`, `limits.max_paths`, default `rules`, and optional lower-case `vhosts` overrides. Each rule declares a `host` or `vhost` scope, a window between one second and one hour, one or more supported signals, and `observe_score`, `recommendation_score`, and `require_multiple_signals` decision settings. Count signal thresholds and weights are positive; status-ratio thresholds are greater than zero and no more than one; only 401, 403, 404, and 429 ratio signals are accepted. Existing policy files with unknown YAML fields or invalid bounds are rejected before daemon start.
 
-M2 decision actions are `allow`, `observe`, and `recommend_block`. `recommend_block` is informational and has no enforcement effect. Each decision includes policy ID/version, normalized client and optional peer address, source, vhost, scope, score, stable reason code, explanation, and contributing signals with observed value, threshold, window, and weight. It contains no raw log line, query string, cookie, authorization field, request body, or connection identifier.
+M2 decision actions are `allow`, `observe`, and `recommend_block`. `recommend_block` is informational in `observe` and `manual`; in `enforce`, only eligible direct-source recommendations may enter automatic mitigation. Each decision includes policy ID/version, normalized client and optional peer address, source, vhost, scope, score, stable reason code, explanation, contributing signals with observed value, threshold, window, and weight, and durable automatic eligibility/enforcement metadata. It contains no raw log line, query string, cookie, authorization field, request body, or connection identifier.
 
 ## 7. CLI command design
 
@@ -303,6 +307,8 @@ policy:
   maximum_ban_duration: 24h
   maximum_active_bans: 50000
   cooldown: 5m
+  automatic_queue_capacity: 256
+  automatic_batch_size: 32
   rules_file: /etc/nginx-guard/policies.d/web-abuse-default.yaml
   recent_decisions: 512
 
@@ -424,6 +430,7 @@ The implementation must enforce these invariants:
 10. A request log's client IP is not assumed to be the kernel-visible packet source without topology validation.
 11. M4 provisioning and emergency disable require a reviewed exact plan fingerprint, explicit authorization, a fresh verified structural signature, and an audit record.
 12. `runtime.control_uids` and `runtime.web_uids` must be distinct; WebUI forwarding additionally requires server-side session, CSRF, and role validation.
+13. Automatic enforcement uses only enabled `direct` sources with a validated client/peer mapping, multiple independent signals, bounded duration/queue/capacity, and a verified authorized owned firewall foundation.
 
 ## 12. Acceptance criteria for v1
 

@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +48,8 @@ type Daemon struct {
 	evaluator        *policy.Evaluator
 	decisions        *policy.Buffer
 	decisionWrites   chan policy.Decision
+	automaticQueue   chan automaticWork
+	automaticBatch   int
 	firewallPlan     firewall.Plan
 	firewall         firewall.Inspector
 	provisioner      firewall.FoundationCreator
@@ -54,11 +57,16 @@ type Daemon struct {
 	firewallOn       bool
 
 	mu             sync.RWMutex
+	modeMu         sync.RWMutex
 	sources        map[string]source.Health
 	sourceCounters map[string]sourceCounters
 	started        bool
 	cancel         context.CancelFunc
 	workers        sync.WaitGroup
+}
+
+type automaticWork struct {
+	Decision policy.Decision
 }
 
 type sourceCounters struct {
@@ -73,9 +81,6 @@ const maxEventSnapshot = 500
 
 // New opens daemon-owned dependencies and runs migrations before serving requests.
 func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
-	if configuration.Runtime.Mode != config.ModeObserve {
-		return nil, fmt.Errorf("unsupported runtime mode %q: this foundation supports observe mode only", configuration.Runtime.Mode)
-	}
 	firewallPlan, err := buildFirewallPlan(configuration)
 	if err != nil {
 		return nil, fmt.Errorf("build firewall plan: %w", err)
@@ -98,6 +103,12 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 	}
 
 	repositories := sqlitestore.NewRepositories(database)
+	operatingMode, err := repositories.Mode.Get(ctx)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
+	configuration.Runtime.Mode = operatingMode.Mode
 	policySnapshot, err := persistPolicySnapshot(ctx, repositories.Policies, document)
 	if err != nil {
 		database.Close()
@@ -136,6 +147,14 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 	if decisionCapacity <= 0 {
 		decisionCapacity = 512
 	}
+	automaticQueueCapacity := configuration.Policy.AutomaticQueueCapacity
+	if automaticQueueCapacity <= 0 {
+		automaticQueueCapacity = 256
+	}
+	automaticBatch := configuration.Policy.AutomaticBatchSize
+	if automaticBatch <= 0 {
+		automaticBatch = 32
+	}
 	daemon := &Daemon{
 		configuration:    configuration,
 		database:         database,
@@ -149,6 +168,8 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		evaluator:        evaluator,
 		decisions:        policy.NewBuffer(decisionCapacity),
 		decisionWrites:   make(chan policy.Decision, decisionCapacity),
+		automaticQueue:   make(chan automaticWork, automaticQueueCapacity),
+		automaticBatch:   automaticBatch,
 		firewallPlan:     firewallPlan,
 		firewallOn:       configuration.NFTables.Enabled,
 		sources:          initialSourceHealth(configuration.Sources),
@@ -159,10 +180,90 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		daemon.provisioner = adapter
 		daemon.disabler = adapter
 		if err := daemon.mitigation.Recover(ctx, mitigation.Actor{ID: "daemon"}); err != nil {
-			daemon.recoveryError = err.Error()
+			daemon.setRecoveryError(err)
 		}
 	}
 	return daemon, nil
+}
+
+// ModePreview evaluates server-side safety gates for a requested operating mode.
+func (daemon *Daemon) ModePreview(ctx context.Context, requested string) (ModePreview, error) {
+	if requested != config.ModeObserve && requested != config.ModeManual && requested != config.ModeEnforce {
+		return ModePreview{}, errors.New("unsupported operating mode")
+	}
+	preview := ModePreview{CurrentMode: daemon.currentMode(), RequestedMode: requested, EligibleDirectSources: eligibleDirectSources(daemon.configuration.Sources)}
+	if requested != config.ModeEnforce {
+		preview.Safe = true
+		preview.Reason = "observe and manual modes do not enable automatic firewall mutation"
+		return preview, nil
+	}
+	status := daemon.FirewallStatus(ctx)
+	preview.FirewallReady = daemon.firewallOn && status.Table.Ownership == firewall.OwnershipCandidate && status.State != "conflict" && status.State != "unavailable"
+	if daemon.firewallOn {
+		if fingerprint, fingerprintErr := daemon.firewallPlan.Fingerprint(); fingerprintErr == nil {
+			preview.PlanAuthorized, _ = daemon.repositories.Firewalls.IsAuthorized(ctx, fingerprint)
+		}
+	}
+	switch {
+	case preview.EligibleDirectSources == 0:
+		preview.Reason = "enforce requires at least one enabled direct source"
+	case !preview.FirewallReady:
+		preview.Reason = "enforce requires a verified owned firewall foundation"
+	case !preview.PlanAuthorized:
+		preview.Reason = "enforce requires explicit authorization of the current firewall plan"
+	default:
+		preview.Safe = true
+		preview.Reason = "automatic mitigation safety gates are satisfied"
+	}
+	return preview, nil
+}
+
+// SetMode changes the durable effective mode after server-side safety checks and audit.
+func (daemon *Daemon) SetMode(ctx context.Context, requested string, actor mitigation.Actor, requestID string) (ModePreview, error) {
+	if strings.TrimSpace(actor.ID) == "" || len(actor.ID) > 256 {
+		return ModePreview{}, errors.New("authenticated actor is invalid")
+	}
+	preview, err := daemon.ModePreview(ctx, requested)
+	if err != nil || !preview.Safe {
+		if err == nil {
+			err = errors.New(preview.Reason)
+		}
+		return preview, err
+	}
+	previous := daemon.currentMode()
+	now := time.Now().UTC()
+	audit := store.AuditRecord{
+		ID: uuid.NewString(), OccurredAt: now, Actor: actor.ID, ActorUID: actor.UID, ActorUserID: actor.UserID,
+		Operation: "policy.mode.change", TargetType: "operating_mode", TargetID: requested,
+		Reason:     fmt.Sprintf("operating mode changed from %s to %s", previous, requested),
+		BeforeJSON: fmt.Sprintf(`{"mode":%q}`, previous), AfterJSON: fmt.Sprintf(`{"mode":%q}`, requested), RequestID: requestID,
+	}
+	if err := daemon.repositories.Mode.Set(ctx, store.OperatingMode{Mode: requested, ChangedAt: now, ChangedBy: actor.ID}, audit); err != nil {
+		return preview, err
+	}
+	daemon.modeMu.Lock()
+	daemon.configuration.Runtime.Mode = requested
+	daemon.modeMu.Unlock()
+	return preview, nil
+}
+
+func (daemon *Daemon) currentMode() string {
+	daemon.modeMu.RLock()
+	defer daemon.modeMu.RUnlock()
+	return daemon.configuration.Runtime.Mode
+}
+
+// Audit returns bounded immutable audit history.
+func (daemon *Daemon) Audit(ctx context.Context, filter AuditFilter) ([]AuditRecord, error) {
+	records, err := daemon.repositories.Audit.List(ctx, store.AuditFilter{Operation: filter.Operation, TargetType: filter.TargetType, Limit: filter.Limit})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]AuditRecord, 0, len(records))
+	for _, record := range records {
+		result = append(result, AuditRecord{ID: record.ID, OccurredAt: record.OccurredAt, Actor: record.Actor, ActorUID: record.ActorUID, ActorUserID: record.ActorUserID, Operation: record.Operation, TargetType: record.TargetType, TargetID: record.TargetID, Reason: record.Reason, RequestID: record.RequestID})
+	}
+	return result, nil
 }
 
 // EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.
@@ -241,7 +342,7 @@ func (daemon *Daemon) ProvisionFirewallFoundation(ctx context.Context, actor mit
 	return daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.provision.active", currentFingerprint, "confirmed typed foundation", requestID)
 }
 
-// Start begins observe-only source ingestion and returns after workers are running.
+// Start begins bounded source ingestion and returns after workers are running.
 func (daemon *Daemon) Start(parent context.Context) error {
 	daemon.mu.Lock()
 	if daemon.started {
@@ -271,6 +372,8 @@ func (daemon *Daemon) Start(parent context.Context) error {
 	go daemon.consume(context, parsers)
 	daemon.workers.Add(1)
 	go daemon.persistDecisions(context)
+	daemon.workers.Add(1)
+	go daemon.processAutomatic(context)
 	daemon.workers.Add(1)
 	go daemon.expirePolicyState(context)
 	for _, configuredSource := range daemon.configuration.Sources {
@@ -315,7 +418,7 @@ func (daemon *Daemon) Close() error {
 	return daemon.database.Close()
 }
 
-// Status returns the current observe-only daemon state.
+// Status returns the current daemon state.
 func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 	if err := daemon.database.PingContext(ctx); err != nil {
 		return Status{}, fmt.Errorf("check database health: %w", err)
@@ -329,7 +432,7 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 	return Status{
 		Version:   build.Version,
 		StartedAt: daemon.startedAt,
-		Mode:      daemon.configuration.Runtime.Mode,
+		Mode:      daemon.currentMode(),
 		Health: Health{
 			State:     serviceState,
 			Database:  "ready",
@@ -438,14 +541,14 @@ func (daemon *Daemon) Events(_ context.Context, filter EventFilter) ([]EventSumm
 	return summaries, nil
 }
 
-// PolicyStatus returns the active in-memory observe-only policy state.
+// PolicyStatus returns the active in-memory policy state.
 func (daemon *Daemon) PolicyStatus(_ context.Context) (PolicyStatus, error) {
 	document := daemon.evaluator.Document()
 	stats := daemon.evaluator.Stats()
 	return PolicyStatus{
 		ID:               document.ID,
 		Version:          document.Version,
-		Mode:             daemon.configuration.Runtime.Mode,
+		Mode:             daemon.currentMode(),
 		DefaultScope:     document.Rules.Scope,
 		WindowMS:         document.Rules.Window.Milliseconds(),
 		VHostOverrides:   len(document.VHosts),
@@ -485,6 +588,7 @@ func (daemon *Daemon) Decisions(_ context.Context, filter DecisionFilter) ([]Dec
 			})
 		}
 		summaries = append(summaries, DecisionSummary{
+			ID:            value.ID,
 			OccurredAt:    value.OccurredAt,
 			PolicyID:      value.PolicyID,
 			PolicyVersion: value.PolicyVersion,
@@ -508,12 +612,12 @@ func (daemon *Daemon) Diagnostics(ctx context.Context) (Diagnostics, error) {
 	firewallStatus := daemon.FirewallStatus(ctx)
 	checks := []Check{
 		{Name: "configuration", State: "pass", Detail: "configuration was strictly validated before startup"},
-		{Name: "operating_mode", State: "pass", Detail: "daemon is running in observe mode"},
+		{Name: "operating_mode", State: "pass", Detail: "daemon is running in " + daemon.currentMode() + " mode"},
 		{Name: "database", State: "pass", Detail: "SQLite migrations and foreign-key enforcement are ready"},
 		{Name: "ingestion", State: daemon.ingestionDiagnosticState(), Detail: daemon.ingestionDiagnosticDetail()},
 		{Name: "firewall", State: firewallDiagnosticState(firewallStatus.State), Detail: firewallStatus.Table.Detail},
 	}
-	if daemon.recoveryError != "" {
+	if daemon.hasRecoveryError() {
 		checks = append(checks, Check{Name: "manual_block_recovery", State: "warn", Detail: "durable manual block recovery did not complete"})
 	}
 	if err := daemon.database.PingContext(ctx); err != nil {
@@ -527,11 +631,11 @@ func (daemon *Daemon) Diagnostics(ctx context.Context) (Diagnostics, error) {
 	return Diagnostics{Overall: overall, Checks: checks}, nil
 }
 
-func (daemon *Daemon) consume(context context.Context, parsers map[string]*nginxsource.Parser) {
+func (daemon *Daemon) consume(runContext context.Context, parsers map[string]*nginxsource.Parser) {
 	defer daemon.workers.Done()
 	for {
 		select {
-		case <-context.Done():
+		case <-runContext.Done():
 			return
 		case record := <-daemon.queue.Records():
 			parser, exists := parsers[record.SourceID]
@@ -549,12 +653,23 @@ func (daemon *Daemon) consume(context context.Context, parsers map[string]*nginx
 			if decisionErr != nil {
 				continue
 			}
+			decision.ID = uuid.NewString()
+			decision.Mode = daemon.currentMode()
 			daemon.decisions.Add(decision)
 			daemon.recordDecision(parsed.SourceID, decision.Action)
-			select {
-			case daemon.decisionWrites <- decision:
-			default:
-				daemon.recordDecisionPersistenceDrop(parsed.SourceID)
+			if daemon.currentMode() == config.ModeEnforce && decision.Action == policy.ActionRecommendBlock {
+				select {
+				case daemon.automaticQueue <- automaticWork{Decision: decision}:
+				default:
+					daemon.persistDecision(decision)
+					_ = daemon.repositories.Decisions.UpdateEnforcement(context.Background(), decision.ID, "skipped", "degraded", "automatic enforcement queue is full", "", 0)
+				}
+			} else {
+				select {
+				case daemon.decisionWrites <- decision:
+				default:
+					daemon.recordDecisionPersistenceDrop(parsed.SourceID)
+				}
 			}
 		}
 	}
@@ -669,9 +784,9 @@ func (daemon *Daemon) RemoveBlock(ctx context.Context, request mitigation.Remove
 	return blockSummary(ban), nil
 }
 
-// Blocks returns bounded durable manual block history.
+// Blocks returns bounded durable block history.
 func (daemon *Daemon) Blocks(ctx context.Context, filter BlockFilter) ([]Block, error) {
-	bans, err := daemon.mitigation.List(ctx, store.BanFilter{States: filter.States, Limit: filter.Limit})
+	bans, err := daemon.mitigation.List(ctx, store.BanFilter{States: filter.States, Origin: filter.Origin, Limit: filter.Limit})
 	if err != nil {
 		return nil, err
 	}
@@ -723,8 +838,32 @@ func (daemon *Daemon) expirePolicyState(context context.Context) {
 			return
 		case now := <-ticker.C:
 			daemon.evaluator.Expire(now.UTC())
+			if _, err := daemon.mitigation.List(context, store.BanFilter{Limit: 1}); err != nil {
+				daemon.setRecoveryError(err)
+			}
+			if daemon.firewallOn {
+				if err := daemon.mitigation.Recover(context, mitigation.Actor{ID: "daemon"}); err != nil {
+					daemon.setRecoveryError(err)
+				}
+			}
 		}
 	}
+}
+
+func (daemon *Daemon) setRecoveryError(err error) {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	if err == nil {
+		daemon.recoveryError = ""
+		return
+	}
+	daemon.recoveryError = err.Error()
+}
+
+func (daemon *Daemon) hasRecoveryError() bool {
+	daemon.mu.RLock()
+	defer daemon.mu.RUnlock()
+	return daemon.recoveryError != ""
 }
 
 func loadPolicy(path string) (policy.Document, error) {
@@ -1000,20 +1139,41 @@ func manualMaximumActiveBans(configuration config.PolicyConfig) int {
 }
 
 func (daemon *Daemon) enforcementStatus() EnforcementStatus {
+	mode := daemon.currentMode()
+	if mode == config.ModeObserve {
+		return EnforcementStatus{State: "observe_only", Reason: "observe mode records policy decisions without automatic or manual firewall mutation"}
+	}
 	if !daemon.firewallOn {
-		return EnforcementStatus{State: "disabled", Reason: "nftables.enabled is false; manual firewall mutation is disabled"}
+		return EnforcementStatus{State: "degraded", Reason: "nftables.enabled is false; enforcement is disabled"}
 	}
 	if daemon.recoveryError != "" {
 		return EnforcementStatus{State: "degraded", Reason: "manual block recovery requires operator review"}
 	}
+	if mode == config.ModeEnforce && eligibleDirectSources(daemon.configuration.Sources) == 0 {
+		return EnforcementStatus{State: "degraded", Reason: "enforce mode has no enabled direct source eligible for automatic host enforcement"}
+	}
 	status := daemon.FirewallStatus(context.Background())
 	if status.Table.Ownership != firewall.OwnershipCandidate || status.State == "conflict" || status.State == "unavailable" {
-		return EnforcementStatus{State: "degraded", Reason: "manual mutation requires a verified owned firewall foundation"}
+		return EnforcementStatus{State: "degraded", Reason: "enforcement requires a verified owned firewall foundation"}
 	}
-	return EnforcementStatus{State: "manual_ready", Reason: "manual blocks require explicit plan authorization and a confirmed kernel result; automatic enforcement remains disabled"}
+	fingerprint, err := daemon.firewallPlan.Fingerprint()
+	if err != nil {
+		return EnforcementStatus{State: "degraded", Reason: "the current firewall plan cannot be fingerprinted"}
+	}
+	authorized, err := daemon.repositories.Firewalls.IsAuthorized(context.Background(), fingerprint)
+	if err != nil || !authorized {
+		return EnforcementStatus{State: "degraded", Reason: "the current firewall plan is not explicitly authorized"}
+	}
+	if mode == config.ModeEnforce {
+		return EnforcementStatus{State: "enforce_ready", Reason: "automatic mitigation is enabled for eligible direct sources and remains bounded by policy"}
+	}
+	return EnforcementStatus{State: "manual_ready", Reason: "manual blocks require explicit plan authorization and a confirmed kernel result"}
 }
 
 func (daemon *Daemon) persistDecision(decision policy.Decision) {
+	if decision.ID == "" {
+		decision.ID = uuid.NewString()
+	}
 	client, err := netip.ParseAddr(decision.ClientIP)
 	if err != nil {
 		return
@@ -1032,8 +1192,9 @@ func (daemon *Daemon) persistDecision(decision policy.Decision) {
 		}
 	}
 	_ = daemon.repositories.Decisions.Create(context.Background(), store.DecisionEvent{
-		ID:                uuid.NewString(),
+		ID:                decision.ID,
 		OccurredAt:        decision.OccurredAt,
+		Mode:              decision.Mode,
 		SourceID:          decision.SourceID,
 		VHost:             decision.VHost,
 		ClientIP:          client.Unmap().String(),
@@ -1046,6 +1207,82 @@ func (daemon *Daemon) persistDecision(decision policy.Decision) {
 		PolicyVersionID:   daemon.policySnapshotID,
 		EnforcementResult: "not_attempted",
 	})
+}
+
+func (daemon *Daemon) processAutomatic(runContext context.Context) {
+	defer daemon.workers.Done()
+	for {
+		select {
+		case <-runContext.Done():
+			return
+		case first := <-daemon.automaticQueue:
+			if daemon.currentMode() != config.ModeEnforce {
+				daemon.persistDecision(first.Decision)
+				_ = daemon.repositories.Decisions.UpdateEnforcement(context.Background(), first.Decision.ID, "skipped", "ineligible", "automatic enforcement mode is no longer active", "", 0)
+				continue
+			}
+			work := []automaticWork{first}
+		collecting:
+			for len(work) < daemon.automaticBatch {
+				select {
+				case next := <-daemon.automaticQueue:
+					work = append(work, next)
+				default:
+					break collecting
+				}
+			}
+			requests := make([]mitigation.AutomaticRequest, 0, len(work))
+			for _, item := range work {
+				daemon.persistDecision(item.Decision)
+				requests = append(requests, mitigation.AutomaticRequest{
+					DecisionID: item.Decision.ID, Target: item.Decision.ClientIP,
+					Duration: daemon.configuration.Policy.DefaultBanDuration,
+					Reason:   item.Decision.ReasonCode + ": " + item.Decision.Explanation,
+					SourceID: item.Decision.SourceID, VHostScope: item.Decision.VHost,
+					PolicyVersionID: daemon.policySnapshotID, Actor: mitigation.Actor{ID: "daemon"},
+					SourceEligible:    daemon.sourceIsDirect(item.Decision.SourceID),
+					PeerMatchesClient: daemon.peerMatchesClient(item.Decision),
+					MultipleSignals:   len(item.Decision.Signals) >= 2,
+				})
+			}
+			results := daemon.mitigation.ApplyAutomaticBatch(runContext, requests)
+			for index, result := range results {
+				banID := ""
+				if result.Ban.ID != "" {
+					banID = result.Ban.ID
+				}
+				enforcement := "skipped"
+				if result.Applied {
+					enforcement = "applied"
+				} else if result.Err != nil {
+					enforcement = "failed"
+				}
+				reason := ""
+				if result.Err != nil {
+					reason = result.Err.Error()
+				}
+				_ = daemon.repositories.Decisions.UpdateEnforcement(runContext, requests[index].DecisionID, enforcement, result.Eligibility, reason, banID, requests[index].Duration)
+			}
+		}
+	}
+}
+
+func (daemon *Daemon) sourceIsDirect(sourceID string) bool {
+	for _, source := range daemon.configuration.Sources {
+		if source.ID == sourceID {
+			return source.Enabled && source.Topology == "direct"
+		}
+	}
+	return false
+}
+
+func (daemon *Daemon) peerMatchesClient(decision policy.Decision) bool {
+	if !daemon.configuration.Network.EnforceClientIPOnlyWhenPeerMatches || decision.PeerIP == "" {
+		return false
+	}
+	client, clientErr := netip.ParseAddr(decision.ClientIP)
+	peer, peerErr := netip.ParseAddr(decision.PeerIP)
+	return clientErr == nil && peerErr == nil && client.Unmap() == peer.Unmap()
 }
 
 func addressFamily(address netip.Addr) int {

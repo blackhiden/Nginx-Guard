@@ -52,6 +52,8 @@ func Run(ctx context.Context, arguments []string, stdout, stderr io.Writer) erro
 		return runEvents(ctx, arguments[1:], stdout)
 	case "policy":
 		return runPolicy(ctx, arguments[1:], stdout)
+	case "audit":
+		return runAudit(ctx, arguments[1:], stdout)
 	case "decisions":
 		return runDecisions(ctx, arguments[1:], stdout)
 	case "firewall":
@@ -422,18 +424,112 @@ func printFirewallPlan(ctx context.Context, arguments []string, stdout io.Writer
 
 func runPolicy(ctx context.Context, arguments []string, stdout io.Writer) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: nginx-guard policy status|test|calibrate")
+		return errors.New("usage: nginx-guard policy status|mode|test|calibrate")
 	}
 	switch arguments[0] {
 	case "status":
 		return printPolicyStatus(ctx, arguments[1:], stdout)
+	case "mode":
+		return runPolicyMode(ctx, arguments[1:], stdout)
 	case "test":
 		return testPolicy(ctx, arguments[1:], stdout)
 	case "calibrate":
 		return calibratePolicy(ctx, arguments[1:], stdout)
 	default:
-		return errors.New("usage: nginx-guard policy status|test|calibrate")
+		return errors.New("usage: nginx-guard policy status|mode|test|calibrate")
 	}
+}
+
+func runPolicyMode(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: nginx-guard policy mode show|preview|set observe|manual|enforce")
+	}
+	flags := flag.NewFlagSet("policy mode "+arguments[0], flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	switch arguments[0] {
+	case "show":
+		response, err := client.Status(ctx)
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) {
+			fmt.Fprintf(writer, "mode=%s\n%s\n", response.Status.Mode, response.Status.Enforcement.Reason)
+		})
+	case "preview":
+		if flags.NArg() != 1 || !validMode(flags.Arg(0)) {
+			return errors.New("usage: nginx-guard policy mode preview observe|manual|enforce [--socket PATH] [--output text|json]")
+		}
+		response, err := client.ModePreview(ctx, flags.Arg(0))
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) {
+			preview := response.Preview
+			fmt.Fprintf(writer, "current=%s requested=%s safe=%t reason=%s\n", preview.CurrentMode, preview.RequestedMode, preview.Safe, preview.Reason)
+		})
+	case "set":
+		if flags.NArg() != 1 || !validMode(flags.Arg(0)) {
+			return errors.New("usage: nginx-guard policy mode set observe|manual|enforce [--socket PATH] [--output text|json]")
+		}
+		response, err := client.SetMode(ctx, control.ModeChangeRequest{Mode: flags.Arg(0)})
+		if err != nil {
+			return err
+		}
+		return writeOutput(stdout, *output, response, func(writer io.Writer) {
+			fmt.Fprintf(writer, "mode=%s safe=%t\n", response.Preview.RequestedMode, response.Preview.Safe)
+		})
+	default:
+		return errors.New("usage: nginx-guard policy mode show|preview|set observe|manual|enforce")
+	}
+}
+
+func validMode(value string) bool {
+	return value == config.ModeObserve || value == config.ModeManual || value == config.ModeEnforce
+}
+
+func runAudit(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 || arguments[0] != "list" {
+		return errors.New("usage: nginx-guard audit list [--socket PATH] [--limit N] [--operation OPERATION] [--output text|json]")
+	}
+	flags := flag.NewFlagSet("audit list", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	limit := flags.Int("limit", 100, "maximum audit records")
+	operation := flags.String("operation", "", "operation filter")
+	targetType := flags.String("target-type", "", "target type filter")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return err
+	}
+	if *limit < 1 || *limit > 500 {
+		return errors.New("audit list --limit must be between 1 and 500")
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.Audit(ctx, app.AuditFilter{Operation: *operation, TargetType: *targetType, Limit: *limit})
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		if len(response.Records) == 0 {
+			fmt.Fprintln(writer, "no audit records")
+			return
+		}
+		for _, record := range response.Records {
+			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n", record.OccurredAt.Format(time.RFC3339), record.Operation, record.TargetType, record.TargetID, record.Actor, record.Reason)
+		}
+	})
 }
 
 func printPolicyStatus(ctx context.Context, arguments []string, stdout io.Writer) error {
@@ -1108,10 +1204,12 @@ func printUsage(writer io.Writer) {
   nginx-guard events tail [--socket PATH] [--source ID] [--limit N] [--output text|json]
   nginx-guard events replay --file EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
   nginx-guard policy status [--socket PATH] [--output text|json]
+  nginx-guard policy mode show|preview|set observe|manual|enforce [--socket PATH] [--output text|json]
   nginx-guard policy test --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
   nginx-guard policy test --file POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--limit N] [--output text|json]
   nginx-guard policy calibrate --policy POLICY.yaml --input EVENTS.jsonl [--source ID] [--default-vhost HOST] [--max-record-bytes N] [--traffic-classification benign|mixed|unknown] [--output text|json]
   nginx-guard decisions list [--socket PATH] [--source ID] [--client-ip IP] [--vhost HOST] [--action ACTION] [--limit N] [--output text|json]
+  nginx-guard audit list [--socket PATH] [--limit N] [--operation OPERATION] [--output text|json]
   nginx-guard firewall status [--socket PATH] [--output text|json]
   nginx-guard firewall plan [--socket PATH] [--output text|json]
   nginx-guard firewall authorize [--socket PATH] [--output text|json]

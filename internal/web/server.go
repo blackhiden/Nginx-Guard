@@ -267,7 +267,7 @@ func webAPIPath(path string) (string, bool) {
 	}
 	path = strings.TrimPrefix(path, "/api")
 	switch path {
-	case "/v1/status", "/v1/sources", "/v1/events", "/v1/policy", "/v1/decisions", "/v1/diagnostics", "/v1/firewall/status", "/v1/firewall/plan", "/v1/blocks", "/v1/allows", "/v1/users", "/v1/auth/login", "/v1/auth/session", "/v1/auth/logout", "/v1/firewall/authorize":
+	case "/v1/status", "/v1/sources", "/v1/events", "/v1/policy", "/v1/policy/mode", "/v1/decisions", "/v1/diagnostics", "/v1/audit", "/v1/firewall/status", "/v1/firewall/plan", "/v1/blocks", "/v1/allows", "/v1/users", "/v1/auth/login", "/v1/auth/session", "/v1/auth/logout", "/v1/firewall/authorize":
 		return path, true
 	default:
 		return "", false

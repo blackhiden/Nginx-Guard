@@ -23,7 +23,12 @@ const (
 	BanStateRevoked = "revoked"
 	BanStateFailed  = "failed"
 
-	BanOriginManual = "manual"
+	BanOriginManual    = "manual"
+	BanOriginAutomatic = "automatic"
+
+	ModeObserve = "observe"
+	ModeManual  = "manual"
+	ModeEnforce = "enforce"
 
 	RoleAdmin    = "admin"
 	RoleOperator = "operator"
@@ -54,6 +59,8 @@ type Ban struct {
 // BanFilter bounds durable ban listing.
 type BanFilter struct {
 	States []string
+	Origin string
+	Target string
 	Limit  int
 }
 
@@ -81,6 +88,7 @@ type PolicySnapshot struct {
 type DecisionEvent struct {
 	ID                string
 	OccurredAt        time.Time
+	Mode              string
 	SourceID          string
 	VHost             string
 	ClientIP          string
@@ -93,6 +101,23 @@ type DecisionEvent struct {
 	PolicyVersionID   string
 	BanEntryID        string
 	EnforcementResult string
+	EligibilityResult string
+	EnforcementReason string
+	Duration          time.Duration
+}
+
+// OperatingMode stores the daemon's durable effective operating mode.
+type OperatingMode struct {
+	Mode      string
+	ChangedAt time.Time
+	ChangedBy string
+}
+
+// AuditFilter bounds immutable audit history queries.
+type AuditFilter struct {
+	Operation  string
+	TargetType string
+	Limit      int
 }
 
 // AuditRecord records an auditable state-changing outcome without storing credentials or tokens.
@@ -184,9 +209,26 @@ type DecisionRepository interface {
 	Create(context.Context, DecisionEvent) error
 }
 
-// AuditRepository appends immutable audit events.
-type AuditRepository interface {
+// AuditWriter appends immutable audit events.
+type AuditWriter interface {
 	Record(context.Context, AuditRecord) error
+}
+
+// AuditRepository appends and reads immutable audit events.
+type AuditRepository interface {
+	AuditWriter
+	List(context.Context, AuditFilter) ([]AuditRecord, error)
+}
+
+// OperatingModeRepository owns the durable effective operating mode.
+type OperatingModeRepository interface {
+	Get(context.Context) (OperatingMode, error)
+	Set(context.Context, OperatingMode, AuditRecord) error
+}
+
+// DecisionUpdateRepository updates the confirmed automatic enforcement result for a decision.
+type DecisionUpdateRepository interface {
+	UpdateEnforcement(context.Context, string, string, string, string, string, time.Duration) error
 }
 
 // FirewallAuthorizationRepository owns explicit M4 approval records for typed plans.

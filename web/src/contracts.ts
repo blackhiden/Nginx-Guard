@@ -85,7 +85,7 @@ export interface DiagnosticsResponse {
 export interface PolicyStatus {
   id: string;
   version: number;
-  mode: "observe";
+  mode: "observe" | "manual" | "enforce";
   default_scope: "host" | "vhost";
   window_ms: number;
   vhost_overrides: number;
@@ -122,6 +122,37 @@ export interface DecisionSummary {
 
 export interface PolicyResponse {
   policy: PolicyStatus;
+}
+
+export interface ModePreview {
+  current_mode: "observe" | "manual" | "enforce";
+  requested_mode: "observe" | "manual" | "enforce";
+  eligible_direct_sources: number;
+  firewall_ready: boolean;
+  plan_authorized: boolean;
+  safe: boolean;
+  reason: string;
+}
+
+export interface ModePreviewResponse {
+  preview: ModePreview;
+}
+
+export interface AuditRecord {
+  id: string;
+  occurred_at: string;
+  actor: string;
+  actor_uid?: number;
+  actor_user_id?: string;
+  operation: string;
+  target_type: string;
+  target_id?: string;
+  reason?: string;
+  request_id?: string;
+}
+
+export interface AuditResponse {
+  records: AuditRecord[];
 }
 
 export interface DecisionsResponse {
