@@ -42,6 +42,7 @@ It is not an HTTP proxy, a WAF, an IDS sensor for arbitrary network protocols, o
 - Export operational metrics for monitoring.
 - Provide a WebUI in the first release for live status, event and decision visibility, block / allowlist management, policy visibility, and controlled operator actions.
 - Provide authenticated users, role-based authorization, browser sessions, and audited WebUI operations.
+- Optionally enrich bounded decisions with expiring, provenance-bearing threat-intelligence indicators loaded from a daemon-readable local JSONL file.
 
 ### Explicitly out of scope for v1
 
@@ -112,6 +113,7 @@ flowchart TD
 | Control API | Serve versioned local operations over the Unix socket | Accept raw firewall expressions or arbitrary shell commands |
 | Web server | Serve static UI and authenticated HTTP API; proxy application calls to the daemon socket | Access SQLite or nftables directly; hold `CAP_NET_ADMIN` |
 | CLI | Present operator commands and results through the local API | Require `CAP_NET_ADMIN` itself |
+| Threat-intelligence store | Atomically reload a bounded local indicator snapshot and provide expiry/provenance matches | Fetch remote feeds, persist raw indicators, alter policy scores, or authorize enforcement |
 
 ## 5. Nginx event ingestion
 
@@ -195,8 +197,9 @@ This is a deployment gate, not a minor implementation detail.
 6. **Detect:** calculate independent signals.
 7. **Evaluate:** apply thresholds, confidence, suppression, and allowlist rules.
 8. **Decide:** observe, allow, or request a temporary block.
-9. **Persist:** store the decision and audit metadata.
-10. **Enforce:** submit a bounded set update to nftables and record success or failure.
+9. **Enrich:** attach bounded, active threat-intelligence matches without changing the decision.
+10. **Persist:** store the decision and audit metadata.
+11. **Enforce:** submit a bounded set update to nftables and record success or failure.
 
 ### Candidate detection signals
 
@@ -355,6 +358,8 @@ The exact systemd sandbox directives and capability set must be validated on tar
 Use SQLite in WAL mode for small, durable control-plane state. It stores active / historical bans, decisions, policy snapshots, migration state, and audit events. It is not the raw access-log warehouse.
 
 High-frequency rolling counters stay in memory in v1. Raw request events are not persisted by default. This reduces disk writes and privacy exposure. If long-term analytics becomes a requirement, add a dedicated event backend or an opt-in retention feature rather than silently turning SQLite into a high-volume log store.
+
+The M7 threat-intelligence slice adds a separate in-memory store for an optional local JSONL feed. The daemon reads a complete regular file into a bounded immutable snapshot, validates each address/source/expiry, and swaps the snapshot only after the whole file succeeds. The previous snapshot remains available after a failed reload. Matches are copied into bounded decision explanations and transport DTOs, while the feed path and raw feed records stay out of API and logs. The feed is an observation aid, not a policy input with enforcement authority.
 
 State model:
 

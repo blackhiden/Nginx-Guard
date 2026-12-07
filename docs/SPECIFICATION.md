@@ -31,6 +31,7 @@ The product is designed for near-real-time mitigation. It does not inspect packe
 - Automatic CDN / cloud firewall updates in v1.
 - Distributed fleet management in v1.
 - Container or Kubernetes enforcement in v1.
+- Remote threat-intelligence feed fetching, credentials, and automatic blocking from feed presence.
 - Raw packet capture or deep packet inspection.
 - Permanent bans generated automatically.
 
@@ -183,6 +184,18 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 - Provide loopback-only `/livez`, `/readyz`, and Prometheus-compatible `/metrics` endpoints when metrics are enabled. Liveness must not imply readiness or enforceability.
 - Readiness must return stable reason codes and remain unavailable when SQLite is unhealthy, ingestion is not running, topology is ineligible, nftables ownership is ambiguous/unavailable, the current plan is unauthorized, or reconciliation is degraded.
 - Metric labels must be bounded configured identifiers or fixed enums. They must not contain addresses, paths, user agents, credentials, cookies, session values, CSRF values, or raw request data.
+
+### FR-014: Optional threat-intelligence enrichment
+
+- The daemon may load one operator-configured local JSONL feed when `threat_intelligence.enabled` is true.
+- Each non-empty record must contain only `indicator`, `source`, and `expires_at`; unknown fields are rejected.
+- `indicator` must parse as an IP address or CIDR with `net/netip`; host addresses are canonicalized to `/32` or `/128`.
+- `source` is bounded to 128 characters and cannot contain control characters. `expires_at` must be an absolute timestamp after the load time.
+- The feed is bounded by configured maximum indicators and record size. A complete reload is required before swapping the current in-memory snapshot.
+- A failed reload retains the last valid snapshot and reports feed state as degraded. An enabled feed with no valid snapshot is not considered ready enrichment.
+- Matching is containment-based and returns at most eight active indicators per decision. Matches expose only source, canonical indicator, and expiry.
+- Threat-intelligence matches are explanatory metadata only. They must not change score, action, policy thresholds, multiple-signal requirements, topology eligibility, protected/allowlist precedence, automatic queueing, block duration, audit authorization, operating mode, or nftables state.
+- Feed records and configured filesystem paths must not be persisted or returned through logs, metrics, or browser responses. Only bounded match metadata and feed health may be returned.
 
 ### FR-013: WebUI and HTTP API (v1)
 
@@ -434,6 +447,7 @@ The implementation must enforce these invariants:
 11. M4 provisioning and emergency disable require a reviewed exact plan fingerprint, explicit authorization, a fresh verified structural signature, and an audit record.
 12. `runtime.control_uids` and `runtime.web_uids` must be distinct; WebUI forwarding additionally requires server-side session, CSRF, and role validation.
 13. Automatic enforcement uses only enabled `direct` sources with a validated client/peer mapping, multiple independent signals, bounded duration/queue/capacity, and a verified authorized owned firewall foundation.
+14. Threat-intelligence presence is never a standalone automatic-ban criterion and never authorizes a firewall mutation.
 
 ## 12. Acceptance criteria for v1
 

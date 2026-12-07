@@ -1176,13 +1176,17 @@ func printDecisionSummariesText(writer io.Writer, decisions []app.DecisionSummar
 		return
 	}
 	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(output, "OCCURRED\tSOURCE\tCLIENT\tVHOST\tACTION\tSCORE\tREASON\tSIGNALS")
+	fmt.Fprintln(output, "OCCURRED\tSOURCE\tCLIENT\tVHOST\tACTION\tSCORE\tREASON\tSIGNALS\tTHREAT INTEL")
 	for _, decision := range decisions {
 		codes := make([]string, 0, len(decision.Signals))
 		for _, signal := range decision.Signals {
 			codes = append(codes, signal.Code)
 		}
-		fmt.Fprintf(output, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", decision.OccurredAt.Format(time.RFC3339), decision.SourceID, decision.ClientIP, decision.VHost, decision.Action, decision.Score, decision.ReasonCode, strings.Join(codes, ","))
+		threatSources := make([]string, 0, len(decision.ThreatMatches))
+		for _, match := range decision.ThreatMatches {
+			threatSources = append(threatSources, match.Source+":"+match.Indicator+"@"+match.ExpiresAt.Format(time.RFC3339))
+		}
+		fmt.Fprintf(output, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", decision.OccurredAt.Format(time.RFC3339), decision.SourceID, decision.ClientIP, decision.VHost, decision.Action, decision.Score, decision.ReasonCode, strings.Join(codes, ","), strings.Join(threatSources, ","))
 	}
 	output.Flush()
 }

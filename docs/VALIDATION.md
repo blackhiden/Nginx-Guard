@@ -155,3 +155,19 @@ The first M6 slice was validated on the development host without installing a se
 - `systemd-analyze verify deploy/systemd/nginx-guardd.service deploy/systemd/nginx-guard-web.service` reports only expected missing installed executable warnings because the units were not installed on this host. No systemd service was enabled or started.
 
 The following M6 exit evidence remains intentionally open and must be collected on a supported disposable or target-representative host before claiming M6 completion: daemon crash/restart soak, reboot recovery, nftables service restart/table loss/ownership drift, SQLite outage and full-disk behavior, log rotation/copytruncate under load, migration preflight/restore on the supported distribution, and independently reviewed security and complete WebUI administration/session workflows. The current development host remains ineligible for enforcement as recorded above.
+
+## M7 informational threat-intelligence slice validation
+
+The selected M7 slice was validated without host firewall, Nginx, service, or capability changes. The local feed adapter tests cover:
+
+- strict JSONL records with unknown-field rejection;
+- IPv4, IPv6, host-address canonicalization, and CIDR containment;
+- absolute expiry filtering and rejection of an expired-only feed;
+- expired loaded snapshots changing feed health to degraded with zero active indicators;
+- duplicate indicator collapse using the latest expiry;
+- maximum eight matches per decision;
+- malformed reload failure with retention of the last valid snapshot;
+- disabled mode without a feed path;
+- daemon decision enrichment while preserving the existing `allow` action and zero score.
+
+The feed is local-file only in this slice. No outbound request, credential, retry, external action, or new dependency exists. Feed state is in memory and no SQLite migration was added. An enabled feed without a valid snapshot marks status/diagnostics degraded, but does not alter readiness's firewall safety gates or authorize any mutation. The M7 slice is complete for its selected exit criteria; the remaining M7 candidates and the open M5/M6/M2 gates are not claimed complete.

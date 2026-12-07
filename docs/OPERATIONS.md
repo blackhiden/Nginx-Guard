@@ -1,6 +1,6 @@
 # nginx-guard production runbook
 
-This runbook describes a supported Linux deployment shape for the current M6 hardening slice. It does not authorize automatic enforcement on a host. Use the separate target-host validation record for topology, Nginx, kernel, and firewall approval.
+This runbook describes a supported Linux deployment shape for the current M6 hardening slice and the selected M7 informational threat-intelligence slice. It does not authorize automatic enforcement on a host. Use the separate target-host validation record for topology, Nginx, kernel, and firewall approval.
 
 ## Target-host restrictions
 
@@ -9,6 +9,7 @@ This runbook describes a supported Linux deployment shape for the current M6 har
 - Do not modify the host firewall, Nginx configuration, or system services from this repository checkout.
 - Never run `nft flush ruleset`, broad table deletion, arbitrary nftables expressions, or shell fragments supplied by an operator.
 - Run destructive firewall tests only in the private user/network-namespace harness or a disposable VM.
+- Treat the optional threat-intelligence feed as operator context only. It never authorizes a block, changes a score, or makes a proxied/observe-only source enforceable.
 
 ## Installation layout and identities
 
@@ -78,6 +79,16 @@ Verify schema migrations, foreign keys, audit rows, durable mode, active/pending
 
 Use `deploy/nginx/access-log.example.conf` as a reviewed example. It emits one JSON object per line, uses `$uri` rather than `$request_uri`, and therefore omits query strings by default. Do not add cookies, authorization headers, request bodies, or arbitrary forwarded headers.
 
+### Optional threat-intelligence feed
+
+When approved by local operations, configure a daemon-readable regular file such as `/etc/nginx-guard/threat-intelligence.jsonl`:
+
+```json
+{"indicator":"203.0.113.8/32","source":"reviewed-feed","expires_at":"2026-12-07T13:00:00Z"}
+```
+
+Keep the file owner and mode within the daemon's configuration/state boundary. The daemon reloads the complete file at the configured interval. Malformed, unreadable, oversized, or expired-only updates are rejected without replacing the prior valid snapshot. Verify `status` and `doctor`: an enabled feed without a valid snapshot is degraded. Do not use feed matches as a substitute for target-host topology validation or the manual-to-automatic gate. The feed is not backed up as SQLite state and no raw feed line is returned by the API.
+
 The daemon needs read access to the log file and its parent directories, but must not have write access to Nginx configuration or log files. Configure `set_real_ip_from` only for explicitly trusted proxy ranges. A forwarded address without a validated trusted chain is not eligible for automatic enforcement.
 
 After the host administrator installs the reviewed fragment, validate it with:
@@ -113,6 +124,7 @@ Monitor:
 - active blocks by IPv4/IPv6 family;
 - firewall operations and reconciliation errors;
 - WebUI daemon connectivity.
+- Threat-intelligence feed state and active indicator count, when the optional feed is enabled.
 
 For a daemon crash, systemd restarts `nginx-guardd`. Existing nftables timeout elements remain in the kernel. On restart, SQLite durable blocks are reconciled only after ownership and authorization checks. A database outage disables new automatic mutation while preserving existing kernel state. A lost, drifted, conflicting, or unavailable firewall table is reported as degraded and is not repaired by deleting unknown resources.
 

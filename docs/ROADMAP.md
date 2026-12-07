@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** M6 implementation in progress; deployment, metrics, readiness, storage-permission, recovery-runbook, Nginx-example, and release-artifact slices delivered; broader M5 WebUI coverage and operational failure evidence remain
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -188,12 +188,24 @@ Tasks:
 
 ## M7: Advanced extensions
 
-Potential future tasks, subject to validated demand:
+**Selected slice:** bounded local threat-intelligence enrichment. The first M7 slice is deliberately local-file based, informational, and non-enforcing. It is selected because it adds provenance/expiry-aware operator context without adding a remote trust boundary, new dependency, persistent feed schema, or firewall authority.
+
+Tasks:
+
+- [x] Load an optional bounded local JSONL feed with strict typed records.
+- [x] Validate canonical IP/CIDR indicators, provenance, and expiry.
+- [x] Atomically replace the in-memory snapshot and retain the last valid snapshot after reload failure.
+- [x] Attach at most eight active matches to bounded decisions and persist only the bounded explanation metadata already associated with a decision.
+- [x] Expose feed health through status/diagnostics and show matches in CLI/WebUI decision views.
+- [x] Test expiry, containment, duplicate expiry merge, malformed input, bounded matching, disabled mode, and unchanged policy action.
+- [x] Document that feed presence never changes score, action, eligibility, or firewall state.
+
+Remaining candidate tasks, subject to validated demand:
 
 - [ ] CDN / cloud WAF integrations for proxied deployments.
 - [ ] Central manager for multiple single-host agents.
 - [ ] Signed policy distribution and per-agent authorization.
-- [ ] Threat-intelligence feed ingestion with provenance and expiry.
+- [ ] Remote threat-intelligence feed ingestion with provenance, authentication, retry, rate limits, and expiry.
 - [ ] ASN / country intelligence as optional signals, not automatic standalone ban criteria.
 - [ ] Reputation decay and cross-vhost correlation.
 - [ ] Nginx syslog / journald / Unix-socket event sources.

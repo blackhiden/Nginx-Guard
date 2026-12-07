@@ -23,6 +23,8 @@ const (
 	maxRecentDecisions       = 5_000
 	maxAutomaticQueue        = 4_096
 	maxAutomaticBatch        = 256
+	maxThreatIndicators      = 100_000
+	maxThreatRecordBytes     = 1 << 20
 )
 
 // Validate checks semantic and safety constraints after YAML decoding.
@@ -45,6 +47,7 @@ func (configuration Config) Validate() error {
 	add(validatePolicy(configuration.Policy))
 	add(validateNFTables(configuration.NFTables))
 	add(validateMetrics(configuration.Metrics))
+	add(validateThreatIntelligence(configuration.ThreatIntel))
 
 	return errors.Join(validationErrors...)
 }
@@ -271,6 +274,26 @@ func validateMetrics(metrics MetricsConfig) error {
 		return errors.New("metrics.listen must bind to a loopback address")
 	}
 	return nil
+}
+
+func validateThreatIntelligence(configuration ThreatIntelligenceConfig) error {
+	if !configuration.Enabled {
+		return nil
+	}
+	var validationErrors []error
+	if !filepath.IsAbs(configuration.Path) {
+		validationErrors = append(validationErrors, errors.New("threat_intelligence.path must be an absolute path"))
+	}
+	if configuration.ReloadInterval < time.Second || configuration.ReloadInterval > 24*time.Hour {
+		validationErrors = append(validationErrors, errors.New("threat_intelligence.reload_interval must be between 1s and 24h"))
+	}
+	if configuration.MaxIndicators <= 0 || configuration.MaxIndicators > maxThreatIndicators {
+		validationErrors = append(validationErrors, fmt.Errorf("threat_intelligence.max_indicators must be between 1 and %d", maxThreatIndicators))
+	}
+	if configuration.MaxRecordBytes < 256 || configuration.MaxRecordBytes > maxThreatRecordBytes {
+		validationErrors = append(validationErrors, fmt.Errorf("threat_intelligence.max_record_bytes must be between 256 and %d", maxThreatRecordBytes))
+	}
+	return errors.Join(validationErrors...)
 }
 
 func hasIneligibleSource(sources []SourceConfig) bool {

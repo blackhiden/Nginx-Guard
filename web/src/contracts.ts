@@ -17,6 +17,15 @@ export interface DaemonStatus {
     state: string;
     reason: string;
   };
+  threat_intelligence?: ThreatIntelligenceStatus;
+}
+
+export interface ThreatIntelligenceStatus {
+  enabled: boolean;
+  state: string;
+  indicator_count: number;
+  loaded_at?: string;
+  detail: string;
 }
 
 export interface SourceStatus {
@@ -156,6 +165,13 @@ export interface DecisionSummary {
   reason_code: string;
   explanation: string;
   signals: SignalSummary[];
+  threat_matches?: ThreatMatch[];
+}
+
+export interface ThreatMatch {
+  source: string;
+  indicator: string;
+  expires_at: string;
 }
 
 export interface PolicyResponse {

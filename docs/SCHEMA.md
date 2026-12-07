@@ -554,6 +554,8 @@ The following are not required for the single-host v1 WebUI and should be added 
 - `event_aggregates`: durable hourly / daily summaries for dashboards.
 - `threat_intel_sources`: provenance and freshness for imported feeds.
 
+The selected M7 slice does not add `threat_intel_sources` or any other SQLite table. Threat-intelligence indicators are intentionally operator-file and in-memory state only. The existing `decision_events.explanation_json` can carry bounded match metadata for a decision, but the current implementation does not create a separate durable feed record or feed history.
+
 ## 11. Migration policy
 
 - Every schema change gets a monotonic migration version.

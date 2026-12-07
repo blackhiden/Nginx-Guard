@@ -16,15 +16,16 @@ const (
 
 // Config is the operator-managed YAML configuration.
 type Config struct {
-	Version     int               `yaml:"version"`
-	Runtime     RuntimeConfig     `yaml:"runtime"`
-	Sources     []SourceConfig    `yaml:"sources"`
-	Ingestion   IngestionConfig   `yaml:"ingestion"`
-	Network     NetworkConfig     `yaml:"network"`
-	Aggregation AggregationConfig `yaml:"aggregation"`
-	Policy      PolicyConfig      `yaml:"policy"`
-	NFTables    NFTablesConfig    `yaml:"nftables"`
-	Metrics     MetricsConfig     `yaml:"metrics"`
+	Version     int                      `yaml:"version"`
+	Runtime     RuntimeConfig            `yaml:"runtime"`
+	Sources     []SourceConfig           `yaml:"sources"`
+	Ingestion   IngestionConfig          `yaml:"ingestion"`
+	Network     NetworkConfig            `yaml:"network"`
+	Aggregation AggregationConfig        `yaml:"aggregation"`
+	Policy      PolicyConfig             `yaml:"policy"`
+	NFTables    NFTablesConfig           `yaml:"nftables"`
+	Metrics     MetricsConfig            `yaml:"metrics"`
+	ThreatIntel ThreatIntelligenceConfig `yaml:"threat_intelligence"`
 }
 
 // RuntimeConfig contains daemon-local paths and safe operating mode.
@@ -102,4 +103,13 @@ type NFTablesConfig struct {
 type MetricsConfig struct {
 	Enabled bool   `yaml:"enabled"`
 	Listen  string `yaml:"listen"`
+}
+
+// ThreatIntelligenceConfig describes the optional bounded local feed.
+type ThreatIntelligenceConfig struct {
+	Enabled        bool          `yaml:"enabled"`
+	Path           string        `yaml:"path"`
+	ReloadInterval time.Duration `yaml:"reload_interval"`
+	MaxIndicators  int           `yaml:"max_indicators"`
+	MaxRecordBytes int           `yaml:"max_record_bytes"`
 }

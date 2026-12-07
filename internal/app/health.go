@@ -49,13 +49,23 @@ type User struct {
 
 // Status summarizes daemon state without exposing implementation internals.
 type Status struct {
-	Version        string               `json:"version"`
-	StartedAt      time.Time            `json:"started_at"`
-	Mode           string               `json:"mode"`
-	Health         Health               `json:"health"`
-	Queue          QueueStatus          `json:"queue"`
-	Enforcement    EnforcementStatus    `json:"enforcement"`
-	Reconciliation ReconciliationStatus `json:"reconciliation"`
+	Version        string                   `json:"version"`
+	StartedAt      time.Time                `json:"started_at"`
+	Mode           string                   `json:"mode"`
+	Health         Health                   `json:"health"`
+	Queue          QueueStatus              `json:"queue"`
+	Enforcement    EnforcementStatus        `json:"enforcement"`
+	Reconciliation ReconciliationStatus     `json:"reconciliation"`
+	ThreatIntel    ThreatIntelligenceStatus `json:"threat_intelligence"`
+}
+
+// ThreatIntelligenceStatus reports optional informational feed health.
+type ThreatIntelligenceStatus struct {
+	Enabled        bool       `json:"enabled"`
+	State          string     `json:"state"`
+	IndicatorCount int        `json:"indicator_count"`
+	LoadedAt       *time.Time `json:"loaded_at,omitempty"`
+	Detail         string     `json:"detail"`
 }
 
 // ModePreview reports the server-side checks required before an enforce transition.
@@ -213,6 +223,14 @@ type DecisionSummary struct {
 	ReasonCode    string          `json:"reason_code"`
 	Explanation   string          `json:"explanation"`
 	Signals       []SignalSummary `json:"signals"`
+	ThreatMatches []ThreatMatch   `json:"threat_matches,omitempty"`
+}
+
+// ThreatMatch is a transport-safe informational feed match.
+type ThreatMatch struct {
+	Source    string    `json:"source"`
+	Indicator string    `json:"indicator"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // SignalSummary describes one weighted detection threshold observation.

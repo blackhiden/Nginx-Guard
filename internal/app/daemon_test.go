@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +98,41 @@ func TestNewPersistsPolicySnapshotAndDecisionReference(t *testing.T) {
 	}
 	if clientIP != "203.0.113.8" || policyVersionID != daemon.policySnapshotID {
 		t.Fatalf("durable decision = client %q policy %q", clientIP, policyVersionID)
+	}
+}
+
+func TestPersistDecisionStoresBoundedThreatEnrichmentInExistingExplanation(t *testing.T) {
+	t.Parallel()
+
+	configuration := config.Config{
+		Runtime: config.RuntimeConfig{Mode: config.ModeObserve, Database: filepath.Join(t.TempDir(), "guard.db")},
+		Policy:  config.PolicyConfig{DefaultBanDuration: time.Minute, MaximumActiveBans: 1},
+	}
+	daemon, err := New(context.Background(), configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+	daemon.persistDecision(policy.Decision{
+		ID:          "decision-threat",
+		OccurredAt:  time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC),
+		SourceID:    "nginx-main",
+		ClientIP:    "203.0.113.8",
+		Action:      policy.ActionAllow,
+		ReasonCode:  policy.ReasonNoThreshold,
+		Explanation: "no threshold",
+		ThreatMatches: []policy.ThreatMatch{{
+			Source:    "reviewed-feed",
+			Indicator: "203.0.113.8/32",
+			ExpiresAt: time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC),
+		}},
+	})
+	var explanation string
+	if err := daemon.database.QueryRow("SELECT explanation_json FROM decision_events WHERE id = ?", "decision-threat").Scan(&explanation); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(explanation, "reviewed-feed") || !strings.Contains(explanation, "203.0.113.8/32") {
+		t.Fatalf("explanation = %s, want bounded threat metadata", explanation)
 	}
 }
 

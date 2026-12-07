@@ -27,6 +27,14 @@ type Decision struct {
 	ReasonCode    string          `json:"reason_code"`
 	Explanation   string          `json:"explanation"`
 	Signals       []detect.Signal `json:"signals"`
+	ThreatMatches []ThreatMatch   `json:"threat_matches,omitempty"`
+}
+
+// ThreatMatch is informational enrichment and never changes policy scoring.
+type ThreatMatch struct {
+	Source    string    `json:"source"`
+	Indicator string    `json:"indicator"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // Evaluator owns bounded aggregation state and evaluates one immutable policy document.

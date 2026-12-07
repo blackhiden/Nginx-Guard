@@ -91,6 +91,56 @@ func TestDaemonIngestsCanonicalEventsAndCountsInvalidRecords(t *testing.T) {
 	}
 }
 
+func TestDaemonAddsThreatIntelEnrichmentWithoutChangingPolicyAction(t *testing.T) {
+	t.Parallel()
+
+	directory := t.TempDir()
+	logPath := filepath.Join(directory, "access.json")
+	feedPath := filepath.Join(directory, "threat.jsonl")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(feedPath, []byte(`{"indicator":"203.0.113.10","source":"reviewed-feed","expires_at":"2099-01-01T00:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	daemon, err := New(context.Background(), config.Config{
+		Runtime:     config.RuntimeConfig{Database: filepath.Join(directory, "guard.db"), Mode: config.ModeObserve},
+		Sources:     []config.SourceConfig{{ID: "nginx-main", Type: "file", Path: logPath, Format: "nginx_guard_json", Topology: "direct", Enabled: true}},
+		Ingestion:   config.IngestionConfig{QueueCapacity: 8, MaxRecordBytes: 1024, PollInterval: 10 * time.Millisecond, RecentEvents: 4},
+		ThreatIntel: config.ThreatIntelligenceConfig{Enabled: true, Path: feedPath, ReloadInterval: time.Minute, MaxIndicators: 10, MaxRecordBytes: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+	if err := daemon.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitForApp(t, func() bool {
+		sources, sourceErr := daemon.Sources(context.Background())
+		return sourceErr == nil && len(sources) == 1 && sources[0].State == "ready"
+	})
+	appendLog(t, logPath, `{"time":"2026-12-07T12:00:00Z","client_ip":"203.0.113.10","peer_ip":"203.0.113.10","method":"GET","uri":"/safe","status":200}`+"\n")
+	waitForApp(t, func() bool {
+		decisions, decisionErr := daemon.Decisions(context.Background(), DecisionFilter{Limit: 4})
+		return decisionErr == nil && len(decisions) == 1 && len(decisions[0].ThreatMatches) == 1
+	})
+	decisions, err := daemon.Decisions(context.Background(), DecisionFilter{Limit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decisions[0].Action != "allow" || decisions[0].Score != 0 || decisions[0].ThreatMatches[0].Source != "reviewed-feed" {
+		t.Fatalf("decision = %#v, want unchanged allow action with enrichment", decisions[0])
+	}
+	status, err := daemon.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ThreatIntel.State != "ready" || status.ThreatIntel.IndicatorCount != 1 {
+		t.Fatalf("threat-intelligence status = %#v", status.ThreatIntel)
+	}
+}
+
 func TestDaemonObservesMultipleSourcesConcurrently(t *testing.T) {
 	t.Parallel()
 

@@ -125,6 +125,28 @@ func TestParseRejectsUnsafeRecentDecisionBound(t *testing.T) {
 	}
 }
 
+func TestParseAcceptsBoundedThreatIntelligenceConfiguration(t *testing.T) {
+	t.Parallel()
+
+	input := strings.Replace(validConfiguration, "metrics:\n", "threat_intelligence:\n  enabled: true\n  path: /tmp/nginx-guard/threat.jsonl\n  reload_interval: 1m\n  max_indicators: 20\n  max_record_bytes: 4096\nmetrics:\n", 1)
+	configuration, err := Parse([]byte(input))
+	if err != nil {
+		t.Fatalf("Parse() returned an error: %v", err)
+	}
+	if !configuration.ThreatIntel.Enabled || configuration.ThreatIntel.MaxIndicators != 20 {
+		t.Fatalf("ThreatIntel = %#v", configuration.ThreatIntel)
+	}
+}
+
+func TestParseRejectsUnsafeThreatIntelligenceBounds(t *testing.T) {
+	t.Parallel()
+
+	input := strings.Replace(validConfiguration, "metrics:\n", "threat_intelligence:\n  enabled: true\n  path: relative.jsonl\n  reload_interval: 500ms\n  max_indicators: 0\n  max_record_bytes: 128\nmetrics:\n", 1)
+	if _, err := Parse([]byte(input)); err == nil || !strings.Contains(err.Error(), "threat_intelligence") {
+		t.Fatalf("Parse() error = %v, want threat-intelligence bounds error", err)
+	}
+}
+
 func TestParseRejectsUnsafeIngestionBounds(t *testing.T) {
 	t.Parallel()
 

@@ -32,6 +32,7 @@ import (
 	nginxsource "github.com/nginx-guard/nginx-guard/internal/source/nginx"
 	store "github.com/nginx-guard/nginx-guard/internal/store"
 	sqlitestore "github.com/nginx-guard/nginx-guard/internal/store/sqlite"
+	"github.com/nginx-guard/nginx-guard/internal/threatintel"
 )
 
 // Daemon owns daemon-local dependencies and read-only foundation services.
@@ -47,6 +48,7 @@ type Daemon struct {
 	queue            *pipeline.Queue
 	events           *event.Buffer
 	evaluator        *policy.Evaluator
+	threatIntel      *threatintel.Store
 	decisions        *policy.Buffer
 	decisionWrites   chan policy.Decision
 	automaticQueue   chan automaticWork
@@ -107,6 +109,16 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 	if err != nil {
 		database.Close()
 		return nil, err
+	}
+	threatIntel, err := threatintel.New(threatintel.Config{
+		Enabled:        configuration.ThreatIntel.Enabled,
+		Path:           configuration.ThreatIntel.Path,
+		MaxIndicators:  configuration.ThreatIntel.MaxIndicators,
+		MaxRecordBytes: configuration.ThreatIntel.MaxRecordBytes,
+	}, time.Now)
+	if err != nil {
+		database.Close()
+		return nil, fmt.Errorf("create threat-intelligence store: %w", err)
 	}
 	evaluator, err := policy.NewEvaluator(document)
 	if err != nil {
@@ -179,6 +191,7 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		queue:            pipeline.NewQueue(configuration.Ingestion.QueueCapacity),
 		events:           event.NewBuffer(configuration.Ingestion.RecentEvents),
 		evaluator:        evaluator,
+		threatIntel:      threatIntel,
 		decisions:        policy.NewBuffer(decisionCapacity),
 		decisionWrites:   make(chan policy.Decision, decisionCapacity),
 		automaticQueue:   make(chan automaticWork, automaticQueueCapacity),
@@ -188,6 +201,9 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		sources:          initialSourceHealth(configuration.Sources),
 		sourceCounters:   initialSourceCounters(configuration.Sources),
 		metricCounters:   initialMetricCounters(),
+	}
+	if configuration.ThreatIntel.Enabled {
+		_ = daemon.threatIntel.Reload()
 	}
 	if configuration.NFTables.Enabled {
 		daemon.firewall = adapter
@@ -397,6 +413,10 @@ func (daemon *Daemon) Start(parent context.Context) error {
 	go daemon.processAutomatic(context)
 	daemon.workers.Add(1)
 	go daemon.expirePolicyState(context)
+	if daemon.configuration.ThreatIntel.Enabled {
+		daemon.workers.Add(1)
+		go daemon.reloadThreatIntelligence(context)
+	}
 	for _, configuredSource := range daemon.configuration.Sources {
 		if !configuredSource.Enabled {
 			continue
@@ -449,6 +469,9 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 	if daemon.ingestionState() == "degraded" {
 		serviceState = "degraded"
 	}
+	if feedStatus := daemon.threatIntelligenceStatus(); feedStatus.Enabled && feedStatus.State != "ready" {
+		serviceState = "degraded"
+	}
 	firewallStatus := daemon.FirewallStatus(ctx)
 	return Status{
 		Version:   build.Version,
@@ -467,6 +490,7 @@ func (daemon *Daemon) Status(ctx context.Context) (Status, error) {
 		},
 		Enforcement:    daemon.enforcementStatus(),
 		Reconciliation: daemon.reconciliationStatus(),
+		ThreatIntel:    daemon.threatIntelligenceStatus(),
 	}, nil
 }
 
@@ -892,9 +916,21 @@ func (daemon *Daemon) Decisions(_ context.Context, filter DecisionFilter) ([]Dec
 			ReasonCode:    value.ReasonCode,
 			Explanation:   value.Explanation,
 			Signals:       signals,
+			ThreatMatches: threatMatchSummaries(value.ThreatMatches),
 		})
 	}
 	return summaries, nil
+}
+
+func threatMatchSummaries(matches []policy.ThreatMatch) []ThreatMatch {
+	if len(matches) == 0 {
+		return nil
+	}
+	result := make([]ThreatMatch, 0, len(matches))
+	for _, match := range matches {
+		result = append(result, ThreatMatch{Source: match.Source, Indicator: match.Indicator, ExpiresAt: match.ExpiresAt})
+	}
+	return result
 }
 
 // Diagnostics reports current foundation checks without changing firewall state.
@@ -910,12 +946,18 @@ func (daemon *Daemon) Diagnostics(ctx context.Context) (Diagnostics, error) {
 	if daemon.hasRecoveryError() {
 		checks = append(checks, Check{Name: "manual_block_recovery", State: "warn", Detail: "durable manual block recovery did not complete"})
 	}
+	if feedStatus := daemon.threatIntelligenceStatus(); feedStatus.Enabled && feedStatus.State != "ready" {
+		checks = append(checks, Check{Name: "threat_intelligence", State: "warn", Detail: feedStatus.Detail})
+	}
 	if err := daemon.database.PingContext(ctx); err != nil {
 		checks[2] = Check{Name: "database", State: "fail", Detail: "database health check failed"}
 		return Diagnostics{Overall: "degraded", Checks: checks}, fmt.Errorf("check database health: %w", err)
 	}
 	overall := "ready"
 	if daemon.ingestionState() == "degraded" {
+		overall = "degraded"
+	}
+	if feedStatus := daemon.threatIntelligenceStatus(); feedStatus.Enabled && feedStatus.State != "ready" {
 		overall = "degraded"
 	}
 	return Diagnostics{Overall: overall, Checks: checks}, nil
@@ -942,6 +984,9 @@ func (daemon *Daemon) consume(runContext context.Context, parsers map[string]*ng
 			decision, decisionErr := daemon.evaluator.Evaluate(parsed)
 			if decisionErr != nil {
 				continue
+			}
+			for _, match := range daemon.threatIntel.Match(parsed.ClientIP, time.Now().UTC()) {
+				decision.ThreatMatches = append(decision.ThreatMatches, policy.ThreatMatch{Source: match.Source, Indicator: match.Indicator, ExpiresAt: match.ExpiresAt})
 			}
 			decision.ID = uuid.NewString()
 			decision.Mode = daemon.currentMode()
@@ -1155,6 +1200,24 @@ func (daemon *Daemon) expirePolicyState(context context.Context) {
 	}
 }
 
+func (daemon *Daemon) reloadThreatIntelligence(runContext context.Context) {
+	defer daemon.workers.Done()
+	interval := daemon.configuration.ThreatIntel.ReloadInterval
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-runContext.Done():
+			return
+		case <-ticker.C:
+			_ = daemon.threatIntel.Reload()
+		}
+	}
+}
+
 func timePointer(value time.Time) *time.Time {
 	return &value
 }
@@ -1314,6 +1377,17 @@ func (daemon *Daemon) ingestionDiagnosticDetail() string {
 		return "source workers are starting"
 	default:
 		return "source ingestion has not started"
+	}
+}
+
+func (daemon *Daemon) threatIntelligenceStatus() ThreatIntelligenceStatus {
+	status := daemon.threatIntel.Status()
+	return ThreatIntelligenceStatus{
+		Enabled:        status.Enabled,
+		State:          status.State,
+		IndicatorCount: status.IndicatorCount,
+		LoadedAt:       status.LoadedAt,
+		Detail:         status.Detail,
 	}
 }
 
@@ -1534,9 +1608,10 @@ func (daemon *Daemon) persistDecision(decision policy.Decision) {
 		return
 	}
 	explanation, err := json.Marshal(struct {
-		Explanation string          `json:"explanation"`
-		Signals     []detect.Signal `json:"signals"`
-	}{Explanation: decision.Explanation, Signals: decision.Signals})
+		Explanation   string               `json:"explanation"`
+		Signals       []detect.Signal      `json:"signals"`
+		ThreatMatches []policy.ThreatMatch `json:"threat_matches,omitempty"`
+	}{Explanation: decision.Explanation, Signals: decision.Signals, ThreatMatches: decision.ThreatMatches})
 	if err != nil {
 		return
 	}

@@ -99,4 +99,13 @@ func (configuration *Config) applyDefaults() {
 	if configuration.Policy.AutomaticBatchSize == 0 {
 		configuration.Policy.AutomaticBatchSize = 32
 	}
+	if configuration.ThreatIntel.ReloadInterval == 0 {
+		configuration.ThreatIntel.ReloadInterval = 5 * time.Minute
+	}
+	if configuration.ThreatIntel.MaxIndicators == 0 {
+		configuration.ThreatIntel.MaxIndicators = 10_000
+	}
+	if configuration.ThreatIntel.MaxRecordBytes == 0 {
+		configuration.ThreatIntel.MaxRecordBytes = 8 << 10
+	}
 }

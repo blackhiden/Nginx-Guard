@@ -1,6 +1,6 @@
 # nginx-guard
 
-`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane, the first M5 automatic-mitigation workflow, and the M6 production-hardening slice while preserving a durable observe-only default. The repository includes three separately runnable binaries:
+`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane, the first M5 automatic-mitigation workflow, the M6 production-hardening slice, and the first M7 informational threat-intelligence enrichment slice while preserving a durable observe-only default. The repository includes three separately runnable binaries:
 
 - `nginx-guardd`: daemon that owns application state and will be the only process permitted to control nftables.
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
@@ -9,6 +9,8 @@
 M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-only mode transitions, bounded automatic recommendation queueing and batching, direct-source and client/peer eligibility checks, cooldown and duration escalation bounds, automatic decision result metadata, audit inspection, automatic simulation, durable reconciliation/drift reporting, typed automatic rollback, and authenticated WebUI mode/audit/firewall-posture workflows. A fresh database still starts in `observe`; `enforce` requires an explicit administrator transition and a verified authorized firewall plan.
 
 M6 adds loopback-only daemon liveness/readiness/metrics endpoints, bounded low-cardinality Prometheus metrics, strict daemon configuration permission checks, SQLite permission reassertion, systemd/tmpfiles deployment artifacts, separate daemon/WebUI service identities, reproducible release scripts, an Nginx structured-log example, and the production runbook in `docs/OPERATIONS.md`. The repository does not install services or modify a host firewall or Nginx configuration.
+
+M7 adds an optional local JSONL threat-intelligence feed. Validated IP/CIDR indicators carry a bounded provenance string and expiry time, are held only in memory, and are attached to recent decision explanations for operator review. Feed matches never change policy scores or actions, never make a source eligible, never create or extend a block, and never write nftables. An enabled feed with no valid snapshot is reported as degraded while the last valid snapshot remains available; readiness and enforcement gates remain independent of this informational signal.
 
 ## Quick start
 
@@ -93,6 +95,16 @@ nginx-guard user password-reset USER --password-stdin [--socket PATH]
 
 `events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate. `policy mode preview` is a server-side dry-run; `policy mode set enforce` is administrator-only and refuses unsafe topology, ownership, or authorization state. `policy automatic-plan` runs the same server-side eligibility gates without creating bans or changing nftables. `firewall reconcile` performs a fresh administrator-authorized inspection of only the configured owned resources; the WebUI reads the cached bounded result, and automatic polling also refreshes it through the daemon lifecycle. `automatic rollback --yes` removes only active automatic blocks through the typed mutator and records confirmed revocations.
 
+### Optional threat-intelligence feed
+
+Set `threat_intelligence.enabled: true` and point `threat_intelligence.path` at a daemon-readable regular file. Each non-empty line must be one JSON object with exactly these fields:
+
+```json
+{"indicator":"203.0.113.8/32","source":"reviewed-feed","expires_at":"2026-12-07T13:00:00Z"}
+```
+
+The daemon validates addresses with `net/netip`, canonicalizes host addresses to `/32` or `/128`, ignores already expired records, collapses duplicates by source and indicator, and enforces the configured indicator and record-size limits. Reloads are whole-file replacements. A malformed, unreadable, oversized, or expired-only file never replaces the last valid snapshot. Feed state is in-memory and is not recovered from SQLite. Use the decisions view, `decisions list`, `status`, and `doctor` to inspect enrichment and feed health. The feed is advisory only and is never an automatic standalone ban criterion.
+
 ## M4 manual mitigation workflow
 
 Manual blocks are temporary exact host addresses only: an address or its explicit `/32` (IPv4) or `/128` (IPv6) form. Wider CIDRs are accepted for allowlists but deliberately refused for blocks because the M3 owned timeout sets are exact-address sets, not interval sets. Protected, trusted-proxy, loopback, link-local, multicast, unspecified, private/internal, and allowlisted targets are refused before persistence or a firewall operation.
@@ -144,6 +156,7 @@ If the daemon is unavailable while automatic enforcement is active, do not modif
 - The live parser feeds bounded rolling windows keyed by normalized client IP. Host scope combines configured sources and vhosts; a per-vhost override isolates its own vhost key.
 - Policies support weighted request-rate, 401/403/404/429 status-ratio, path-diversity, method-burst, and Nginx connection-request-burst signals. Every active signal reports its observed value, threshold, window, weight, stable code, and explanation.
 - The evaluator returns `allow`, `observe`, or `recommend_block`. In `observe` and `manual`, `recommend_block` remains informational. In `enforce`, eligible direct-source recommendations enter a bounded automatic queue and typed batch mutator; protected, allowlisted, proxied, peer-mismatched, duplicate, cooldown, capacity, drifted, and degraded decisions are skipped with durable reasons.
+- Optional threat-intelligence matches are attached to bounded decision explanations with source, canonical indicator, and expiry. They are informational metadata only and do not change score, action, topology eligibility, automatic queueing, durable enforcement, or nftables state.
 - Recent decisions remain in a fixed-capacity in-memory ring buffer for low-latency inspection. M4 also persists bounded decision explanations asynchronously with an immutable policy snapshot; raw log lines and sensitive fields remain excluded.
 - `GET /v1/policy` and `GET /v1/decisions` are daemon-only Unix-socket API routes. Decisions support bounded source, client IP, vhost, and action filtering.
 - `GET /v1/automatic` returns a bounded server-side automatic plan with eligibility explanations and no side effects. `GET /v1/firewall/reconcile` returns the cached reconciliation state; `POST /v1/firewall/reconcile` requires administrator firewall authorization and performs a fresh inspection. `POST /v1/automatic/rollback` is administrator-only and audited.
@@ -170,6 +183,7 @@ If the daemon is unavailable while automatic enforcement is active, do not modif
 - Passwords use Argon2id (`m=65536 KiB`, `t=3`, `p=1`); browser session and CSRF tokens are opaque and only their hashes are persisted.
 - The WebUI server accepts loopback addresses only. All operational browser routes require an authenticated server-side session; state changes also require CSRF and same-origin validation.
 - Raw Nginx records, cookies, authorization headers, request bodies, and query strings are not persisted.
+- Threat-intelligence indicators are not persisted. The daemon retains only the bounded current in-memory snapshot and exposes no configured feed filesystem path through status, diagnostics, CLI, or WebUI.
 
 ## Validation status
 

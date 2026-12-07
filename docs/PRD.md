@@ -13,6 +13,8 @@
 
 The product combines Nginx's application-layer visibility with the kernel's network-layer enforcement. It provides an operator-facing CLI and WebUI, explainable detection policies, manual and opt-in automatic blocking, and an audit trail.
 
+The first selected M7 extension adds optional local threat-intelligence enrichment for operator review. It is bounded, expiring, provenance-bearing, observe-first metadata only. It does not replace topology validation or grant any firewall authority.
+
 The WebUI is part of the initial product release. It is developed incrementally alongside the daemon and CLI, not deferred to a later phase. Both interfaces use the same application services and policy model.
 
 ## 2. Problem statement
@@ -47,6 +49,7 @@ The product should make safe observation useful before automatic enforcement is 
 - Provide a CLI and authenticated WebUI in v1.
 - Preserve operator trust through dry-run, allowlists, protected networks, audit records, and safe recovery.
 - Keep raw request data collection and durable storage minimal by default.
+- Allow operators to review optional threat-intelligence provenance and expiry alongside bounded decisions without making feed presence an enforcement criterion.
 
 ### Success measures
 
@@ -143,6 +146,7 @@ The initial product is intended for one Linux host managed by one local administ
 - Multi-host central management or agent fleet orchestration.
 - Cloud WAF, CDN, or external firewall API enforcement.
 - Kubernetes, container bridge, or generic `forward`-hook enforcement.
+- Remote threat-intelligence transport and automatic blocking based on feed presence.
 - Request-body inspection, TLS decryption, CAPTCHA, browser challenges, or bot fingerprinting.
 - Machine-learning detection as a prerequisite for useful operation.
 - Permanent bans generated automatically.

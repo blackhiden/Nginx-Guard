@@ -301,4 +301,78 @@ describe("authenticated WebUI", () => {
     );
     expect(document.body.textContent).not.toContain("FIXTURE PREVIEW");
   });
+
+  it("renders threat-intelligence matches as informational decision context", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    const responses: Record<string, unknown> = {
+      ...dashboardResponses,
+      "/api/v1/status": {
+        status: {
+          ...(dashboardResponses["/api/v1/status"] as { status: object })
+            .status,
+          threat_intelligence: {
+            enabled: true,
+            state: "ready",
+            indicator_count: 1,
+            loaded_at: "2026-12-07T12:00:00Z",
+            detail: "bounded local feed is loaded",
+          },
+        },
+      },
+      "/api/v1/decisions": {
+        decisions: [
+          {
+            occurred_at: "2026-12-07T12:00:00Z",
+            policy_id: "default",
+            policy_version: 1,
+            source_id: "nginx-main",
+            scope: "host",
+            client_ip: "203.0.113.8",
+            action: "allow",
+            score: 0,
+            reason_code: "no_policy_threshold_met",
+            explanation: "No threshold was met.",
+            signals: [],
+            threat_matches: [
+              {
+                source: "reviewed-feed",
+                indicator: "203.0.113.8/32",
+                expires_at: "2026-12-07T13:00:00Z",
+              },
+            ],
+          },
+        ],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input === "/api/v1/auth/session")
+          return Promise.resolve(
+            response({
+              principal: {
+                user_id: "viewer",
+                username: "viewer",
+                role: "viewer",
+                session_id: "session",
+              },
+            }),
+          );
+        return Promise.resolve(response(responses[input]));
+      }),
+    );
+
+    await import("./main");
+    window.location.hash = "#/decisions";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "Informational threat-intelligence matches",
+      ),
+    );
+    expect(document.body.textContent).toContain("reviewed-feed");
+    expect(document.body.textContent).toContain(
+      "do not change score, action, eligibility, or firewall state",
+    );
+  });
 });

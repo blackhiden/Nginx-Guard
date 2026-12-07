@@ -65,3 +65,12 @@ nftables:
 metrics:
   enabled: false
   listen: 127.0.0.1:9817
+
+# Optional local JSONL threat-intelligence enrichment. Matches are informational
+# only and never change scores, automatic eligibility, or firewall state.
+threat_intelligence:
+  enabled: false
+  path: /etc/nginx-guard/threat-intelligence.jsonl
+  reload_interval: 5m
+  max_indicators: 10000
+  max_record_bytes: 8192

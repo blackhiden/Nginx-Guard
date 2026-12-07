@@ -558,6 +558,36 @@ a:focus-visible {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.8rem;
 }
+.decision-enrichment {
+  margin-top: 1rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+.decision-enrichment strong {
+  font-size: 0.8125rem;
+}
+.decision-enrichment ul {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.65rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.decision-enrichment li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  color: var(--on-surface-muted);
+  font-size: 0.8125rem;
+}
+.decision-enrichment p {
+  margin: 0.65rem 0 0;
+  color: var(--on-surface-muted);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
 .signal-list {
   display: grid;
   gap: 0.4rem;
