@@ -16,7 +16,7 @@ The script uses `go build -trimpath`, injects `internal/build.Version`, builds a
 
 ## GitHub Actions release
 
-`.github/workflows/release.yml` builds and publishes the Linux `amd64` bundle when a valid `v`-prefixed semantic-version tag is pushed. The workflow runs `make verify` and Go race tests, builds the bundle using the tag as `NGINX_GUARD_VERSION`, runs the release verifier and checks the CLI's embedded version, then attaches a `.tar.gz` bundle and SHA-256 checksum to a GitHub Release with generated notes. Semantic-version prerelease tags are published as prereleases. The build job has read-only repository permissions; only the publish job receives `contents: write`. The repository or organization Actions policy must allow that job-level token permission.
+`.github/workflows/release.yml` builds and publishes the Linux `amd64` bundle when a valid `v`-prefixed semantic-version tag is pushed. The workflow runs `make verify` and Go race tests, builds the bundle using the tag as `NGINX_GUARD_VERSION`, runs the release verifier and checks the CLI's embedded version, then attaches a `.tar.gz` bundle and SHA-256 checksum to a GitHub Release with generated notes. The publish job checks out the triggering tag before running `gh release create --verify-tag`, which needs a local Git repository and tag. Semantic-version prerelease tags are published as prereleases. The build job has read-only repository permissions; only the publish job receives `contents: write`. The repository or organization Actions policy must allow that job-level token permission.
 
 To publish, create and push a version tag after the commit is ready:
 

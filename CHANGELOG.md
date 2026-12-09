@@ -4,6 +4,10 @@ All notable changes to this project are recorded in this file.
 
 ## Unreleased
 
+### Fixed
+
+- Release publishing now checks out the triggering tag in the publish job so `gh release create --verify-tag` runs inside a Git repository.
+
 ### Added
 
 - Tag-triggered GitHub Actions release workflow: validates and builds the Linux amd64 release bundle, verifies its embedded version, and publishes a tarball plus SHA-256 checksum with generated release notes using a separate least-privilege publish job.
