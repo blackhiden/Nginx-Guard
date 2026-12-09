@@ -8,7 +8,7 @@
 
 M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-only mode transitions, bounded automatic recommendation queueing and batching, direct-source and client/peer eligibility checks, cooldown and duration escalation bounds, automatic decision result metadata, audit inspection, automatic simulation, durable reconciliation/drift reporting, typed automatic rollback, and authenticated WebUI mode/audit/firewall-posture workflows. A fresh database still starts in `observe`; `enforce` requires an explicit administrator transition and a verified authorized firewall plan.
 
-M6 adds loopback-only daemon liveness/readiness/metrics endpoints, bounded low-cardinality Prometheus metrics, strict daemon configuration permission checks, SQLite permission reassertion, systemd/tmpfiles deployment artifacts, separate daemon/WebUI service identities, reproducible release scripts, an Nginx structured-log example, and the production runbook in `docs/OPERATIONS.md`. The repository does not install services or modify a host firewall or Nginx configuration.
+M6 adds loopback-only daemon liveness/readiness/metrics endpoints, bounded low-cardinality Prometheus metrics, strict daemon configuration permission checks, SQLite permission reassertion, systemd/tmpfiles deployment artifacts, separate daemon/CLI/WebUI identities, reproducible release scripts, an optional Debian systemd installer, an Nginx structured-log example, and the production runbook in `docs/OPERATIONS.md`. Builds and tests do not install or activate services; explicitly running the installer enables and starts the daemon and WebUI without modifying nftables or Nginx configuration.
 
 M7 adds an optional local JSONL threat-intelligence feed. Validated IP/CIDR indicators carry a bounded provenance string and expiry time, are held only in memory, and are attached to recent decision explanations for operator review. Feed matches never change policy scores or actions, never make a source eligible, never create or extend a block, and never write nftables. An enabled feed with no valid snapshot is reported as degraded while the last valid snapshot remains available; readiness and enforcement gates remain independent of this informational signal.
 
@@ -23,6 +23,28 @@ make build
 cp configs/config.example.yaml /tmp/nginx-guard.yaml
 chmod 0640 /tmp/nginx-guard.yaml
 ```
+
+### Debian-based installation
+
+Build or unpack a release bundle, then run its installer as root:
+
+```bash
+sudo ./install-debian.sh
+```
+
+The installer creates locked `nginx-guard` (daemon), `nginx-guard-cli` (direct CLI peer), and `nginx-guard-web` (WebUI) accounts. It installs the packaged binaries, WebUI assets, configuration, policy, hardened systemd units, and tmpfiles rules, then enables both units and starts or restarts them. It initializes a missing configuration with the installed socket/database paths and distinct CLI/WebUI UIDs, but refuses an existing configuration whose paths or peer UIDs do not match instead of silently rewriting it. `--no-start` installs and enables the units but skips starting/restarting them; already-running services are left running. The installer does not configure Nginx, authorize firewall changes, or enable nftables; a new config uses `topology: observe_only` and `nftables.enabled: false`.
+
+Create the first WebUI administrator by supplying the password on standard input to the reserved CLI identity:
+
+```bash
+sudo -v
+
+read -r -s -p 'Admin password: ' password; printf '\n'
+printf '%s\n' "$password" | sudo -n -u nginx-guard-cli /usr/libexec/nginx-guard/nginx-guard user bootstrap --username admin --password-stdin
+unset password
+```
+
+The CLI account is locked for interactive login; use `sudo -u nginx-guard-cli` for CLI requests. The password is not placed in the command arguments. Configure and validate the structured Nginx log separately using `docs/OPERATIONS.md`. Use `--no-start` to install and enable the units while deferring their start until a later boot. For a staging installation that must not enable services, install the files and units through your package/deployment workflow without running the installer.
 
 For a local daemon, edit the copied configuration so `runtime.socket` and `runtime.database` point to writable temporary locations, then run:
 

@@ -27,12 +27,13 @@ dist/
 ├── nginx-guardd.service
 ├── nginx-guard-web.service
 ├── nginx-guard.tmpfiles
+├── install-debian.sh
 ├── nginx/
 ├── prometheus/
 └── BUILD-METADATA
 ```
 
-Package metadata must install the binaries, static assets, service identities, filesystem paths, systemd units, and tmpfiles entry without embedding host state. The CLI is not granted a capability. The WebUI is not granted `CAP_NET_ADMIN` and never receives SQLite access. The daemon unit alone is allowed the nftables netlink family.
+The Debian installer creates locked `nginx-guard` daemon, `nginx-guard-cli`, and `nginx-guard-web` identities; installs the binaries, assets, safe first-run configuration, systemd units, and tmpfiles entry; and enables both units, starting or restarting both services unless `--no-start` is supplied (which leaves already-running services untouched). It preserves existing database state and refuses existing configuration whose socket/database/peer UID values do not match the packaged service layout. The initial configuration uses `observe_only` sources and keeps nftables disabled. The CLI is not granted a capability. The WebUI is not granted `CAP_NET_ADMIN` and never receives SQLite access. The daemon unit alone is allowed the nftables netlink family.
 
 ## Verification checklist
 

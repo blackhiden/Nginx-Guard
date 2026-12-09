@@ -340,12 +340,12 @@ Run one long-lived daemon. The CLI should not need `CAP_NET_ADMIN`; it sends req
 
 Recommended deployment:
 
-- Dedicated system account: `nginx-guard`.
+- Dedicated daemon account: `nginx-guard`; the Debian installer also creates locked `nginx-guard-cli` and `nginx-guard-web` accounts.
 - Daemon access to read Nginx access logs through a read-only group.
 - `CAP_NET_ADMIN` granted only to the daemon service, using systemd capability restrictions where practical.
-- Unix socket under `/run/nginx-guard/daemon.sock` with restrictive ownership and mode (for example, `0660`).
+- Unix socket under `/run/nginx-guard/daemon.sock` with restrictive ownership and mode `0660`; CLI and WebUI accounts receive group access but are independently checked by UID.
 - Peer credential checks (`SO_PEERCRED` on Linux) in addition to filesystem permissions for privileged commands.
-- Distinct configured UID allowlists: direct CLI mutations require `runtime.control_uids`; browser forwarding requires `runtime.web_uids`; the allowlists must not overlap.
+- Distinct configured UID allowlists: direct CLI mutations require the reserved CLI UID in `runtime.control_uids`; browser forwarding requires the WebUI UID in `runtime.web_uids`; the allowlists must not overlap.
 - Configuration under `/etc/nginx-guard/` and state under `/var/lib/nginx-guard/`.
 - No public-facing listener in v1; the separate WebUI HTTP process binds to loopback by default.
 - Structured logs to journald / stderr.

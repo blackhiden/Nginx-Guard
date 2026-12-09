@@ -58,3 +58,52 @@ func TestTmpfilesAndNginxExampleDeclareSafePaths(t *testing.T) {
 		t.Fatal("Nginx example records request_uri and may retain query strings")
 	}
 }
+
+func TestDebianInstallerKeepsControlPeersSeparateAndActivatesBothServices(t *testing.T) {
+	installer, err := os.ReadFile("debian/install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installerText := string(installer)
+	for _, expected := range []string{
+		"DAEMON_USER=nginx-guard",
+		"CLI_USER=nginx-guard-cli",
+		"WEB_USER=nginx-guard-web",
+		"usermod --append --groups \"$SERVICE_GROUP\" \"$CLI_USER\"",
+		"usermod --append --groups \"$SERVICE_GROUP\" \"$WEB_USER\"",
+		"usermod --append --groups \"$LOG_GROUP\" \"$DAEMON_USER\"",
+		"control_uids: [$CLI_UID]",
+		"web_uids: [$WEB_UID]",
+		"topology: observe_only",
+		"/^nftables:$/,/^[^ ]/s|^  enabled: .*|  enabled: false|",
+		"systemctl enable nginx-guardd.service nginx-guard-web.service",
+		"systemctl restart nginx-guardd.service",
+		"systemctl restart nginx-guard-web.service",
+	} {
+		if !strings.Contains(installerText, expected) {
+			t.Errorf("Debian installer missing %q", expected)
+		}
+	}
+	for _, forbidden := range []string{"nft flush", "flush ruleset", "CAP_NET_ADMIN"} {
+		if strings.Contains(installerText, forbidden) {
+			t.Errorf("Debian installer must not contain firewall operation %q", forbidden)
+		}
+	}
+}
+
+func TestReleaseBundleIncludesDebianInstaller(t *testing.T) {
+	buildScript, err := os.ReadFile("release/build.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(buildScript), "install -m 0755 deploy/debian/install.sh dist/install-debian.sh") {
+		t.Fatal("release build does not package the Debian installer")
+	}
+	verifyScript, err := os.ReadFile("release/verify.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(verifyScript), `test -x "$artifact/install-debian.sh"`) {
+		t.Fatal("release verification does not require the executable Debian installer")
+	}
+}

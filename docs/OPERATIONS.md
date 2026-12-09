@@ -6,7 +6,7 @@ This runbook describes a supported Linux deployment shape for the current M6 har
 
 - Run the daemon only on a validated Linux host where the Nginx logged client address is the address visible at the intended nftables input hook.
 - Keep proxied and observe-only sources ineligible for automatic blocks.
-- Do not modify the host firewall, Nginx configuration, or system services from this repository checkout.
+- Do not modify the host firewall or Nginx configuration from this repository checkout. System services are installed only when an operator explicitly runs the packaged Debian installer.
 - Never run `nft flush ruleset`, broad table deletion, arbitrary nftables expressions, or shell fragments supplied by an operator.
 - Run destructive firewall tests only in the private user/network-namespace harness or a disposable VM.
 - Treat the optional threat-intelligence feed as operator context only. It never authorizes a block, changes a score, or makes a proxied/observe-only source enforceable.
@@ -21,6 +21,13 @@ Create these identities through the distribution's account-management procedure,
 | `nginx-guard-web` | browser-facing HTTP bridge | WebUI assets and daemon socket; no SQLite, no nftables, no capabilities |
 | CLI operator | local API client | daemon socket only, according to `runtime.control_uids` and socket permissions |
 | `nginx-guard-logs` | read-only Nginx log group | Nginx access-log files only |
+| `nginx-guard-cli` | locked direct-control CLI peer | daemon socket and the UID in `runtime.control_uids` |
+
+For Debian-based systems running systemd, release bundles include `install-debian.sh`. Run it as root from the unpacked bundle to create the daemon, CLI, and WebUI identities, install binaries/assets/configuration/policy and the existing hardened service units, then enable both units and start or restart both services. `--no-start` installs and enables both units but skips starting/restarting them; already-running services are left running. The installer does not change Nginx configuration or nftables state. A fresh config remains observe-only, sets `nftables.enabled: false`, uses `topology: observe_only`, and contains distinct numeric UIDs for the CLI and WebUI peers.
+
+The installer does not replace an existing config or database. It validates an existing config and refuses to activate services if the socket path, database path, or configured peer UIDs differ from its installed layout. Review those values and update the config intentionally before rerunning. The CLI service account has no interactive login; invoke CLI commands with `sudo -u nginx-guard-cli /usr/libexec/nginx-guard/nginx-guard ...`. Bootstrap the first administrator with `user bootstrap --password-stdin`; the installer never creates or prints credentials.
+
+The installer creates the `nginx-guard-logs` group but does not edit Nginx or grant the daemon write access to log/configuration files. Configure the target Nginx log with the documented structured format and ensure the daemon can read it through the approved log group before expecting source events.
 
 Install the binaries under `/usr/libexec/nginx-guard/`, static assets under `/usr/share/nginx-guard/web/`, configuration under `/etc/nginx-guard/`, and durable state under `/var/lib/nginx-guard/`. Install the unit files under the host's systemd unit directory and the tmpfiles file under the host's tmpfiles.d directory.
 

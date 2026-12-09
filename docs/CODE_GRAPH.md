@@ -167,7 +167,8 @@ nginx-guard/
 │   ├── nginx/                         # Reviewed structured access-log example
 │   ├── prometheus/                    # Local scrape example
 │   ├── release/                       # Reproducible build and artifact checks
-│   └── systemd/                       # Daemon/WebUI identity and sandbox units
+│   ├── systemd/                       # Daemon/WebUI identity and sandbox units
+│   └── debian/                        # Debian release-bundle systemd installer
 ├── docs/
 │   ├── PRD.md
 │   ├── ARCHITECTURE.md

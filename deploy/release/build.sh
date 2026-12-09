@@ -18,5 +18,6 @@ mkdir -p dist/configs/policies.d
 cp configs/config.example.yaml dist/configs/
 cp configs/web-abuse-default.example.yaml dist/configs/policies.d/
 cp deploy/systemd/*.service deploy/systemd/*.tmpfiles dist/
+install -m 0755 deploy/debian/install.sh dist/install-debian.sh
 cp -R deploy/nginx deploy/prometheus dist/
 printf '%s\n' "version=${version}" "commit=${commit}" "build_date=${date}" > dist/BUILD-METADATA

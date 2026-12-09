@@ -179,6 +179,7 @@ Tasks:
 - [x] Add Nginx example configuration and validation checklist.
 - [ ] Test reboot, daemon crash, nftables restart, database outage, log rotation, and full disk behavior.
 - [x] Add package / binary release process.
+- [x] Add Debian installer for separate daemon, CLI, and WebUI accounts and systemd activation.
 - [ ] Add security review for parser, API, config, firewall adapter, authentication, and WebUI.
 - [ ] Add UI session expiry, logout, CSRF, origin, cookie, and request-size tests.
 - [x] Keep the HTTP listener bound to loopback by default and document reverse-proxy TLS deployment.

@@ -1,14 +1,14 @@
 version: 1
 
 runtime:
-  socket: /run/nginx-guard/daemon.sock
-  database: /var/lib/nginx-guard/guard.db
+  socket: /tmp/nginx-guard/daemon.sock
+  database: /tmp/nginx-guard/guard.db
   log_level: info
   mode: observe
   # Add only the local OS UIDs approved for direct privileged CLI operations.
-  control_uids: []
+  control_uids: [1000]
   # Add only the UID used by the separate unprivileged nginx-guard-web process.
-  web_uids: []
+  web_uids: [33]
 
 sources:
   - id: nginx-main

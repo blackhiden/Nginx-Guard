@@ -9,7 +9,9 @@ test -x "$artifact/bin/nginx-guard-web"
 test -f "$artifact/nginx-guardd.service"
 test -f "$artifact/nginx-guard-web.service"
 test -f "$artifact/nginx-guard.tmpfiles"
+test -x "$artifact/install-debian.sh"
 test -f "$artifact/BUILD-METADATA"
+sh -n "$artifact/install-debian.sh"
 
 if find "$artifact" -type f \( -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' -o -name '*.log' -o -name '*.jsonl' \) | grep -q .; then
     echo "release contains runtime data" >&2

@@ -28,7 +28,9 @@ The daemon enforces restrictive configuration permissions when started. For a lo
 To inspect packaging artifacts without installing anything:
 
 ```bash
-sh -n deploy/release/build.sh deploy/release/verify.sh
+sh -n deploy/debian/install.sh
+sh -n deploy/release/build.sh
+sh -n deploy/release/verify.sh
 systemd-analyze verify deploy/systemd/nginx-guardd.service deploy/systemd/nginx-guard-web.service
 ```
 

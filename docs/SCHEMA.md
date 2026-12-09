@@ -368,7 +368,7 @@ runtime:
   web_uids: [1002]     # Separate nginx-guard-web process UID
 ```
 
-Both lists default to empty, which keeps M4 mutation routes fail-closed. Values must be non-negative and unique, and no UID may appear in both lists. Socket filesystem permissions remain necessary but do not replace Linux `SO_PEERCRED` checks.
+Both lists default to empty, which keeps M4 mutation routes fail-closed. Values must be non-negative and unique, and no UID may appear in both lists. Socket filesystem permissions remain necessary but do not replace Linux `SO_PEERCRED` checks. The Debian installer sets `control_uids` to its locked `nginx-guard-cli` account and `web_uids` to its separate locked `nginx-guard-web` account; the daemon UID is in neither list.
 
 ### Source record
 
