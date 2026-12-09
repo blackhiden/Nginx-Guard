@@ -24,9 +24,42 @@ cp configs/config.example.yaml /tmp/nginx-guard.yaml
 chmod 0640 /tmp/nginx-guard.yaml
 ```
 
+### Build a Debian release bundle
+
+On a Debian build machine, install the basic build tools:
+
+```bash
+sudo apt update
+sudo apt install -y build-essential ca-certificates git golang-go nodejs npm
+```
+
+Check that the installed Go version meets the `go 1.26.0` requirement in `go.mod` and that Node.js is version 22 or newer. Debian's package versions may be older; if so, use a newer package source supported by your Debian release before continuing. Install pnpm 10 with npm:
+
+```bash
+go version
+node --version
+sudo npm install --global pnpm@10
+pnpm --version
+```
+
+Run the following from the repository root. Replace the example release version with the version you are building:
+
+```bash
+make verify
+
+export NGINX_GUARD_VERSION=v0.1.0
+export NGINX_GUARD_COMMIT="$(git rev-parse HEAD)"
+export NGINX_GUARD_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+./deploy/release/build.sh
+
+./deploy/release/verify.sh dist
+```
+
+The release script builds all three Go binaries and the WebUI, then writes the installable bundle to `dist/`. It installs frontend dependencies from the pinned lockfile. **It removes and recreates an existing `dist/` directory**, so move any release artifact there before rebuilding. Copy the verified `dist/` bundle to the Debian systemd host where you intend to install nginx-guard.
+
 ### Debian-based installation
 
-Build or unpack a release bundle, then run its installer as root:
+From the root of the unpacked release bundle, run its installer as root:
 
 ```bash
 sudo ./install-debian.sh
