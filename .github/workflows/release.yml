@@ -1,0 +1,123 @@
+name: Release bundle
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and verify Linux release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must be a semantic version beginning with v: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.4.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install WebUI dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Run project checks
+        run: make verify
+
+      - name: Run Go race tests
+        run: go test -race ./...
+
+      - name: Build release bundle
+        env:
+          NGINX_GUARD_VERSION: ${{ github.ref_name }}
+          NGINX_GUARD_COMMIT: ${{ github.sha }}
+        run: |
+          export NGINX_GUARD_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ./deploy/release/build.sh
+
+      - name: Verify release bundle
+        run: |
+          ./deploy/release/verify.sh dist
+          test "$(dist/bin/nginx-guard version)" = "$GITHUB_REF_NAME"
+
+      - name: Create archive and checksum
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          archive="nginx-guard-${RELEASE_TAG}-linux-amd64.tar.gz"
+          tar -C dist -czf "$archive" .
+          sha256sum "$archive" > "${archive}.sha256"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "checksum=${archive}.sha256" >> "$GITHUB_OUTPUT"
+        id: package
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets
+
+      - name: Publish release and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          prerelease_flag=()
+          version_without_build=${RELEASE_TAG%%+*}
+          if [[ "$version_without_build" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" release-assets/* \
+            --verify-tag \
+            --title "nginx-guard ${RELEASE_TAG}" \
+            --generate-notes \
+            "${prerelease_flag[@]}"

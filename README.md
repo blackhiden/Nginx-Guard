@@ -55,7 +55,7 @@ export NGINX_GUARD_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ./deploy/release/verify.sh dist
 ```
 
-The release script builds all three Go binaries and the WebUI, then writes the installable bundle to `dist/`. It installs frontend dependencies from the pinned lockfile. **It removes and recreates an existing `dist/` directory**, so move any release artifact there before rebuilding. Copy the verified `dist/` bundle to the Debian systemd host where you intend to install nginx-guard.
+The release script builds all three Go binaries and the WebUI, then writes the installable bundle to `dist/`. It installs frontend dependencies from the pinned lockfile. **It removes and recreates an existing `dist/` directory**, so move any release artifact there before rebuilding. Copy the verified `dist/` bundle to the Debian systemd host where you intend to install nginx-guard. For automated GitHub Releases, push a `v*` version tag; the release workflow runs checks and attaches a Linux `amd64` bundle and SHA-256 checksum. See [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ### Debian-based installation
 

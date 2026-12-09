@@ -107,3 +107,40 @@ func TestReleaseBundleIncludesDebianInstaller(t *testing.T) {
 		t.Fatal("release verification does not require the executable Debian installer")
 	}
 }
+
+func TestGitHubReleaseWorkflowScopesWritePermissionToPublishJob(t *testing.T) {
+	workflow, err := os.ReadFile("../.github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowText := string(workflow)
+	for _, expected := range []string{
+		"tags:\n      - 'v*'",
+		"contents: read",
+		"make verify",
+		"go test -race ./...",
+		"deploy/release/verify.sh dist",
+		"sha256sum",
+		"gh release create",
+		"--verify-tag",
+	} {
+		if !strings.Contains(workflowText, expected) {
+			t.Errorf("release workflow missing %q", expected)
+		}
+	}
+	buildStart := strings.Index(workflowText, "\n  build:\n")
+	publishStart := strings.Index(workflowText, "\n  publish:\n")
+	if buildStart < 0 || publishStart <= buildStart {
+		t.Fatal("release workflow must define build before publish jobs")
+	}
+	buildJob := workflowText[buildStart:publishStart]
+	publishJob := workflowText[publishStart:]
+	if strings.Contains(buildJob, "contents: write") {
+		t.Fatal("build job must not have repository write permission")
+	}
+	for _, expected := range []string{"needs: build", "contents: write"} {
+		if !strings.Contains(publishJob, expected) {
+			t.Errorf("publish job missing %q", expected)
+		}
+	}
+}

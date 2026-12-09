@@ -6,6 +6,8 @@ All notable changes to this project are recorded in this file.
 
 ### Added
 
+- Tag-triggered GitHub Actions release workflow: validates and builds the Linux amd64 release bundle, verifies its embedded version, and publishes a tarball plus SHA-256 checksum with generated release notes using a separate least-privilege publish job.
+
 - Debian-based installer for built release bundles. It creates separate locked daemon, CLI, and WebUI accounts; installs the existing hardened systemd units and tmpfiles configuration; initializes an observe-only/`nftables.enabled: false` config with distinct peer UIDs; and enables both units, starting or restarting them when explicitly invoked. Existing configuration and database state are preserved, and mismatched existing config paths/UIDs fail closed.
 - M7 informational threat-intelligence slice: optional bounded local JSONL feed with canonical IP/CIDR indicators, provenance and expiry, atomic reload with last-known-good retention, degraded feed diagnostics, bounded decision enrichment, and explicit non-enforcement semantics. No new dependency, SQLite migration, outbound network client, credential path, or nftables behavior was added.
 - M6 production-hardening slice: strict daemon configuration and SQLite permissions, daemon-owned bounded Prometheus metrics, liveness/readiness reason codes, loopback operational endpoints, daemon-only capability systemd unit, unprivileged WebUI unit, tmpfiles layout, structured Nginx log example, reproducible release scripts, and production backup/recovery/runbook documentation. Operational failure soak evidence and full M6 exit criteria remain open.

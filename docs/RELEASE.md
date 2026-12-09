@@ -14,6 +14,19 @@ NGINX_GUARD_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 
 The script uses `go build -trimpath`, injects `internal/build.Version`, builds all three Go binaries, builds the frontend from `pnpm-lock.yaml`, and copies only deployment examples and configuration templates into `dist/`.
 
+## GitHub Actions release
+
+`.github/workflows/release.yml` builds and publishes the Linux `amd64` bundle when a valid `v`-prefixed semantic-version tag is pushed. The workflow runs `make verify` and Go race tests, builds the bundle using the tag as `NGINX_GUARD_VERSION`, runs the release verifier and checks the CLI's embedded version, then attaches a `.tar.gz` bundle and SHA-256 checksum to a GitHub Release with generated notes. Semantic-version prerelease tags are published as prereleases. The build job has read-only repository permissions; only the publish job receives `contents: write`. The repository or organization Actions policy must allow that job-level token permission.
+
+To publish, create and push a version tag after the commit is ready:
+
+```bash
+git tag -a v1.2.3 -m "Release v1.2.3"
+git push origin v1.2.3
+```
+
+The tag push starts the workflow; do not run the publish job manually against an unreviewed tag. Each tag can create its GitHub Release only once. The workflow has not been used to publish a release from this repository yet.
+
 ## Layout
 
 ```text
