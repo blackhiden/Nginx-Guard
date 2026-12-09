@@ -179,6 +179,7 @@ describe("authenticated WebUI", () => {
     await vi.waitFor(() =>
       expect(document.body.textContent).toContain("Operator sign in"),
     );
+    expect(document.body.textContent).toContain("HTTP; protect network access");
     const loginForm = document.querySelector<HTMLFormElement>(
       "[data-form='login']",
     );

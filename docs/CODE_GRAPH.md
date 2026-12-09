@@ -14,7 +14,7 @@ nginx-guard/
 ├── cmd/
 │   ├── nginx-guard/                 # Unix-socket CLI client
 │   ├── nginx-guardd/                # Daemon with durable observe/manual/enforce modes
-│   └── nginx-guard-web/             # Loopback static-asset server
+│   └── nginx-guard-web/             # Static-asset server; defaults to 0.0.0.0:8080
 ├── configs/config.example.yaml       # Safe observe-only example
 ├── internal/
 │   ├── aggregate/                    # Bounded rolling per-address windows and expiry
@@ -37,7 +37,7 @@ nginx-guard/
 │   │   └── sqlite/                   # Driver, migrations, and SQLite adapters
 │   ├── auth/                         # Argon2id accounts, roles, sessions, CSRF validation
 │   ├── mitigation/                   # Manual and bounded automatic block validation/transitions/recovery
-│   └── web/                          # Loopback authenticated HTTP-to-daemon bridge and assets
+│   └── web/                          # Authenticated HTTP-to-daemon bridge and assets; configurable IP listener
 ├── web/                              # Vite TypeScript authenticated WebUI and typed HTTP API client
 ├── README.md
 ├── CONTRIBUTING.md

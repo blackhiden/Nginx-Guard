@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,15 +41,15 @@ type loginLimiter struct {
 	attempts map[string]loginAttempt
 }
 
-// Server is a loopback-only static WebUI server.
+// Server serves static WebUI assets and the authenticated HTTP API.
 type Server struct {
 	listener   net.Listener
 	httpServer *http.Server
 }
 
-// NewServer creates a static-asset server that only accepts loopback listeners.
+// NewServer creates a WebUI server bound to an IP address or localhost.
 func NewServer(listen, assetsDirectory, daemonSocket string) (*Server, error) {
-	if err := validateLoopbackListener(listen); err != nil {
+	if err := validateListenerAddress(listen); err != nil {
 		return nil, err
 	}
 	info, err := os.Stat(assetsDirectory)
@@ -383,7 +384,7 @@ func spaHandler(assetsDirectory string) http.Handler {
 	})
 }
 
-func validateLoopbackListener(listen string) error {
+func validateListenerAddress(listen string) error {
 	host, _, err := net.SplitHostPort(listen)
 	if err != nil {
 		return fmt.Errorf("parse WebUI listen address: %w", err)
@@ -391,9 +392,8 @@ func validateLoopbackListener(listen string) error {
 	if host == "localhost" {
 		return nil
 	}
-	address := net.ParseIP(host)
-	if address == nil || !address.IsLoopback() {
-		return errors.New("WebUI listener must bind to a loopback address")
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
 	}
-	return nil
+	return errors.New("WebUI listener must use an IP address or localhost")
 }

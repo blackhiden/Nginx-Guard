@@ -4,6 +4,10 @@ All notable changes to this project are recorded in this file.
 
 ## Unreleased
 
+### Changed
+
+- WebUI defaults to listening on `0.0.0.0:8080` and accepts valid IP addresses or `localhost`; Debian installation output warns that the default listener is plaintext HTTP and must be network-restricted.
+
 ### Fixed
 
 - Release publishing now checks out the triggering tag in the publish job so `gh release create --verify-tag` runs inside a Git repository.

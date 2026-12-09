@@ -182,7 +182,7 @@ Tasks:
 - [x] Add Debian installer for separate daemon, CLI, and WebUI accounts and systemd activation.
 - [ ] Add security review for parser, API, config, firewall adapter, authentication, and WebUI.
 - [ ] Add UI session expiry, logout, CSRF, origin, cookie, and request-size tests.
-- [x] Keep the HTTP listener bound to loopback by default and document reverse-proxy TLS deployment.
+- [x] Default the WebUI listener to `0.0.0.0:8080`; document plaintext HTTP network restrictions, TLS reverse-proxy deployment, and the loopback override.
 - [x] Publish operational runbook and recovery procedures.
 
 **Exit criteria:** Installation and upgrade can be performed on a supported test host without manually editing unrelated firewall resources; CLI and WebUI are both usable; rollback is documented and tested.

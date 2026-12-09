@@ -347,7 +347,7 @@ Recommended deployment:
 - Peer credential checks (`SO_PEERCRED` on Linux) in addition to filesystem permissions for privileged commands.
 - Distinct configured UID allowlists: direct CLI mutations require the reserved CLI UID in `runtime.control_uids`; browser forwarding requires the WebUI UID in `runtime.web_uids`; the allowlists must not overlap.
 - Configuration under `/etc/nginx-guard/` and state under `/var/lib/nginx-guard/`.
-- No public-facing listener in v1; the separate WebUI HTTP process binds to loopback by default.
+- The separate WebUI HTTP process defaults to `0.0.0.0:8080`, exposing plaintext HTTP on all IPv4 interfaces. Restrict the port to trusted networks. For remote administration through a TLS-terminating reverse proxy, bind the backend to loopback and block direct access to the WebUI port.
 - Structured logs to journald / stderr.
 - Install the daemon as `nginx-guard` with only `CAP_NET_ADMIN`; install the WebUI as a distinct `nginx-guard-web` identity with an empty capability bounding set. Use tmpfiles for `/run/nginx-guard`, `/var/lib/nginx-guard`, and `/etc/nginx-guard` with restrictive modes.
 
@@ -380,7 +380,7 @@ Run the privileged `nginx-guardd` daemon with only the capabilities required for
 
 Run `nginx-guard-web` as a separate, unprivileged process. It serves the WebUI static assets, exposes a versioned HTTP API, authenticates browser sessions through the daemon's application services, and forwards authorized operations over the Unix socket. It must not open the SQLite database or interact with netlink / nftables directly. The daemon validates the web process peer credentials and the authenticated user / role for each operation.
 
-This keeps the browser-facing attack surface outside the process that holds `CAP_NET_ADMIN`. The HTTP listener binds to loopback by default. Remote administration should use a TLS-terminating reverse proxy or another explicitly configured secure management path; do not expose plaintext HTTP to an untrusted network.
+This keeps the browser-facing attack surface outside the process that holds `CAP_NET_ADMIN`. The HTTP listener defaults to `0.0.0.0:8080` and serves plaintext HTTP on all IPv4 interfaces. Restrict this port to trusted networks. For remote administration through a TLS-terminating reverse proxy, configure `--listen 127.0.0.1:8080` and block direct access to the backend port; do not expose plaintext HTTP to an untrusted network.
 
 ### Foundation implementation status
 
@@ -388,7 +388,7 @@ The current M1 implementation includes the three documented Go entry points, str
 
 Each enabled file source has a polling tailer. It begins at the live end-of-file so startup does not replay an unbounded historical log; offline JSONL replay is the explicit historical-inspection path. The tailer identifies files by device and inode, preserves partial lines, detects rename rotation and truncation, bounds record size, reports temporary read failures, and continues until cancellation. Complete lines are offered to a fixed-capacity nonblocking queue. One parser worker normalizes accepted records into a bounded in-memory recent-event buffer. Queue drops, parser failures, reader failures, rotations, truncations, offsets, and last-event timestamps are exposed through source health. Raw access-log lines are never persisted or returned by the API.
 
-`nginx-guard-web` serves static assets and a loopback-only authenticated HTTP bridge. It forwards a fixed allowlist of versioned contracts to the daemon's Unix socket; it neither opens SQLite nor imports or interacts with nftables. The bridge stores the opaque session in an `HttpOnly`, `SameSite=Strict` cookie and the independent CSRF value in a `SameSite=Strict` cookie. It validates request origin, JSON content type, request size, and a bounded direct-peer login-attempt window before forwarding. The daemon independently validates the WebUI peer UID, session, CSRF value, and role, so the WebUI cannot confer authority by hiding or exposing controls.
+`nginx-guard-web` serves static assets and an authenticated HTTP bridge. Its default listener is `0.0.0.0:8080`; use `--listen 127.0.0.1:8080` when the service should only accept local connections. It forwards a fixed allowlist of versioned contracts to the daemon's Unix socket; it neither opens SQLite nor imports or interacts with nftables. The bridge stores the opaque session in an `HttpOnly`, `SameSite=Strict` cookie and the independent CSRF value in a `SameSite=Strict` cookie. It validates request origin, JSON content type, request size, and a bounded direct-peer login-attempt window before forwarding. The daemon independently validates the WebUI peer UID, session, CSRF value, and role, so the WebUI cannot confer authority by hiding or exposing controls.
 
 M5 adds fixed mode-preview, mode-transition, and audit forwarding routes to this bridge; they remain daemon-authorized and do not give the WebUI direct storage or firewall access.
 
@@ -417,7 +417,7 @@ The control API exposes read-only `GET /v1/policy` and bounded/filter-validated 
 - Provide at least `admin`, `operator`, and `viewer` roles. `viewer` is read-only; `operator` can perform bounded block / allowlist operations; `admin` can manage users, sessions, policy, and enforcement mode.
 - Create the initial administrator through a local CLI bootstrap command or a one-time local setup flow. Do not ship default credentials.
 - Record login outcomes, user-management actions, policy changes, and all state-changing operations in the audit log. Never log passwords, session tokens, or CSRF tokens.
-- Bind to loopback by default, apply request-size and rate limits, and do not expose shell or raw nftables endpoints.
+- Bind to `0.0.0.0:8080` by default, apply request-size and rate limits, and do not expose shell or raw nftables endpoints. Since the WebUI serves plaintext HTTP, restrict the port to trusted networks; for TLS reverse-proxy deployments, bind the backend to loopback and block direct access.
 
 The HTTP API is a transport adapter only. It should call the same application services as the Unix-socket API and must not connect directly to nftables or the database. Multi-host control remains out of scope for v1.
 

@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,10 +17,12 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/web"
 )
 
+const defaultListenAddress = "0.0.0.0:8080"
+
 func main() {
 	flags := flag.NewFlagSet("nginx-guard-web", flag.ExitOnError)
 	assetsDirectory := flags.String("assets", "./web/dist", "built WebUI assets directory")
-	listen := flags.String("listen", "127.0.0.1:8080", "loopback listener")
+	listen := flags.String("listen", defaultListenAddress, "HTTP listener address (default: all IPv4 interfaces)")
 	daemonSocket := flags.String("daemon-socket", "/run/nginx-guard/daemon.sock", "daemon Unix socket")
 	logLevel := flags.String("log-level", "info", "structured log level")
 	flags.Parse(os.Args[1:])
@@ -40,6 +44,9 @@ func run(assetsDirectory, listen, daemonSocket, logLevel string) error {
 	}
 	runtimeContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if !listenerIsLoopback(listen) {
+		logger.Warn("web_server_plaintext_listener", slog.String("listen", listen), slog.String("recommendation", "restrict access to trusted networks or use a TLS reverse proxy with the WebUI bound to loopback"))
+	}
 	logger.Info("web_server_started", slog.String("listen", listen))
 
 	serveDone := make(chan error, 1)
@@ -59,4 +66,16 @@ func run(assetsDirectory, listen, daemonSocket, logLevel string) error {
 		logger.Info("web_server_stopped")
 		return nil
 	}
+}
+
+func listenerIsLoopback(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	address, err := netip.ParseAddr(host)
+	return err == nil && address.IsLoopback()
 }

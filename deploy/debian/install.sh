@@ -248,7 +248,9 @@ printf 'WebUI account: %s (UID %s)\n' "$WEB_USER" "$WEB_UID"
 printf 'Configuration: %s\n' "$CONFIG_FILE"
 printf 'Daemon socket: %s\n' "$SOCKET_PATH"
 printf 'Database: %s\n' "$DATABASE_PATH"
-printf 'WebUI: http://127.0.0.1:8080/\n'
+printf 'WebUI listener: 0.0.0.0:8080 (all IPv4 interfaces)\n'
+printf 'Open the WebUI at http://<server-address>:8080/ from a reachable network.\n'
+printf 'WARNING: WebUI traffic is plaintext HTTP. Restrict port 8080 to trusted networks or use a TLS-terminating reverse proxy; do not expose it directly to the public Internet.\n'
 printf '\nBootstrap the first WebUI administrator using the reserved CLI identity:\n'
 printf '  sudo -u %s %s/nginx-guard user bootstrap --username ADMIN --password-stdin\n' "$CLI_USER" "$BIN_DIR"
 printf 'The password is read from standard input. The installer does not create credentials.\n'

@@ -202,7 +202,7 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 - Deliver the WebUI as part of v1, alongside the CLI; it is not deferred to a later release.
 - Provide a versioned HTTP API backed by the same application services used by the Unix-socket API and CLI.
 - Run the browser-facing HTTP server as a separate unprivileged `nginx-guard-web` process. It must not access SQLite or nftables directly and must not hold `CAP_NET_ADMIN`.
-- Bind to loopback by default. Remote access must use a documented TLS-protected reverse-proxy or secure management deployment.
+- Default to `0.0.0.0:8080`, serving plaintext HTTP on all IPv4 interfaces. Restrict port 8080 to trusted networks. For TLS reverse-proxy deployments, configure the WebUI backend to bind to loopback and block direct access to its listener. `--listen` may bind to `localhost` or a valid IP address.
 - Require authenticated local user accounts and enforce `admin`, `operator`, and `viewer` roles on the server for every protected operation.
 - Use Argon2id password hashes and opaque server-side sessions. Store only session-token hashes. Support logout, expiry, revocation, and invalidation after password reset or user disablement.
 - Set browser cookies to `HttpOnly` and `SameSite`; set `Secure` whenever served over HTTPS. Protect state-changing requests with CSRF tokens and origin validation.
@@ -217,7 +217,7 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 
 #### M4 status
 
-`nginx-guard-web` is a separate loopback-only process with an authenticated HTTP-to-daemon bridge. Its public operational entry point is login; all other forwarded `/api/v1` routes first validate the daemon-backed browser session. The bridge uses a fixed route allowlist, `HttpOnly`/`SameSite=Strict` session cookie, independent `SameSite=Strict` CSRF cookie, same-origin validation, JSON content-type checks, and bounded request/response bodies. The frontend provides real sign-in, dashboard, decision, system, temporary block, and allowlist views with loading, empty, error, unauthenticated, and role-limited states. The daemon remains authoritative for all authorization and audit decisions.
+`nginx-guard-web` is a separate unprivileged process with an authenticated HTTP-to-daemon bridge. Its default listener is `0.0.0.0:8080`, and the CLI `--listen` flag accepts IP addresses or `localhost`. Its public operational entry point is login; all other forwarded `/api/v1` routes first validate the daemon-backed browser session. The bridge uses a fixed route allowlist, `HttpOnly`/`SameSite=Strict` session cookie, independent `SameSite=Strict` CSRF cookie, same-origin validation, JSON content-type checks, and bounded request/response bodies. The frontend provides real sign-in, dashboard, decision, system, temporary block, and allowlist views with loading, empty, error, unauthenticated, and role-limited states. The daemon remains authoritative for all authorization and audit decisions.
 
 ### M2 policy document
 

@@ -16,16 +16,44 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/control"
 )
 
-func TestValidateLoopbackListener(t *testing.T) {
+func TestValidateListenerAddress(t *testing.T) {
 	t.Parallel()
 
-	for _, listen := range []string{"127.0.0.1:8080", "[::1]:8080", "localhost:8080"} {
-		if err := validateLoopbackListener(listen); err != nil {
-			t.Errorf("validateLoopbackListener(%q) returned an error: %v", listen, err)
+	for _, listen := range []string{
+		"127.0.0.1:8080",
+		"[::1]:8080",
+		"localhost:8080",
+		"0.0.0.0:8080",
+		"[::]:8080",
+		"192.0.2.10:8080",
+		"[2001:db8::10]:8080",
+		"[fe80::1%lo]:8080",
+	} {
+		if err := validateListenerAddress(listen); err != nil {
+			t.Errorf("validateListenerAddress(%q) returned an error: %v", listen, err)
 		}
 	}
-	if err := validateLoopbackListener("0.0.0.0:8080"); err == nil {
-		t.Fatal("validateLoopbackListener accepted a public listener")
+	for _, listen := range []string{"example.test:8080", "localhost", "0.0.0.0"} {
+		if err := validateListenerAddress(listen); err == nil {
+			t.Errorf("validateListenerAddress(%q) unexpectedly succeeded", listen)
+		}
+	}
+}
+
+func TestNewServerCanBindAllIPv4Interfaces(t *testing.T) {
+	assetsDirectory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(assetsDirectory, "index.html"), []byte("<main>nginx-guard</main>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer("0.0.0.0:0", assetsDirectory, filepath.Join(t.TempDir(), "daemon.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+
+	address, ok := server.listener.Addr().(*net.TCPAddr)
+	if !ok || !address.IP.IsUnspecified() {
+		t.Fatalf("listener address = %v, want unspecified IPv4 address", server.listener.Addr())
 	}
 }
 

@@ -85,7 +85,7 @@ When implementation and documentation differ, inspect the actual code and tests,
 - Protect browser state-changing requests against CSRF and validate request origins as specified.
 - Set secure cookie attributes appropriate to the deployment mode.
 - Do not log passwords, session tokens, CSRF tokens, or other credentials.
-- Keep the HTTP listener bound to loopback by default unless a documented deployment explicitly requires another binding and provides TLS / reverse-proxy protections.
+- The WebUI listener defaults to `0.0.0.0:8080` as the documented deployment contract. It serves plaintext HTTP: restrict port 8080 to trusted networks, or place it behind a TLS-terminating reverse proxy and block direct access to the WebUI port. Do not expose the plaintext listener directly to the public Internet. Operators can explicitly bind to loopback for local-only access.
 - Validate request sizes, input types, and content types. Return stable, non-sensitive error messages.
 
 ## 4. Go implementation conventions

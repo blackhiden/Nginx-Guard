@@ -4,11 +4,11 @@
 
 - `nginx-guardd`: daemon that owns application state and will be the only process permitted to control nftables.
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
-- `nginx-guard-web`: loopback-only unprivileged server for WebUI assets and authenticated HTTP-to-daemon forwarding.
+- `nginx-guard-web`: unprivileged server for WebUI assets and authenticated HTTP-to-daemon forwarding, listening on all IPv4 interfaces (`0.0.0.0:8080`) by default.
 
 M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-only mode transitions, bounded automatic recommendation queueing and batching, direct-source and client/peer eligibility checks, cooldown and duration escalation bounds, automatic decision result metadata, audit inspection, automatic simulation, durable reconciliation/drift reporting, typed automatic rollback, and authenticated WebUI mode/audit/firewall-posture workflows. A fresh database still starts in `observe`; `enforce` requires an explicit administrator transition and a verified authorized firewall plan.
 
-M6 adds loopback-only daemon liveness/readiness/metrics endpoints, bounded low-cardinality Prometheus metrics, strict daemon configuration permission checks, SQLite permission reassertion, systemd/tmpfiles deployment artifacts, separate daemon/CLI/WebUI identities, reproducible release scripts, an optional Debian systemd installer, an Nginx structured-log example, and the production runbook in `docs/OPERATIONS.md`. Builds and tests do not install or activate services; explicitly running the installer enables and starts the daemon and WebUI without modifying nftables or Nginx configuration.
+M6 adds loopback-only daemon liveness/readiness/metrics endpoints, bounded low-cardinality Prometheus metrics, strict daemon configuration permission checks, SQLite permission reassertion, systemd/tmpfiles deployment artifacts, separate daemon/CLI/WebUI identities, reproducible release scripts, an optional Debian systemd installer, an Nginx structured-log example, and the production runbook in `docs/OPERATIONS.md`. Builds and tests do not install or activate services; explicitly running the installer enables and starts the daemon and WebUI without modifying nftables or Nginx configuration. The WebUI listens on all IPv4 interfaces by default; it serves plaintext HTTP, so restrict port 8080 to trusted networks or use a TLS-terminating reverse proxy with direct backend access blocked.
 
 M7 adds an optional local JSONL threat-intelligence feed. Validated IP/CIDR indicators carry a bounded provenance string and expiry time, are held only in memory, and are attached to recent decision explanations for operator review. Feed matches never change policy scores or actions, never make a source eligible, never create or extend a block, and never write nftables. An enabled feed with no valid snapshot is reported as degraded while the last valid snapshot remains available; readiness and enforcement gates remain independent of this informational signal.
 
@@ -65,7 +65,7 @@ From the root of the unpacked release bundle, run its installer as root:
 sudo ./install-debian.sh
 ```
 
-The installer creates locked `nginx-guard` (daemon), `nginx-guard-cli` (direct CLI peer), and `nginx-guard-web` (WebUI) accounts. It installs the packaged binaries, WebUI assets, configuration, policy, hardened systemd units, and tmpfiles rules, then enables both units and starts or restarts them. It initializes a missing configuration with the installed socket/database paths and distinct CLI/WebUI UIDs, but refuses an existing configuration whose paths or peer UIDs do not match instead of silently rewriting it. `--no-start` installs and enables the units but skips starting/restarting them; already-running services are left running. The installer does not configure Nginx, authorize firewall changes, or enable nftables; a new config uses `topology: observe_only` and `nftables.enabled: false`.
+The installer creates locked `nginx-guard` (daemon), `nginx-guard-cli` (direct CLI peer), and `nginx-guard-web` (WebUI) accounts. It installs the packaged binaries, WebUI assets, configuration, policy, hardened systemd units, and tmpfiles rules, then enables both units and starts or restarts them. It initializes a missing configuration with the installed socket/database paths and distinct CLI/WebUI UIDs, but refuses an existing configuration whose paths or peer UIDs do not match instead of silently rewriting it. `--no-start` installs and enables the units but skips starting/restarting them; already-running services are left running. The installer does not configure Nginx, authorize firewall changes, or enable nftables; a new config uses `topology: observe_only` and `nftables.enabled: false`. The WebUI binds to `0.0.0.0:8080` by default, so it is reachable on all IPv4 interfaces and serves plaintext HTTP. Restrict port 8080 to trusted networks, or place a TLS-terminating reverse proxy in front of it and block direct access to the WebUI port. Do not expose the plaintext listener directly to the public Internet.
 
 Create the first WebUI administrator by supplying the password on standard input to the reserved CLI identity:
 
@@ -101,14 +101,14 @@ Start the WebUI after building it:
 
 ```bash
 pnpm --dir web build
-go run ./cmd/nginx-guard-web --assets ./web/dist --listen 127.0.0.1:8080 --daemon-socket /tmp/nginx-guard/daemon.sock
+go run ./cmd/nginx-guard-web --assets ./web/dist --listen 0.0.0.0:8080 --daemon-socket /tmp/nginx-guard/daemon.sock
 ```
 
 Before using local control mutations, configure distinct numeric `runtime.control_uids` and `runtime.web_uids` in the daemon configuration. `control_uids` identifies local OS accounts allowed to make direct privileged CLI requests. `web_uids` identifies the separate unprivileged WebUI process. The lists must not overlap. Empty lists fail closed for M4 mutation routes.
 
 For local development, use direct CLI control without setting `web_uids`, or run the WebUI process under a separate unprivileged OS account and configure only that account's numeric UID in `web_uids`. Do not add the daemon UID, root, or the same UID to both lists.
 
-The WebUI starts at a daemon-backed sign-in screen. It uses `HttpOnly`, `SameSite=Strict` session cookies, a separate CSRF cookie, origin checks, and server-side roles. The WebUI process opens neither SQLite nor nftables and must not hold `CAP_NET_ADMIN`.
+The WebUI starts at a daemon-backed sign-in screen. It uses `HttpOnly`, `SameSite=Strict` session cookies, a separate CSRF cookie, origin checks, and server-side roles. The WebUI process opens neither SQLite nor nftables and must not hold `CAP_NET_ADMIN`. The listener defaults to `0.0.0.0:8080`; use `--listen 127.0.0.1:8080` for local-only access. The listener serves plaintext HTTP, so restrict network access to port 8080 or use a TLS-terminating reverse proxy with direct access to the WebUI port blocked.
 
 ## CLI
 
@@ -236,7 +236,7 @@ If the daemon is unavailable while automatic enforcement is active, do not modif
 - SQLite is opened only by `nginx-guardd`; CLI and WebUI are transport clients.
 - SQLite stores policy snapshots, bounded decisions, bans, allowlists, audit records, users, hash-only session/CSRF values, and plan authorizations through versioned migrations.
 - Passwords use Argon2id (`m=65536 KiB`, `t=3`, `p=1`); browser session and CSRF tokens are opaque and only their hashes are persisted.
-- The WebUI server accepts loopback addresses only. All operational browser routes require an authenticated server-side session; state changes also require CSRF and same-origin validation.
+- The WebUI accepts IP addresses or `localhost` as its listener. It defaults to `0.0.0.0:8080` (all IPv4 interfaces) and serves plaintext HTTP; restrict port 8080 to trusted networks or use a TLS-terminating reverse proxy with direct backend access blocked. All operational browser routes require an authenticated server-side session; state changes also require CSRF and same-origin validation.
 - Raw Nginx records, cookies, authorization headers, request bodies, and query strings are not persisted.
 - Threat-intelligence indicators are not persisted. The daemon retains only the bounded current in-memory snapshot and exposes no configured feed filesystem path through status, diagnostics, CLI, or WebUI.
 

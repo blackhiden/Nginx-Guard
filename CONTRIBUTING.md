@@ -23,7 +23,7 @@ go run ./cmd/nginx-guard config validate --file ./configs/config.example.yaml
 
 Use a copied configuration with temporary socket and database paths when starting the daemon locally. Do not run firewall operations against a development host.
 
-The daemon enforces restrictive configuration permissions when started. For a local copied configuration, use mode `0600` or `0640` and keep the database under a temporary directory. The optional metrics endpoint is loopback-only and must be enabled explicitly.
+The daemon enforces restrictive configuration permissions when started. For a local copied configuration, use mode `0600` or `0640` and keep the database under a temporary directory. The optional metrics endpoint is loopback-only and must be enabled explicitly. The WebUI defaults to `0.0.0.0:8080`; use `--listen 127.0.0.1:8080` for local-only development and restrict access to the plaintext HTTP listener.
 
 To inspect packaging artifacts without installing anything:
 

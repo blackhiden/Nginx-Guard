@@ -248,7 +248,7 @@ The detailed, testable requirements live in `SPECIFICATION.md`. At product level
 
 - Run the firewall-capable daemon separately from the WebUI HTTP process.
 - Grant `CAP_NET_ADMIN` only to the daemon where possible.
-- Bind the WebUI listener to loopback by default; require TLS for remote administration through a reverse proxy or equivalent secure path.
+- Default the WebUI listener to `0.0.0.0:8080`; serve plaintext HTTP, warn operators to restrict the port to trusted networks, and support loopback binding for local-only access or TLS-terminating reverse-proxy deployments.
 - Use Argon2id password hashing and opaque server-side sessions; store only session-token hashes.
 - Use `HttpOnly` and `SameSite` cookies, `Secure` under HTTPS, CSRF protection, origin validation, request limits, and login rate limiting.
 - Enforce roles on the server and audit all state-changing operations.
@@ -288,7 +288,7 @@ The detailed, testable requirements live in `SPECIFICATION.md`. At product level
 | Nginx client IP differs from packet source | Blocks are ineffective or disrupt a proxy | Explicit topology, trusted-proxy validation, observe-only default for proxied sources |
 | False-positive detection | Legitimate visitors are blocked | Observe mode, replay, explainable signals, allowlists, duration caps, cooldowns, emergency unban |
 | Existing firewall manager conflict | Traffic disruption or failed installation | Preflight inspection, owned objects, conflict detection, isolated integration tests |
-| WebUI compromise | Unauthorized policy or block changes | Separate unprivileged process, loopback binding, authentication, RBAC, CSRF, audit |
+| WebUI compromise or network exposure | Unauthorized policy or block changes; credentials exposed over plaintext HTTP | Separate unprivileged process, authentication, RBAC, CSRF, audit, trusted-network firewalling, or loopback backend behind TLS termination |
 | High traffic / IP cardinality | Memory pressure or delayed decisions | Bounded queues and aggregators, expiry, metrics, overload behavior |
 | Sensitive log fields | Privacy exposure | Safe example format, path without query by default, no raw request persistence |
 | SQLite contention | UI and daemon state operations slow down | WAL mode, short transactions, bounded writes, avoid raw-event ingestion into SQLite |

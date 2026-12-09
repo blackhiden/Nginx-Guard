@@ -27,7 +27,7 @@ func TestServiceArtifactsKeepPrivilegeInTheDaemonOnly(t *testing.T) {
 			t.Errorf("WebUI unit contains privileged capability setting %q", forbidden)
 		}
 	}
-	for _, expected := range []string{"User=nginx-guard-web\n", "Group=nginx-guard-web\n", "CapabilityBoundingSet=\n", "NoNewPrivileges=yes", "Requires=nginx-guardd.service"} {
+	for _, expected := range []string{"User=nginx-guard-web\n", "Group=nginx-guard-web\n", "CapabilityBoundingSet=\n", "NoNewPrivileges=yes", "Requires=nginx-guardd.service", "--listen 0.0.0.0:8080"} {
 		if !strings.Contains(webText, expected) {
 			t.Errorf("WebUI unit missing %q", expected)
 		}
@@ -74,6 +74,9 @@ func TestDebianInstallerKeepsControlPeersSeparateAndActivatesBothServices(t *tes
 		"usermod --append --groups \"$LOG_GROUP\" \"$DAEMON_USER\"",
 		"control_uids: [$CLI_UID]",
 		"web_uids: [$WEB_UID]",
+		"WebUI listener: 0.0.0.0:8080 (all IPv4 interfaces)",
+		"plaintext HTTP",
+		"Restrict port 8080 to trusted networks",
 		"topology: observe_only",
 		"/^nftables:$/,/^[^ ]/s|^  enabled: .*|  enabled: false|",
 		"systemctl enable nginx-guardd.service nginx-guard-web.service",

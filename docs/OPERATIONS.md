@@ -29,6 +29,8 @@ The installer does not replace an existing config or database. It validates an e
 
 The installer creates the `nginx-guard-logs` group but does not edit Nginx or grant the daemon write access to log/configuration files. Configure the target Nginx log with the documented structured format and ensure the daemon can read it through the approved log group before expecting source events.
 
+The WebUI defaults to `0.0.0.0:8080` and serves plaintext HTTP on all IPv4 interfaces. Restrict port 8080 to trusted networks. For remote administration through a TLS-terminating reverse proxy, set the WebUI systemd unit to `--listen 127.0.0.1:8080` and block direct access to port 8080. The installer prints a warning and a reachable-address hint; it does not configure host firewall rules or TLS.
+
 Install the binaries under `/usr/libexec/nginx-guard/`, static assets under `/usr/share/nginx-guard/web/`, configuration under `/etc/nginx-guard/`, and durable state under `/var/lib/nginx-guard/`. Install the unit files under the host's systemd unit directory and the tmpfiles file under the host's tmpfiles.d directory.
 
 Expected permissions:
