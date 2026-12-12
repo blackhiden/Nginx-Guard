@@ -470,3 +470,41 @@ Avoid labels containing IP addresses, full URIs, user-agent strings, or other un
 - [Go nftables package](https://pkg.go.dev/github.com/google/nftables)
 - [Rust nftables JSON API crate](https://docs.rs/nftables/latest/nftables/)
 - [Rust rustables crate](https://docs.rs/crate/rustables/latest)
+
+## 15. Self-update and release lifecycle
+
+The self-update feature is a bounded domain (`internal/update`, `cmd/nginx-guard-update`, `deploy/update/`, migration `0005_update_state`) that lets an authorized administrator check for, download, verify, stage, apply, and roll back a complete signed release without manually reinstalling. It preserves the daemon-only privilege model and the safe-defaults rule (`update.enabled: false`).
+
+### Trust boundary
+
+- The daemon performs check, download, verification, and staging because it owns `/var/lib/nginx-guard` and the audit trail. It gains an outbound HTTPS client only for the configured manifest URL; this is a new, explicitly configured trust boundary.
+- File replacement and service restart require root and run in a separate `nginx-guard-update` helper invoked by a root-owned systemd oneshot unit. The daemon authorizes the apply and writes a bounded authorization marker; the helper re-verifies the marker and bundle before acting.
+- The WebUI process never gains root or `CAP_NET_ADMIN`. The CLI and WebUI request an apply through the daemon; the daemon never executes the apply itself and never accepts arbitrary shell commands or filesystem paths.
+
+### Authorization marker
+
+The daemon writes a bounded JSON marker to the staging directory after an admin-confirmed apply request. The marker contains the bundle hash, target version, a random nonce, a timestamp, and the actor. The marker is the only input the root helper trusts; the helper re-verifies the marker, the manifest signature, and every artifact checksum immediately before swapping.
+
+### systemd units
+
+- `nginx-guard-update.path` watches the daemon-written authorization marker.
+- `nginx-guard-update.service` is `Type=oneshot`, `User=root`, `ProtectSystem=strict`, with `ReadWritePaths` limited to the install and staging directories. It runs the helper with fixed arguments only.
+
+### Versioned install layout
+
+Each release installs under `/usr/libexec/nginx-guard/versions/<version>/` and `/usr/share/nginx-guard/web/versions/<version>/`, with a `current` symlink that the helper flips atomically. The systemd units point at `current`. A crash mid-swap leaves the previous `current` pointer intact, and rollback is a single symlink flip plus a restart.
+
+### Rejected alternatives
+
+- In-process updater in the daemon: rejected because it would require the daemon to hold root or replace its own running binary.
+- WebUI-triggered `systemctl`/shell: rejected because it would give the browser-facing process a privileged execution path.
+- Checksum-only verification: rejected because a checksum fetched from the same untrusted source does not prove authenticity.
+- Flat install layout with snapshot/restore: rejected in favor of the versioned layout for atomic apply/rollback.
+
+### Preserved security invariants
+
+- The daemon remains the only privileged application process.
+- The WebUI never gains root or `CAP_NET_ADMIN`.
+- The helper never accepts arbitrary shell commands or filesystem paths.
+- Apply requires the `admin` role, CSRF, and explicit confirmation, and is audited.
+- Migrations are forward-only; rollback is binary-only.

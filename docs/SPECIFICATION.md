@@ -219,6 +219,17 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 
 `nginx-guard-web` is a separate unprivileged process with an authenticated HTTP-to-daemon bridge. Its default listener is `0.0.0.0:8080`, and the CLI `--listen` flag accepts IP addresses or `localhost`. Its public operational entry point is login; all other forwarded `/api/v1` routes first validate the daemon-backed browser session. The bridge uses a fixed route allowlist, `HttpOnly`/`SameSite=Strict` session cookie, independent `SameSite=Strict` CSRF cookie, same-origin validation, JSON content-type checks, and bounded request/response bodies. The frontend provides real sign-in, dashboard, decision, system, temporary block, and allowlist views with loading, empty, error, unauthenticated, and role-limited states. The daemon remains authoritative for all authorization and audit decisions.
 
+### FR-015: Self-update and release lifecycle
+
+- The daemon may check, download, verify, and stage a signed release when `update.enabled` is true. The feature is disabled by default.
+- A release is described by a signed manifest (Ed25519) plus SHA-256 checksums. Checksum-only verification is insufficient.
+- The daemon verifies the manifest signature and every artifact checksum before staging. Unsigned, tampered, truncated, oversized, wrong-architecture, or path-traversing bundles are refused.
+- The daemon never applies an update itself. An authorized administrator requests an apply through the CLI or WebUI; the daemon writes a bounded signed authorization marker, and a root-owned `nginx-guard-update` helper re-verifies the marker and bundle before replacing files and restarting services.
+- Apply is health-gated: the helper backs up the database and current binaries/assets, stops the WebUI then the daemon, swaps the versioned layout, restarts the daemon, waits for readiness, then starts the WebUI. A failed readiness check triggers automatic rollback.
+- Apply and rollback require the `admin` role, CSRF, and explicit confirmation, and are audited.
+- The WebUI process never gains root or `CAP_NET_ADMIN`; the daemon never accepts arbitrary shell commands or filesystem paths.
+- Migrations are forward-only; rollback restores binaries only, never the schema.
+
 ### M2 policy document
 
 M2 policy files are one strict YAML document. The top-level document contains `id`, positive `version`, `limits.max_tracked_keys`, `limits.max_events_per_key`, `limits.max_paths`, default `rules`, and optional lower-case `vhosts` overrides. Each rule declares a `host` or `vhost` scope, a window between one second and one hour, one or more supported signals, and `observe_score`, `recommendation_score`, and `require_multiple_signals` decision settings. Count signal thresholds and weights are positive; status-ratio thresholds are greater than zero and no more than one; only 401, 403, 404, and 429 ratio signals are accepted. Existing policy files with unknown YAML fields or invalid bounds are rejected before daemon start.
@@ -261,6 +272,11 @@ nginx-guard user create --username USER --role admin|operator|viewer
 nginx-guard user list
 nginx-guard user disable USER
 nginx-guard user password-reset USER --password-stdin
+nginx-guard update status [--output text|json]
+nginx-guard update check [--output text|json]
+nginx-guard update download [--output text|json]
+nginx-guard update apply --yes [--output text|json]
+nginx-guard update rollback --yes [--output text|json]
 ```
 
 CLI requirements:
@@ -342,6 +358,17 @@ nftables:
 metrics:
   enabled: true
   listen: 127.0.0.1:9817
+
+update:
+  enabled: false
+  manifest_url: https://releases.example.test/nginx-guard/release.json
+  channel: stable
+  pinned_version: ""
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  check_interval: 6h
+  public_key: "" # base64 Ed25519 release public key
+  allow_prerelease: false
 ```
 
 The example management CIDR is documentation-only and must be replaced. A production config validator should warn if no management network is protected. The selected hook, priority, and topology must be verified against the host's actual firewall before apply.
