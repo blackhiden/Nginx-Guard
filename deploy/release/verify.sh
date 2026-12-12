@@ -21,3 +21,7 @@ if find "$artifact" -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.servi
     echo "release contains credential-like values" >&2
     exit 1
 fi
+
+# Signed manifest verification (release.json + release.json.sig) is added by
+# UPD-013. The manifest schema and signing model are defined in
+# docs/SPECIFICATION.md §15.

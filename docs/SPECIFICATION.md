@@ -514,3 +514,33 @@ The implementation must enforce these invariants:
 - [NGINX access log module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 - [Linux nftables netlink specification](https://docs.kernel.org/netlink/specs/nftables.html)
 - [Go nftables package](https://pkg.go.dev/github.com/google/nftables)
+
+## 15. Release manifest schema
+
+A release is described by a signed JSON manifest (`release.json`) and a detached Ed25519 signature (`release.json.sig`). The manifest is the signed payload; the signature is over the canonical manifest bytes with the `signature` field omitted.
+
+```json
+{
+  "schema_version": 1,
+  "version": "v1.2.3",
+  "commit": "0123456789abcdef",
+  "build_date": "2026-12-13T00:00:00Z",
+  "channel": "stable",
+  "min_schema_version": 1,
+  "max_schema_version": 5,
+  "arch": "linux/amd64",
+  "artifacts": [
+    {"name": "bin/nginx-guard", "sha256": "…", "size": 1024}
+  ],
+  "signature": "base64-ed25519-signature"
+}
+```
+
+- `schema_version` must be `1`.
+- `version` is a semantic version; `channel` is `stable` or `prerelease`.
+- `min_schema_version`/`max_schema_version` bound the compatible database schema.
+- `arch` is the target architecture (for example `linux/amd64`).
+- `artifacts[]` lists every file in the bundle with its SHA-256 and size. Names are safe relative paths; absolute paths, `..`, and duplicates are rejected.
+- `signature` is a base64 Ed25519 signature over the canonical manifest bytes (the manifest with `signature` omitted). Artifacts are sorted by name before encoding so the canonical bytes are deterministic.
+
+The daemon pins the release public key in `update.public_key`. Key rotation uses a transition window: publish a manifest signed by the new key, distribute the new public key, then retire the old key. The private key never enters the repository; it is held only in CI secrets.

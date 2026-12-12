@@ -27,6 +27,12 @@ git push origin v1.2.3
 
 The tag push starts the workflow; do not run the publish job manually against an unreviewed tag. Each tag can create its GitHub Release only once. The workflow has not been used to publish a release from this repository yet.
 
+## Signed release manifest
+
+Every release publishes a signed manifest (`release.json`) and a detached Ed25519 signature (`release.json.sig`) alongside the tarball and SHA-256 checksum. The manifest lists the version, commit, build date, channel, compatible schema range, architecture, and every artifact with its SHA-256 and size. The signature is over the canonical manifest bytes with the `signature` field omitted; artifacts are sorted by name so the encoding is deterministic.
+
+The release private key is held only in CI secrets and never enters the repository. The daemon pins the matching public key in `update.public_key`. Key rotation uses a transition window: publish a manifest signed by the new key, distribute the new public key, then retire the old key. The existing tarball/checksum contract is preserved for backward compatibility.
+
 ## Layout
 
 ```text
