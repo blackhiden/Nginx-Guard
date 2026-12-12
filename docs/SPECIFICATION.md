@@ -544,3 +544,40 @@ A release is described by a signed JSON manifest (`release.json`) and a detached
 - `signature` is a base64 Ed25519 signature over the canonical manifest bytes (the manifest with `signature` omitted). Artifacts are sorted by name before encoding so the canonical bytes are deterministic.
 
 The daemon pins the release public key in `update.public_key`. Key rotation uses a transition window: publish a manifest signed by the new key, distribute the new public key, then retire the old key. The private key never enters the repository; it is held only in CI secrets.
+## 16. Update state machine and configuration
+
+The update lifecycle is a single durable state machine:
+
+```text
+disabled -> idle -> checking -> available -> downloading -> staged -> applying -> applied
+                                                                          |
+                                                                          +-> failed -> rolled_back
+```
+
+- `disabled`: the feature is off (`update.enabled: false`).
+- `idle`: enabled and waiting for the next check.
+- `checking`: a manifest check is in flight.
+- `available`: a newer compatible release is available.
+- `downloading`: a verified bundle is being downloaded and staged.
+- `staged`: a verified bundle is staged and ready to apply.
+- `applying`: an admin-confirmed apply is in progress.
+- `applied`: the new version is running and ready.
+- `failed`: the apply failed; the previous version is restored.
+- `rolled_back`: an admin-confirmed rollback restored the previous version.
+
+The `update:` configuration section is opt-in and disabled by default:
+
+```yaml
+update:
+  enabled: false
+  manifest_url: https://releases.example.test/nginx-guard/release.json
+  channel: stable
+  pinned_version: ""
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  check_interval: 6h
+  public_key: "" # base64 Ed25519 release public key
+  allow_prerelease: false
+```
+
+Validation rejects `enabled: true` without an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key, a non-absolute staging directory, a non-positive or oversized bundle bound, a check interval outside `1m..24h`, and an unsupported channel. The durable `update_state` row and append-only `update_history` table are defined in `docs/SCHEMA.md`.

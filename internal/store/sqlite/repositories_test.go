@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -187,6 +188,59 @@ func TestPolicyDecisionAndFirewallAuthorizationRepositories(t *testing.T) {
 	storedReconciliation, err := repositories.Reconcile.Get(context)
 	if err != nil || storedReconciliation.State != reconciliation.State || storedReconciliation.MissingElements != 1 {
 		t.Fatalf("Reconcile.Get() = %#v, %v", storedReconciliation, err)
+	}
+}
+
+func TestUpdateRepositoryPersistsStateAndHistory(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	database, err := Open(context, filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repositories := NewRepositories(database)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	initial, err := repositories.Update.GetState(context)
+	if err != nil {
+		t.Fatalf("Update.GetState() returned an error: %v", err)
+	}
+	if initial.State != store.UpdateStateDisabled {
+		t.Fatalf("initial update state = %q, want disabled", initial.State)
+	}
+
+	state := store.UpdateState{
+		CurrentVersion: "v1.0.0",
+		StagedVersion:  "v1.1.0",
+		StagedPath:     "/var/lib/nginx-guard/updates/v1.1.0",
+		StagedSHA256:   strings.Repeat("a", 64),
+		State:          store.UpdateStateStaged,
+		LastCheckAt:    now,
+		UpdatedAt:      now,
+	}
+	if err := repositories.Update.SetState(context, state); err != nil {
+		t.Fatalf("Update.SetState() returned an error: %v", err)
+	}
+	stored, err := repositories.Update.GetState(context)
+	if err != nil {
+		t.Fatalf("Update.GetState() returned an error: %v", err)
+	}
+	if stored.State != store.UpdateStateStaged || stored.StagedVersion != "v1.1.0" || stored.StagedSHA256 != state.StagedSHA256 {
+		t.Fatalf("stored update state = %#v", stored)
+	}
+
+	history := store.UpdateHistory{ID: "history-1", FromVersion: "v1.0.0", ToVersion: "v1.1.0", State: store.UpdateStateStaged, Actor: "user:admin", OccurredAt: now, Detail: "staged"}
+	if err := repositories.Update.AppendHistory(context, history); err != nil {
+		t.Fatalf("Update.AppendHistory() returned an error: %v", err)
+	}
+	records, err := repositories.Update.ListHistory(context, 10)
+	if err != nil {
+		t.Fatalf("Update.ListHistory() returned an error: %v", err)
+	}
+	if len(records) != 1 || records[0].ID != "history-1" || records[0].ToVersion != "v1.1.0" {
+		t.Fatalf("update history = %#v", records)
 	}
 }
 
