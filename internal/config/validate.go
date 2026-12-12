@@ -1,10 +1,13 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -25,6 +28,7 @@ const (
 	maxAutomaticBatch        = 256
 	maxThreatIndicators      = 100_000
 	maxThreatRecordBytes     = 1 << 20
+	maxUpdateBundleBytes     = 1 << 30
 )
 
 // Validate checks semantic and safety constraints after YAML decoding.
@@ -48,6 +52,7 @@ func (configuration Config) Validate() error {
 	add(validateNFTables(configuration.NFTables))
 	add(validateMetrics(configuration.Metrics))
 	add(validateThreatIntelligence(configuration.ThreatIntel))
+	add(validateUpdate(configuration.Update))
 
 	return errors.Join(validationErrors...)
 }
@@ -294,6 +299,79 @@ func validateThreatIntelligence(configuration ThreatIntelligenceConfig) error {
 		validationErrors = append(validationErrors, fmt.Errorf("threat_intelligence.max_record_bytes must be between 256 and %d", maxThreatRecordBytes))
 	}
 	return errors.Join(validationErrors...)
+}
+
+func validateUpdate(update UpdateConfig) error {
+	if !update.Enabled {
+		return nil
+	}
+	var validationErrors []error
+	if update.ManifestURL == "" {
+		validationErrors = append(validationErrors, errors.New("update.manifest_url is required when update.enabled is true"))
+	} else if !validManifestSource(update.ManifestURL) {
+		validationErrors = append(validationErrors, errors.New("update.manifest_url must be an https URL or an absolute file path"))
+	}
+	if !oneOf(update.Channel, "stable", "prerelease") {
+		validationErrors = append(validationErrors, errors.New("update.channel must be stable or prerelease"))
+	}
+	if update.PinnedVersion != "" && !validSemanticVersion(update.PinnedVersion) {
+		validationErrors = append(validationErrors, errors.New("update.pinned_version must be a semantic version"))
+	}
+	if !filepath.IsAbs(update.StagingDir) {
+		validationErrors = append(validationErrors, errors.New("update.staging_dir must be an absolute path"))
+	}
+	if update.MaxBundleBytes <= 0 || update.MaxBundleBytes > maxUpdateBundleBytes {
+		validationErrors = append(validationErrors, fmt.Errorf("update.max_bundle_bytes must be between 1 and %d", maxUpdateBundleBytes))
+	}
+	if update.CheckInterval < time.Minute || update.CheckInterval > 24*time.Hour {
+		validationErrors = append(validationErrors, errors.New("update.check_interval must be between 1m and 24h"))
+	}
+	if update.PublicKey == "" {
+		validationErrors = append(validationErrors, errors.New("update.public_key is required when update.enabled is true"))
+	} else if !validEd25519PublicKey(update.PublicKey) {
+		validationErrors = append(validationErrors, errors.New("update.public_key must be a base64 Ed25519 public key"))
+	}
+	return errors.Join(validationErrors...)
+}
+
+func validManifestSource(value string) bool {
+	if strings.HasPrefix(value, "https://") {
+		parsed, err := url.Parse(value)
+		return err == nil && parsed.Host != ""
+	}
+	if strings.HasPrefix(value, "file://") {
+		parsed, err := url.Parse(value)
+		return err == nil && filepath.IsAbs(parsed.Path)
+	}
+	return filepath.IsAbs(value)
+}
+
+func validSemanticVersion(value string) bool {
+	value = strings.TrimPrefix(value, "v")
+	if value == "" {
+		return false
+	}
+	core := strings.SplitN(strings.SplitN(value, "+", 2)[0], "-", 2)[0]
+	segments := strings.Split(core, ".")
+	if len(segments) != 3 {
+		return false
+	}
+	for _, segment := range segments {
+		if segment == "" {
+			return false
+		}
+		for _, character := range segment {
+			if character < '0' || character > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validEd25519PublicKey(value string) bool {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value))
+	return err == nil && len(decoded) == ed25519.PublicKeySize
 }
 
 func hasIneligibleSource(sources []SourceConfig) bool {

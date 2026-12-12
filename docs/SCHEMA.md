@@ -325,6 +325,46 @@ CREATE TABLE reconciliation_state (
 
 The implementation applies stricter checks to the new mode and eligibility values. Reconciliation state is updated after bounded owned-resource inspections and remains advisory for mutation safety: absent, drifted, conflicting, or unavailable ownership never authorizes a firewall write.
 
+### M8 forward migration additions
+
+Migration `0005_update_state` is forward-only. It creates the single-row `update_state` table and the append-only `update_history` table:
+
+```sql
+CREATE TABLE update_state (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    current_version     TEXT NOT NULL DEFAULT '',
+    staged_version      TEXT NOT NULL DEFAULT '',
+    staged_path         TEXT NOT NULL DEFAULT '',
+    staged_sha256       TEXT NOT NULL DEFAULT '',
+    state               TEXT NOT NULL DEFAULT 'disabled' CHECK (
+                            state IN ('disabled', 'idle', 'checking', 'available', 'downloading', 'staged', 'applying', 'applied', 'failed', 'rolled_back')
+                        ),
+    last_check_at_ms    INTEGER,
+    last_error          TEXT NOT NULL DEFAULT '',
+    updated_at_ms       INTEGER NOT NULL
+);
+
+INSERT INTO update_state(id, state, updated_at_ms)
+VALUES (1, 'disabled', 0);
+
+CREATE TABLE update_history (
+    id              TEXT PRIMARY KEY,
+    from_version    TEXT NOT NULL,
+    to_version      TEXT NOT NULL,
+    state           TEXT NOT NULL CHECK (
+                        state IN ('disabled', 'idle', 'checking', 'available', 'downloading', 'staged', 'applying', 'applied', 'failed', 'rolled_back')
+                    ),
+    actor           TEXT NOT NULL,
+    occurred_at_ms  INTEGER NOT NULL,
+    detail          TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX idx_update_history_time
+    ON update_history(occurred_at_ms DESC);
+```
+
+`update_state` is a single row (`id = 1`) that records the current and staged versions, the staged path and SHA-256, the lifecycle state, the last check time, and the last error. `update_history` is append-only and records each lifecycle transition with the actor and detail. The migration never stores the manifest URL, the raw artifact bytes, or credentials. Rollback is binary-only; the schema is forward-only.
+
 ### DDL notes
 
 - The partial unique index prevents two simultaneously pending / active entries for the same family and CIDR. If a block is re-applied after expiration, create a new history row.

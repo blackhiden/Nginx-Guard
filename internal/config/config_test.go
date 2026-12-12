@@ -251,3 +251,42 @@ func TestLoadDaemonRejectsWorldReadableOrGroupWritableConfiguration(t *testing.T
 		t.Fatalf("LoadDaemon() rejected mode 0640: %v", err)
 	}
 }
+
+func TestValidateUpdate(t *testing.T) {
+	t.Parallel()
+
+	const publicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	base := validConfiguration + `
+update:
+  enabled: true
+  manifest_url: https://releases.example.test/nginx-guard/release.json
+  channel: stable
+  pinned_version: ""
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  check_interval: 6h
+  public_key: ` + publicKey + `
+  allow_prerelease: false
+`
+	if _, err := Parse([]byte(base)); err != nil {
+		t.Fatalf("Parse() rejected valid update configuration: %v", err)
+	}
+
+	cases := map[string][2]string{
+		"missing manifest url":  {"  manifest_url: https://releases.example.test/nginx-guard/release.json", "  manifest_url: \"\""},
+		"insecure manifest url": {"  manifest_url: https://releases.example.test/nginx-guard/release.json", "  manifest_url: http://releases.example.test/release.json"},
+		"bad channel":           {"  channel: stable", "  channel: nightly"},
+		"bad pinned version":    {"  pinned_version: \"\"", "  pinned_version: latest"},
+		"relative staging dir":  {"  staging_dir: /var/lib/nginx-guard/updates", "  staging_dir: updates"},
+		"zero bundle bytes":     {"  max_bundle_bytes: 268435456", "  max_bundle_bytes: 0"},
+		"short check interval":  {"  check_interval: 6h", "  check_interval: 1s"},
+		"missing public key":    {"  public_key: " + publicKey, "  public_key: \"\""},
+		"bad public key":        {"  public_key: " + publicKey, "  public_key: not-base64"},
+	}
+	for name, replacement := range cases {
+		input := strings.Replace(base, replacement[0], replacement[1], 1)
+		if _, err := Parse([]byte(input)); err == nil {
+			t.Errorf("%s: Parse() accepted invalid update configuration", name)
+		}
+	}
+}

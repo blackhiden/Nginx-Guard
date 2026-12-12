@@ -33,6 +33,17 @@ const (
 	RoleAdmin    = "admin"
 	RoleOperator = "operator"
 	RoleViewer   = "viewer"
+
+	UpdateStateDisabled    = "disabled"
+	UpdateStateIdle        = "idle"
+	UpdateStateChecking    = "checking"
+	UpdateStateAvailable   = "available"
+	UpdateStateDownloading = "downloading"
+	UpdateStateStaged      = "staged"
+	UpdateStateApplying    = "applying"
+	UpdateStateApplied     = "applied"
+	UpdateStateFailed      = "failed"
+	UpdateStateRolledBack  = "rolled_back"
 )
 
 // Ban records one desired manual or automatic firewall element and its enforcement state.
@@ -273,4 +284,35 @@ type SessionRepository interface {
 	FindActiveByID(context.Context, string, time.Time) (SessionIdentity, error)
 	Touch(context.Context, string, time.Time) error
 	Revoke(context.Context, string, time.Time, AuditRecord) error
+}
+
+// UpdateState is the single durable row describing the current update lifecycle.
+type UpdateState struct {
+	CurrentVersion string
+	StagedVersion  string
+	StagedPath     string
+	StagedSHA256   string
+	State          string
+	LastCheckAt    time.Time
+	LastError      string
+	UpdatedAt      time.Time
+}
+
+// UpdateHistory is one append-only update lifecycle record.
+type UpdateHistory struct {
+	ID          string
+	FromVersion string
+	ToVersion   string
+	State       string
+	Actor       string
+	OccurredAt  time.Time
+	Detail      string
+}
+
+// UpdateRepository owns the durable update state and append-only history.
+type UpdateRepository interface {
+	GetState(context.Context) (UpdateState, error)
+	SetState(context.Context, UpdateState) error
+	AppendHistory(context.Context, UpdateHistory) error
+	ListHistory(context.Context, int) ([]UpdateHistory, error)
 }

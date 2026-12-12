@@ -23,6 +23,7 @@ type Repositories struct {
 	Firewalls *FirewallAuthorizationStore
 	Users     *UserStore
 	Sessions  *SessionStore
+	Update    *UpdateStore
 }
 
 // NewRepositories binds durable control-plane repositories to an initialized daemon database.
@@ -38,6 +39,7 @@ func NewRepositories(database *sql.DB) *Repositories {
 		Firewalls: &FirewallAuthorizationStore{database: database},
 		Users:     &UserStore{database: database},
 		Sessions:  &SessionStore{database: database},
+		Update:    &UpdateStore{database: database},
 	}
 }
 
@@ -762,6 +764,91 @@ func (repositories *SessionStore) Revoke(ctx context.Context, id string, at time
 		}
 		return insertAudit(ctx, transaction, audit)
 	})
+}
+
+// UpdateStore persists the single update-state row and append-only update history.
+type UpdateStore struct{ database *sql.DB }
+
+// GetState returns the single durable update-state row.
+func (repositories *UpdateStore) GetState(ctx context.Context) (store.UpdateState, error) {
+	var state store.UpdateState
+	var lastCheck sql.NullInt64
+	var updatedAt int64
+	err := repositories.database.QueryRowContext(ctx, `
+SELECT current_version, staged_version, staged_path, staged_sha256, state, last_check_at_ms, last_error, updated_at_ms
+FROM update_state WHERE id = 1`).Scan(
+		&state.CurrentVersion, &state.StagedVersion, &state.StagedPath, &state.StagedSHA256,
+		&state.State, &lastCheck, &state.LastError, &updatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.UpdateState{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.UpdateState{}, fmt.Errorf("read update state: %w", err)
+	}
+	state.LastCheckAt = nullableTime(lastCheck)
+	state.UpdatedAt = timeFromMilliseconds(updatedAt)
+	return state, nil
+}
+
+// SetState replaces the single durable update-state row.
+func (repositories *UpdateStore) SetState(ctx context.Context, state store.UpdateState) error {
+	updatedAt := state.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	_, err := repositories.database.ExecContext(ctx, `
+UPDATE update_state
+SET current_version = ?, staged_version = ?, staged_path = ?, staged_sha256 = ?, state = ?, last_check_at_ms = ?, last_error = ?, updated_at_ms = ?
+WHERE id = 1`,
+		state.CurrentVersion, state.StagedVersion, state.StagedPath, state.StagedSHA256,
+		state.State, milliseconds(state.LastCheckAt), state.LastError, updatedAt.UTC().UnixMilli(),
+	)
+	if err != nil {
+		return classifyWriteError("set update state", err)
+	}
+	return nil
+}
+
+// AppendHistory appends one immutable update-history record.
+func (repositories *UpdateStore) AppendHistory(ctx context.Context, history store.UpdateHistory) error {
+	_, err := repositories.database.ExecContext(ctx, `
+INSERT INTO update_history(id, from_version, to_version, state, actor, occurred_at_ms, detail)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		history.ID, history.FromVersion, history.ToVersion, history.State, history.Actor, milliseconds(history.OccurredAt), history.Detail,
+	)
+	if err != nil {
+		return classifyWriteError("append update history", err)
+	}
+	return nil
+}
+
+// ListHistory returns bounded update history, newest first.
+func (repositories *UpdateStore) ListHistory(ctx context.Context, limit int) ([]store.UpdateHistory, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := repositories.database.QueryContext(ctx, `
+SELECT id, from_version, to_version, state, actor, occurred_at_ms, detail
+FROM update_history ORDER BY occurred_at_ms DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list update history: %w", err)
+	}
+	defer rows.Close()
+	history := make([]store.UpdateHistory, 0)
+	for rows.Next() {
+		var record store.UpdateHistory
+		var occurredAt int64
+		if err := rows.Scan(&record.ID, &record.FromVersion, &record.ToVersion, &record.State, &record.Actor, &occurredAt, &record.Detail); err != nil {
+			return nil, fmt.Errorf("scan update history: %w", err)
+		}
+		record.OccurredAt = timeFromMilliseconds(occurredAt)
+		history = append(history, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate update history: %w", err)
+	}
+	return history, nil
 }
 
 const banSelect = `
