@@ -43,7 +43,13 @@ func run(configPath string) error {
 
 	runtimeContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	daemon, err := app.New(runtimeContext, configuration)
+	logger.Debug("daemon_config_loaded",
+		slog.String("config_path", configPath),
+		slog.String("mode", configuration.Runtime.Mode),
+		slog.String("log_level", configuration.Runtime.LogLevel),
+		slog.Bool("metrics_enabled", configuration.Metrics.Enabled),
+	)
+	daemon, err := app.NewWithLogger(runtimeContext, configuration, logger)
 	if err != nil {
 		return err
 	}

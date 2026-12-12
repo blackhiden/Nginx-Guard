@@ -250,6 +250,12 @@ Before considering a deployment for automatic enforcement, run `policy calibrate
 
 See `docs/OPERATIONS.md` for installation, identity and permission requirements, backup/restore, migrations, Nginx deployment validation, firewall/mode gates, restart recovery, drift handling, emergency rollback, and uninstall. See `docs/RELEASE.md` for reproducible binaries, frontend asset builds, release layout, and artifact verification. The optional daemon endpoints are `/livez`, `/readyz`, and `/metrics`; the default configuration keeps metrics disabled until explicitly enabled.
 
+## Debug logging
+
+`nginx-guardd` emits structured JSON logs to stderr/journald. Set `runtime.log_level: debug` in the configuration to enable bounded debug diagnostics; the default `info` level suppresses them. Debug records cover daemon lifecycle, source tailer startup, per-record parse failures, evaluated decisions, automatic-queue outcomes, decision persistence, operating-mode changes, and firewall inspection/reconciliation.
+
+The `firewall_plan_built` record lists the expected table, chain, hook, priority, and each timeout set's `default_timeout_ms` and `max_elements`. The `firewall_reconcile_inspect` and `firewall_diagnostics` records list the observed sets and chains. Compare the expected and observed records to diagnose ownership conflicts, such as a set whose observed `default_timeout_ms` is `0` because it was created without a default `timeout` value. Debug records never include raw access-log lines, query strings, credentials, session tokens, or CSRF values. Return the level to `info` after diagnosis to avoid high-volume logging.
+
 ## WebUI design decisions
 
 The WebUI follows `docs/DESIGN.md`:

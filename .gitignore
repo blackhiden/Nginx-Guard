@@ -10,3 +10,6 @@ web/coverage/
 session.md
 .agents
 docs/flowrelease.md
+.clinerules
+docs/roadmap-creator.md
+docs/roadmap-worktree.md

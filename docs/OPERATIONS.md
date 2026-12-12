@@ -43,6 +43,10 @@ Expected permissions:
 - Nginx access logs: readable by the daemon through `nginx-guard-logs`, not writable by the daemon. Nginx configuration must not be writable by that group.
 - Logs: send structured service logs to journald or another protected local sink. Do not include passwords, session tokens, CSRF values, cookies, request bodies, query strings, full user agents, or raw access-log lines.
 
+### Debug logging
+
+Set `runtime.log_level: debug` (or run `nginx-guardd --config ...` with that value) to emit bounded structured diagnostics to stderr/journald. Debug output is opt-in; the default `info` level suppresses it. Debug records include daemon lifecycle, source tailer startup, per-record parse failures, evaluated decisions, automatic-queue outcomes, decision persistence, operating-mode changes, and firewall inspection/reconciliation. The `firewall_plan_built` record lists the expected table, chain, hook, priority, and each timeout set's `default_timeout_ms` and `max_elements`; the `firewall_reconcile_inspect` and `firewall_diagnostics` records list the observed sets and chains. Compare the two to diagnose ownership conflicts such as a set whose observed `default_timeout_ms` is `0` because it was created without a default `timeout` value. Debug records never include raw access-log lines, query strings, credentials, session tokens, or CSRF values. Return the level to `info` after diagnosis to avoid high-volume logging.
+
 The daemon unit is the only unit with `CAP_NET_ADMIN` and access to the nftables netlink family. The WebUI unit has an empty capability bounding set and uses the daemon socket. The CLI has no service unit and no capability grant.
 
 ## Initial validation
