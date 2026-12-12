@@ -246,11 +246,11 @@ Remaining candidate tasks, subject to validated demand:
 
 ### Open questions (must be resolved before Phase U3)
 
-- **Q1 — Apply authority:** Should only the `admin` role be able to apply, or should apply also require a local root/CLI action? Recommendation: `admin` role for the request, root-owned helper for execution.
+- **Q1 — Apply authority (resolved):** `admin` role for the request, root-owned helper for execution.
 - **Q2 — Release source:** GitHub Releases, a self-hosted HTTPS manifest, or an air-gapped local manifest file? Recommendation: configurable HTTPS manifest URL with an optional local-file mode.
 - **Q3 — Signing key custody:** Who holds the Ed25519 release key, and how is it rotated? Recommendation: a project release key stored in CI secrets, with the public key pinned in the daemon configuration.
-- **Q4 — Apply trigger:** Should the root helper be triggered by a systemd `.path` unit watching a daemon-written marker, or by an explicit `systemctl start` from a privileged operator? Recommendation: `.path` unit watching a daemon-written, signed authorization marker, so the WebUI/CLI never need root.
-- **Q5 — Layout:** Versioned install layout (`versions/<v>` + `current` symlink) or flat layout with snapshot/restore? Recommendation: versioned layout for atomic rollback; migrate the installer and units.
+- **Q4 — Apply trigger (resolved):** a `.path` unit watching a daemon-written, signed authorization marker, so the WebUI/CLI never need root.
+- **Q5 — Layout (resolved):** versioned layout (`versions/<v>` + `current` symlink) for atomic rollback; migrate the installer and units.
 - **Q6 — Delivery channel:** Self-update bundle or a `.deb` package? Recommendation: self-update bundle for v1, with `.deb` as a future alternative.
 - **Q7 — Rollback retention:** Keep one previous version or N versions? Recommendation: keep the current and one previous version, bounded by disk-space checks.
 - **Q8 — Migration policy:** Forward-only migrations with a pre-update backup and a preflight against a copied database. Recommendation: refuse downgrade; roll back binaries only, never the schema.
@@ -259,7 +259,8 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-001: Decide and document the privileged apply mechanism
 
-- **Status:** Pending
+- **Status:** Complete
+- **Decision:** The `admin` role requests the apply; a root-owned `nginx-guard-update` helper executes it. A root-owned systemd `.path` unit watches a daemon-written, signed authorization marker. The install layout is versioned (`versions/<version>` + `current` symlink). See `docs/ARCHITECTURE.md` §15 and `docs/MERGE-PRESERVATION.md` §2.4.
 - **Objective:** Resolve Q1, Q4, and Q5 and record the decision before any privileged code is written.
 - **Files affected:** `docs/ARCHITECTURE.md`, `docs/SPECIFICATION.md`, `docs/MERGE-PRESERVATION.md`, `docs/ROADMAP.md`.
 - **Implementation details:** Document the trust boundary between the daemon (authorization) and the root helper (execution), the authorization marker format, the systemd `.path`/`.service` units, and the versioned layout. Record rejected alternatives.

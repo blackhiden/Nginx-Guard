@@ -2,7 +2,7 @@
 
 **Purpose:** Preserve the nginx-guard self-update feature when this repository merges changes from `upstream`.
 **Feature domain:** `update`
-**Status:** Planned (see `docs/ROADMAP.md` M8). This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
+**Status:** Design gate decided (UPD-001). The feature is planned, not implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 
 ## 1. Why this document exists
 
@@ -67,6 +67,18 @@ The update domain must not import:
 - `internal/cli` or `internal/web`
 
 The privileged helper (`cmd/nginx-guard-update`) may import `internal/update` and the standard library only. It must not import `internal/firewall` or open SQLite.
+
+### 2.4 Decided privileged apply mechanism (UPD-001)
+
+The design gate resolved Q1, Q4, and Q5:
+
+- **Q1 — Apply authority:** the `admin` role requests the apply; a root-owned helper executes it. The daemon never executes the apply itself.
+- **Q4 — Apply trigger:** a root-owned systemd `.path` unit watches a daemon-written, signed authorization marker. The WebUI and CLI never need root.
+- **Q5 — Layout:** versioned install layout (`/usr/libexec/nginx-guard/versions/<version>/` and `/usr/share/nginx-guard/web/versions/<version>/`) with a `current` symlink that the helper flips atomically.
+
+The authorization marker is a bounded JSON document containing the bundle hash, target version, a random nonce, a timestamp, and the actor. It is the only input the root helper trusts; the helper re-verifies the marker, the manifest signature, and every artifact checksum immediately before swapping. The `.path` unit watches the marker; the `.service` unit is `Type=oneshot`, `User=root`, `ProtectSystem=strict`, with `ReadWritePaths` limited to the install and staging directories.
+
+Rejected alternatives: an in-process daemon updater (would require root or self-replacement), a WebUI-triggered `systemctl`/shell path (would give the browser-facing process privileged execution), checksum-only verification (does not prove authenticity), and a flat install layout with snapshot/restore (less atomic than the versioned layout).
 
 ## 3. Merge procedure
 
