@@ -290,3 +290,15 @@ update:
 		}
 	}
 }
+
+func TestExampleConfigurationValidates(t *testing.T) {
+	t.Parallel()
+
+	contents, err := os.ReadFile(filepath.Join("..", "..", "configs", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("read example configuration: %v", err)
+	}
+	if _, err := Parse(contents); err != nil {
+		t.Fatalf("example configuration is invalid: %v", err)
+	}
+}
