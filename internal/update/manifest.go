@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -136,6 +137,135 @@ func ParseManifest(contents []byte) (Manifest, error) {
 		return Manifest{}, errors.New("manifest must contain one JSON object")
 	}
 	return manifest, nil
+}
+
+// Version is a parsed semantic version.
+type Version struct {
+	Major      int
+	Minor      int
+	Patch      int
+	Prerelease string
+}
+
+// ParseVersion parses a semantic version with an optional leading "v".
+func ParseVersion(value string) (Version, error) {
+	value = strings.TrimPrefix(strings.TrimSpace(value), "v")
+	if value == "" {
+		return Version{}, errors.New("version is empty")
+	}
+	build := strings.SplitN(value, "+", 2)[0]
+	core := build
+	prerelease := ""
+	if parts := strings.SplitN(build, "-", 2); len(parts) == 2 {
+		core = parts[0]
+		prerelease = parts[1]
+	}
+	segments := strings.Split(core, ".")
+	if len(segments) != 3 {
+		return Version{}, errors.New("version must have major.minor.patch")
+	}
+	numbers := make([]int, 3)
+	for index, segment := range segments {
+		number, err := strconv.Atoi(segment)
+		if err != nil || number < 0 {
+			return Version{}, errors.New("version segments must be non-negative integers")
+		}
+		numbers[index] = number
+	}
+	return Version{Major: numbers[0], Minor: numbers[1], Patch: numbers[2], Prerelease: prerelease}, nil
+}
+
+// CompareVersions returns -1, 0, or 1 for left compared with right.
+func CompareVersions(left, right Version) int {
+	if left.Major != right.Major {
+		return compareInt(left.Major, right.Major)
+	}
+	if left.Minor != right.Minor {
+		return compareInt(left.Minor, right.Minor)
+	}
+	if left.Patch != right.Patch {
+		return compareInt(left.Patch, right.Patch)
+	}
+	return comparePrerelease(left.Prerelease, right.Prerelease)
+}
+
+// IsNewer reports whether candidate is newer than current.
+func IsNewer(candidate, current Version) bool {
+	return CompareVersions(candidate, current) > 0
+}
+
+// CheckCompatibility rejects a downgrade unless the pinned version matches.
+func CheckCompatibility(manifest Manifest, currentVersion, pinnedVersion string) error {
+	candidate, err := ParseVersion(manifest.Version)
+	if err != nil {
+		return fmt.Errorf("parse manifest version: %w", err)
+	}
+	current, err := ParseVersion(currentVersion)
+	if err != nil {
+		return fmt.Errorf("parse current version: %w", err)
+	}
+	if pinnedVersion != "" {
+		pinned, err := ParseVersion(pinnedVersion)
+		if err != nil {
+			return fmt.Errorf("parse pinned version: %w", err)
+		}
+		if CompareVersions(candidate, pinned) != 0 {
+			return errors.New("manifest version does not match the pinned version")
+		}
+		return nil
+	}
+	if CompareVersions(candidate, current) < 0 {
+		return errors.New("manifest version is older than the running version")
+	}
+	return nil
+}
+
+func compareInt(left, right int) int {
+	if left < right {
+		return -1
+	}
+	if left > right {
+		return 1
+	}
+	return 0
+}
+
+func comparePrerelease(left, right string) int {
+	if left == right {
+		return 0
+	}
+	if left == "" {
+		return 1
+	}
+	if right == "" {
+		return -1
+	}
+	leftParts := strings.Split(left, ".")
+	rightParts := strings.Split(right, ".")
+	for index := 0; index < len(leftParts) && index < len(rightParts); index++ {
+		leftPart := leftParts[index]
+		rightPart := rightParts[index]
+		leftNumber, leftErr := strconv.Atoi(leftPart)
+		rightNumber, rightErr := strconv.Atoi(rightPart)
+		switch {
+		case leftErr == nil && rightErr == nil:
+			if leftNumber != rightNumber {
+				return compareInt(leftNumber, rightNumber)
+			}
+		case leftErr == nil:
+			return -1
+		case rightErr == nil:
+			return 1
+		default:
+			if leftPart != rightPart {
+				if leftPart < rightPart {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	return compareInt(len(leftParts), len(rightParts))
 }
 
 // Validate checks the manifest fields without verifying the signature.

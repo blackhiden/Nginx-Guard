@@ -156,3 +156,84 @@ func TestParsePublicKey(t *testing.T) {
 		t.Fatal("invalid public key was accepted")
 	}
 }
+
+func TestParseVersion(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]Version{
+		"v1.2.3":       {Major: 1, Minor: 2, Patch: 3},
+		"1.2.3":        {Major: 1, Minor: 2, Patch: 3},
+		"v1.2.3-rc.1":  {Major: 1, Minor: 2, Patch: 3, Prerelease: "rc.1"},
+		"v1.2.3+build": {Major: 1, Minor: 2, Patch: 3},
+	}
+	for input, expected := range cases {
+		parsed, err := ParseVersion(input)
+		if err != nil {
+			t.Errorf("ParseVersion(%q) returned an error: %v", input, err)
+			continue
+		}
+		if parsed != expected {
+			t.Errorf("ParseVersion(%q) = %#v, want %#v", input, parsed, expected)
+		}
+	}
+	for _, input := range []string{"", "v1.2", "v1.2.3.4", "v1.x.3", "latest"} {
+		if _, err := ParseVersion(input); err == nil {
+			t.Errorf("ParseVersion(%q) accepted an invalid version", input)
+		}
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		left, right string
+		want        int
+	}{
+		{"v1.2.3", "v1.2.3", 0},
+		{"v1.2.4", "v1.2.3", 1},
+		{"v1.3.0", "v1.2.9", 1},
+		{"v2.0.0", "v1.9.9", 1},
+		{"v1.2.3", "v1.2.4", -1},
+		{"v1.2.3-rc.1", "v1.2.3", -1},
+		{"v1.2.3", "v1.2.3-rc.1", 1},
+		{"v1.2.3-rc.1", "v1.2.3-rc.2", -1},
+		{"v1.2.3-rc.2", "v1.2.3-rc.10", -1},
+		{"v1.2.3-alpha", "v1.2.3-beta", -1},
+	}
+	for _, testCase := range cases {
+		left, err := ParseVersion(testCase.left)
+		if err != nil {
+			t.Fatalf("ParseVersion(%q): %v", testCase.left, err)
+		}
+		right, err := ParseVersion(testCase.right)
+		if err != nil {
+			t.Fatalf("ParseVersion(%q): %v", testCase.right, err)
+		}
+		if got := CompareVersions(left, right); got != testCase.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", testCase.left, testCase.right, got, testCase.want)
+		}
+	}
+}
+
+func TestCheckCompatibility(t *testing.T) {
+	t.Parallel()
+
+	manifest := testManifest()
+	manifest.Version = "v1.2.3"
+	if err := CheckCompatibility(manifest, "v1.2.0", ""); err != nil {
+		t.Fatalf("CheckCompatibility() rejected an upgrade: %v", err)
+	}
+	if err := CheckCompatibility(manifest, "v1.2.3", ""); err != nil {
+		t.Fatalf("CheckCompatibility() rejected the same version: %v", err)
+	}
+	if err := CheckCompatibility(manifest, "v1.3.0", ""); err == nil {
+		t.Fatal("CheckCompatibility() accepted a downgrade")
+	}
+	if err := CheckCompatibility(manifest, "v1.3.0", "v1.2.3"); err != nil {
+		t.Fatalf("CheckCompatibility() rejected a pinned downgrade: %v", err)
+	}
+	if err := CheckCompatibility(manifest, "v1.3.0", "v1.2.4"); err == nil {
+		t.Fatal("CheckCompatibility() accepted a mismatched pinned version")
+	}
+}
