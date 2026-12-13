@@ -583,7 +583,9 @@ function stopPolling(): void {
 }
 
 function isUpdateInFlight(state?: string): boolean {
-  return state === "checking" || state === "downloading" || state === "applying";
+  return (
+    state === "checking" || state === "downloading" || state === "applying"
+  );
 }
 
 function startUpdatePolling(): void {
@@ -909,7 +911,8 @@ function updateNotice(): string {
 
 function updateControls(): string {
   const status = update.status;
-  const inFlight = isUpdateInFlight(status?.state) || Boolean(update.submitting);
+  const inFlight =
+    isUpdateInFlight(status?.state) || Boolean(update.submitting);
   const staged = status?.state === "staged" && Boolean(status.staged_version);
   const applied = status?.state === "applied";
   const checkDisabled = inFlight ? " disabled" : "";
@@ -927,22 +930,26 @@ function updateStateBanner(status: UpdateStatus): string {
   switch (state) {
     case "checking":
       title = "Checking for updates";
-      detail = "The daemon is checking the configured manifest source. This page refreshes automatically.";
+      detail =
+        "The daemon is checking the configured manifest source. This page refreshes automatically.";
       kind = "pending";
       break;
     case "downloading":
       title = "Downloading and verifying the bundle";
-      detail = "The daemon is verifying the signed manifest and every artifact checksum before staging.";
+      detail =
+        "The daemon is verifying the signed manifest and every artifact checksum before staging.";
       kind = "pending";
       break;
     case "staged":
       title = "Update staged and ready to apply";
-      detail = "A verified bundle is staged. Apply it when you are ready; the daemon will authorize a privileged helper.";
+      detail =
+        "A verified bundle is staged. Apply it when you are ready; the daemon will authorize a privileged helper.";
       kind = "ready";
       break;
     case "applying":
       title = "Applying the update";
-      detail = "The privileged helper is applying the update. The daemon will restart; this page refreshes automatically.";
+      detail =
+        "The privileged helper is applying the update. The daemon will restart; this page refreshes automatically.";
       kind = "pending";
       break;
     case "applied":
@@ -957,7 +964,8 @@ function updateStateBanner(status: UpdateStatus): string {
       break;
     case "rolled_back":
       title = "Update rolled back";
-      detail = "The previous version was restored. See the durable history below for the rollback result.";
+      detail =
+        "The previous version was restored. See the durable history below for the rollback result.";
       kind = "revoked";
       break;
     default:

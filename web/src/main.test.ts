@@ -590,7 +590,6 @@ describe("authenticated WebUI", () => {
     expect(document.body.textContent).not.toContain("Update applied");
   });
 
-
   it("shows the last error code and the rollback result after a failed apply", async () => {
     document.body.innerHTML = '<div id="app"></div>';
     document.cookie = "nginx_guard_csrf=test-csrf; path=/";
@@ -658,7 +657,6 @@ describe("authenticated WebUI", () => {
     expect(applyButton.disabled).toBe(true);
   });
 
-
   it("polls the update state while an update is in flight and stops when it settles", async () => {
     vi.useFakeTimers();
     document.body.innerHTML = '<div id="app"></div>';
@@ -715,6 +713,4 @@ describe("authenticated WebUI", () => {
     await vi.advanceTimersByTimeAsync(6000);
     expect(updateFetches).toBe(settled);
   });
-
-
 });
