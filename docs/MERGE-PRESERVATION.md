@@ -4,7 +4,7 @@
 **Feature domain:** `update`
 **Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the daemon update routes (UPD-023), the CLI update commands (UPD-024), and the privileged helper verification gate (UPD-030) are implemented; the apply and rollback procedures (UPD-031/UPD-034) and the daemon apply route (UPD-032) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 **Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), and the apply procedure (UPD-031) are implemented; the daemon apply route (UPD-032) and the admin rollback and retention (UPD-034) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
-**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), and the daemon apply authorization route and marker (UPD-032) are implemented; the apply and rollback procedures (UPD-031/UPD-034) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
+**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), the daemon apply authorization route and marker (UPD-032), the apply procedure (UPD-031), and durable update result recovery (UPD-033) are implemented; the admin rollback and retention (UPD-034) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 
 ## 1. Why this document exists
 

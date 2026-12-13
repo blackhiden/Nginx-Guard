@@ -793,11 +793,46 @@ FROM update_state WHERE id = 1`).Scan(
 
 // SetState replaces the single durable update-state row.
 func (repositories *UpdateStore) SetState(ctx context.Context, state store.UpdateState) error {
+	return setUpdateState(ctx, repositories.database, state)
+}
+
+// AppendHistory appends one immutable update-history record.
+func (repositories *UpdateStore) AppendHistory(ctx context.Context, history store.UpdateHistory) error {
+	return appendUpdateHistory(ctx, repositories.database, history)
+}
+
+// RecordResult atomically records one completed helper result: a single history
+// row, a single audit record, and the updated state. It is idempotent: when a
+// history row with the same ID already exists it records nothing and returns
+// store.ErrConflict.
+func (repositories *UpdateStore) RecordResult(ctx context.Context, history store.UpdateHistory, audit store.AuditRecord, state store.UpdateState) error {
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		var existing int
+		if err := transaction.QueryRowContext(ctx, `SELECT COUNT(*) FROM update_history WHERE id = ?`, history.ID).Scan(&existing); err != nil {
+			return fmt.Errorf("check update history: %w", err)
+		}
+		if existing > 0 {
+			return store.ErrConflict
+		}
+		if err := appendUpdateHistory(ctx, transaction, history); err != nil {
+			return err
+		}
+		if err := insertAudit(ctx, transaction, audit); err != nil {
+			return err
+		}
+		return setUpdateState(ctx, transaction, state)
+	})
+}
+
+// setUpdateState writes the single update-state row through the supplied executor.
+func setUpdateState(ctx context.Context, executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, state store.UpdateState) error {
 	updatedAt := state.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
 	}
-	_, err := repositories.database.ExecContext(ctx, `
+	_, err := executor.ExecContext(ctx, `
 UPDATE update_state
 SET current_version = ?, staged_version = ?, staged_path = ?, staged_sha256 = ?, state = ?, last_check_at_ms = ?, last_error = ?, updated_at_ms = ?
 WHERE id = 1`,
@@ -810,9 +845,11 @@ WHERE id = 1`,
 	return nil
 }
 
-// AppendHistory appends one immutable update-history record.
-func (repositories *UpdateStore) AppendHistory(ctx context.Context, history store.UpdateHistory) error {
-	_, err := repositories.database.ExecContext(ctx, `
+// appendUpdateHistory inserts one immutable update-history record through the supplied executor.
+func appendUpdateHistory(ctx context.Context, executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, history store.UpdateHistory) error {
+	_, err := executor.ExecContext(ctx, `
 INSERT INTO update_history(id, from_version, to_version, state, actor, occurred_at_ms, detail)
 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		history.ID, history.FromVersion, history.ToVersion, history.State, history.Actor, milliseconds(history.OccurredAt), history.Detail,

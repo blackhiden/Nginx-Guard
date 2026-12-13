@@ -133,6 +133,31 @@ func newUpdateTestDaemon(t *testing.T, stagingDir, publicKey string) *Daemon {
 	return daemon
 }
 
+// newUpdateTestDaemonAt builds a daemon with the opt-in update feature enabled
+// against a fixed database path so a test can simulate a restart.
+func newUpdateTestDaemonAt(t *testing.T, databasePath, stagingDir, publicKey string) *Daemon {
+	t.Helper()
+	configuration := config.Config{
+		Runtime: config.RuntimeConfig{Mode: config.ModeObserve, Database: databasePath},
+		Policy:  config.PolicyConfig{DefaultBanDuration: time.Minute, MaximumActiveBans: 1},
+		Update: config.UpdateConfig{
+			Enabled:          true,
+			ManifestURL:      "https://releases.example.test/nginx-guard/release.json",
+			Channel:          "stable",
+			StagingDir:       stagingDir,
+			MaxBundleBytes:   1 << 20,
+			MaxManifestBytes: 1 << 20,
+			PublicKey:        publicKey,
+		},
+	}
+	daemon, err := New(context.Background(), configuration)
+	if err != nil {
+		t.Fatalf("New() returned an error: %v", err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+	return daemon
+}
+
 // setStagedState records a verified staged bundle in durable update state.
 func setStagedState(t *testing.T, daemon *Daemon, version, stagedPath string) {
 	t.Helper()
@@ -279,5 +304,170 @@ func TestApplyUpdateRejectsStagedPathOutsideStagingDirectory(t *testing.T) {
 
 	if _, err := daemon.ApplyUpdate(context.Background(), mitigation.Actor{ID: "user:admin"}, "request", true); err == nil {
 		t.Fatal("ApplyUpdate() accepted a staged path outside the staging directory")
+	}
+}
+
+func TestDaemonRecoversUpdateResultOnRestart(t *testing.T) {
+	t.Parallel()
+
+	stagingDir := t.TempDir()
+	databasePath := filepath.Join(t.TempDir(), "guard.db")
+	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	encodedKey := base64.StdEncoding.EncodeToString(publicKey)
+
+	// First start: no result file.
+	first := newUpdateTestDaemonAt(t, databasePath, stagingDir, encodedKey)
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close() returned an error: %v", err)
+	}
+
+	// The privileged helper writes the result file while the daemon is stopped.
+	result := update.ApplyResult{
+		SchemaVersion:   update.ApplyResultSchemaVersion,
+		Operation:       update.OperationApply,
+		Version:         "v1.1.0",
+		PreviousVersion: "v1.0.0",
+		State:           update.ApplyStateApplied,
+		Detail:          "applied",
+		CompletedAt:     "2026-12-13T12:00:00Z",
+	}
+	contents, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("encode result: %v", err)
+	}
+	resultPath := filepath.Join(stagingDir, update.ResultFileName)
+	if err := os.WriteFile(resultPath, contents, 0o600); err != nil {
+		t.Fatalf("write result: %v", err)
+	}
+
+	// Second start: the daemon records the result and removes the file.
+	second := newUpdateTestDaemonAt(t, databasePath, stagingDir, encodedKey)
+	state, err := second.repositories.Update.GetState(context.Background())
+	if err != nil {
+		t.Fatalf("GetState() returned an error: %v", err)
+	}
+	if state.State != store.UpdateStateApplied || state.CurrentVersion != "v1.1.0" {
+		t.Fatalf("recovered update state = %#v", state)
+	}
+	history, err := second.repositories.Update.ListHistory(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("ListHistory() returned an error: %v", err)
+	}
+	if len(history) != 1 || history[0].State != store.UpdateStateApplied || history[0].ToVersion != "v1.1.0" {
+		t.Fatalf("recovered update history = %#v", history)
+	}
+	if count := countUpdateResultAudit(t, second); count != 1 {
+		t.Fatalf("update.result audit count = %d, want 1", count)
+	}
+	if _, err := os.Stat(resultPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("result file still exists after recovery: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("Close() returned an error: %v", err)
+	}
+
+	// Third start: no result file, so no duplicate history or audit.
+	third := newUpdateTestDaemonAt(t, databasePath, stagingDir, encodedKey)
+	history, err = third.repositories.Update.ListHistory(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("ListHistory() after restart returned an error: %v", err)
+	}
+	if len(history) != 1 {
+		t.Fatalf("update history after restart = %#v, want one record", history)
+	}
+	if count := countUpdateResultAudit(t, third); count != 1 {
+		t.Fatalf("update.result audit count after restart = %d, want 1", count)
+	}
+}
+
+func countUpdateResultAudit(t *testing.T, daemon *Daemon) int {
+	t.Helper()
+	var count int
+	if err := daemon.database.QueryRow("SELECT COUNT(*) FROM audit_log WHERE operation = 'update.result'").Scan(&count); err != nil {
+		t.Fatalf("count update.result audit: %v", err)
+	}
+	return count
+}
+
+func TestParseUpdateResultSanitizesPathsAndRejectsUnsupportedState(t *testing.T) {
+	t.Parallel()
+
+	result := update.ApplyResult{
+		SchemaVersion:   update.ApplyResultSchemaVersion,
+		Operation:       update.OperationApply,
+		Version:         "v1.1.0",
+		PreviousVersion: "v1.0.0",
+		State:           update.ApplyStateFailed,
+		Detail:          "install bundle: open /usr/libexec/nginx-guard/versions/v1.1.0: permission denied",
+		CompletedAt:     "2026-12-13T12:00:00Z",
+	}
+	contents, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("encode result: %v", err)
+	}
+	parsed, err := parseUpdateResult(contents)
+	if err != nil {
+		t.Fatalf("parseUpdateResult() returned an error: %v", err)
+	}
+	if strings.Contains(parsed.Detail, "/usr/libexec") {
+		t.Fatalf("parsed detail still contains a path: %q", parsed.Detail)
+	}
+	if !strings.Contains(parsed.Detail, "<path>") {
+		t.Fatalf("parsed detail = %q, want a path placeholder", parsed.Detail)
+	}
+
+	unsupported := result
+	unsupported.State = "unknown"
+	contents, err = json.Marshal(unsupported)
+	if err != nil {
+		t.Fatalf("encode unsupported result: %v", err)
+	}
+	if _, err := parseUpdateResult(contents); err == nil {
+		t.Fatal("parseUpdateResult() accepted an unsupported state")
+	}
+}
+
+func TestDaemonRecoversFailedUpdateResult(t *testing.T) {
+	t.Parallel()
+
+	stagingDir := t.TempDir()
+	databasePath := filepath.Join(t.TempDir(), "guard.db")
+	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	encodedKey := base64.StdEncoding.EncodeToString(publicKey)
+
+	first := newUpdateTestDaemonAt(t, databasePath, stagingDir, encodedKey)
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close() returned an error: %v", err)
+	}
+	result := update.ApplyResult{
+		SchemaVersion:   update.ApplyResultSchemaVersion,
+		Operation:       update.OperationApply,
+		Version:         "v1.1.0",
+		PreviousVersion: "v1.0.0",
+		State:           update.ApplyStateFailed,
+		Detail:          "readiness gate failed",
+		CompletedAt:     "2026-12-13T12:00:00Z",
+	}
+	contents, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("encode result: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, update.ResultFileName), contents, 0o600); err != nil {
+		t.Fatalf("write result: %v", err)
+	}
+
+	second := newUpdateTestDaemonAt(t, databasePath, stagingDir, encodedKey)
+	state, err := second.repositories.Update.GetState(context.Background())
+	if err != nil {
+		t.Fatalf("GetState() returned an error: %v", err)
+	}
+	if state.State != store.UpdateStateFailed || state.CurrentVersion != "v1.0.0" || state.LastError != "readiness gate failed" {
+		t.Fatalf("recovered failed state = %#v", state)
 	}
 }

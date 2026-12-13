@@ -1,7 +1,7 @@
 # nginx-guard Roadmap
 
 **Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, and daemon update routes, and the U3 privileged helper and apply procedure are implemented.
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, and the daemon apply authorization route and marker (UPD-032) are implemented.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, the daemon apply authorization route and marker (UPD-032), and durable update result recovery (UPD-033) are implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -454,15 +454,16 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-033: Record durable update state and audit
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Persist update history and expose it through status and audit.
-- **Files affected:** `internal/app/update.go`, `internal/store/sqlite/repositories.go`, `internal/store/sqlite/repositories_test.go`, `internal/store/store.go`.
+- **Files affected:** `internal/app/update.go`, `internal/app/daemon.go`, `internal/app/update_test.go`, `internal/store/sqlite/repositories.go`, `internal/store/sqlite/repositories_test.go`, `internal/store/store.go`, `internal/update/apply.go`.
 - **Implementation details:** On daemon start, read the helper's result file and record `applied`/`failed`/`rolled_back` in `update_history` and `audit_log`. Update `update_state` with the current version and last result. Never store the manifest URL, staging path, or artifact bytes in audit.
 - **Dependencies:** UPD-003, UPD-031.
 - **Acceptance criteria:** Update history survives restart; audit records are immutable; no sensitive path is stored.
 - **Tests:** Repository tests; restart recovery test.
 - **Verification:** `go test ./internal/store/sqlite/... ./internal/app/...`.
 - **Risks:** Duplicate history rows on restart; make the result-file read idempotent.
+- **Completion note:** `UpdateService.Recover` runs during daemon construction. It reads the bounded `update.staging_dir/result.json` written by the privileged helper, validates the schema version, state (`applied`/`failed`/`rolled_back`), and version strings, and records the outcome through the new atomic `UpdateRepository.RecordResult`. `RecordResult` writes one `update_history` row, one `audit_log` row (`update.result`, target type `update`, reason = state), and the updated `update_state` row in a single transaction; it is idempotent because the history ID is a stable SHA-256 of the result content and a duplicate returns `store.ErrConflict`. `Recover` removes the result file after recording and quarantines a malformed file as `result.json.invalid` so it is not re-parsed on every start. `update_state` keeps the current version (`Version` for `applied`, `PreviousVersion` for `failed`/`rolled_back`), clears the staged fields, and stores the failure detail as `last_error`. `GET /v1/update` now includes a bounded `history` list (newest first) built from the existing `ListHistory`, so the status route exposes the durable history without a new route. The helper writes `result.json` mode `0644` so the unprivileged daemon can read it despite the helper's restrictive umask; the file contains no secrets. Tests cover atomic/idempotent repository recording and a three-start restart recovery that verifies history, audit, state, file removal, and no duplicate rows.
 
 #### UPD-034: Implement rollback and retention
 

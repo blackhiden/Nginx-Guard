@@ -349,6 +349,13 @@ func (applier *Applier) writeResult(result ApplyResult) error {
 	if err := os.WriteFile(temp, contents, 0o600); err != nil {
 		return fmt.Errorf("write apply result: %w", err)
 	}
+	// The unprivileged daemon reads the result on its next start, so the file
+	// must be readable despite the helper's restrictive umask. The result
+	// contains no secrets: only the operation, versions, state, and detail.
+	if err := os.Chmod(temp, 0o644); err != nil {
+		os.Remove(temp)
+		return fmt.Errorf("make apply result readable: %w", err)
+	}
 	if err := os.Rename(temp, applier.resultPath); err != nil {
 		os.Remove(temp)
 		return fmt.Errorf("commit apply result: %w", err)

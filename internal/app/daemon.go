@@ -232,6 +232,9 @@ func NewWithLogger(ctx context.Context, configuration config.Config, logger *slo
 		sourceCounters:   initialSourceCounters(configuration.Sources),
 		metricCounters:   initialMetricCounters(),
 	}
+	if err := daemon.updateService.Recover(ctx); err != nil {
+		logger.Debug("update_recovery_failed", slog.String("error", err.Error()))
+	}
 	if configuration.ThreatIntel.Enabled {
 		_ = daemon.threatIntel.Reload()
 	}

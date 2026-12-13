@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -242,6 +243,69 @@ func TestUpdateRepositoryPersistsStateAndHistory(t *testing.T) {
 	if len(records) != 1 || records[0].ID != "history-1" || records[0].ToVersion != "v1.1.0" {
 		t.Fatalf("update history = %#v", records)
 	}
+}
+
+func TestUpdateRepositoryRecordsResultAtomicallyAndIdempotently(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	database, err := Open(context, filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repositories := NewRepositories(database)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	history := store.UpdateHistory{ID: "update-result-1", FromVersion: "v1.0.0", ToVersion: "v1.1.0", State: store.UpdateStateApplied, Actor: "update-helper", OccurredAt: now, Detail: "applied"}
+	auditRecord := store.AuditRecord{ID: "update-result-1-audit", OccurredAt: now, Actor: "update-helper", Operation: "update.result", TargetType: "update", TargetID: "v1.1.0", Reason: store.UpdateStateApplied}
+	state := store.UpdateState{CurrentVersion: "v1.1.0", State: store.UpdateStateApplied, UpdatedAt: now}
+	if err := repositories.Update.RecordResult(context, history, auditRecord, state); err != nil {
+		t.Fatalf("RecordResult() returned an error: %v", err)
+	}
+	stored, err := repositories.Update.GetState(context)
+	if err != nil {
+		t.Fatalf("GetState() returned an error: %v", err)
+	}
+	if stored.State != store.UpdateStateApplied || stored.CurrentVersion != "v1.1.0" {
+		t.Fatalf("stored update state = %#v", stored)
+	}
+	records, err := repositories.Update.ListHistory(context, 10)
+	if err != nil {
+		t.Fatalf("ListHistory() returned an error: %v", err)
+	}
+	if len(records) != 1 || records[0].ID != history.ID || records[0].State != store.UpdateStateApplied {
+		t.Fatalf("update history = %#v", records)
+	}
+	if count := countAuditOperation(t, database, "update.result"); count != 1 {
+		t.Fatalf("update.result audit count = %d, want 1", count)
+	}
+
+	// Re-recording the same result is idempotent and records nothing.
+	if err := repositories.Update.RecordResult(context, history, auditRecord, state); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate RecordResult() error = %v, want conflict", err)
+	}
+	records, err = repositories.Update.ListHistory(context, 10)
+	if err != nil {
+		t.Fatalf("ListHistory() after duplicate returned an error: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("update history after duplicate = %#v, want one record", records)
+	}
+	if count := countAuditOperation(t, database, "update.result"); count != 1 {
+		t.Fatalf("update.result audit count after duplicate = %d, want 1", count)
+	}
+}
+
+func countAuditOperation(t *testing.T, database interface {
+	QueryRow(string, ...any) *sql.Row
+}, operation string) int {
+	t.Helper()
+	var count int
+	if err := database.QueryRow("SELECT COUNT(*) FROM audit_log WHERE operation = ?", operation).Scan(&count); err != nil {
+		t.Fatalf("count audit operation %q: %v", operation, err)
+	}
+	return count
 }
 
 func audit(id string, at time.Time, operation, targetID string) store.AuditRecord {

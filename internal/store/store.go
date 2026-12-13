@@ -315,4 +315,9 @@ type UpdateRepository interface {
 	SetState(context.Context, UpdateState) error
 	AppendHistory(context.Context, UpdateHistory) error
 	ListHistory(context.Context, int) ([]UpdateHistory, error)
+	// RecordResult atomically records one completed helper result: a single
+	// history row, a single audit record, and the updated state. It is
+	// idempotent: when a history row with the same ID already exists it records
+	// nothing and returns ErrConflict.
+	RecordResult(context.Context, UpdateHistory, AuditRecord, UpdateState) error
 }

@@ -591,6 +591,8 @@ The daemon exposes the update lifecycle through the versioned control API. `GET 
 
 The CLI exposes the same lifecycle through `nginx-guard update status|check|download [--socket PATH] [--output text|json]`. `status` reads `GET /v1/update`; `check` calls `POST /v1/update/check`; `download` reads the release bundle from standard input and calls `POST /v1/update/download`. The commands print the current version, channel, availability, staged version, and last error, never print the manifest URL or staging path, and never apply or roll back an update.
 
+On daemon start, the daemon reads the bounded `update.staging_dir/result.json` written by the privileged helper and records the outcome. A result with state `applied`, `failed`, or `rolled_back` is recorded as one append-only `update_history` row and one `update.result` audit record, and `update_state` is updated with the current version and last result. The recording is atomic and idempotent: the history ID is a stable hash of the result content, so a restart cannot duplicate the history or audit rows. The daemon removes the result file after recording and quarantines a malformed file as `result.json.invalid`. The result file never contains the manifest URL, staging path, or artifact bytes, and the audit record stores only the version, state, and detail. `GET /v1/update` includes a bounded `history` list (newest first) so operators can review the durable lifecycle without a separate route.
+
 ### Authorization marker
 
 The daemon writes a bounded JSON authorization marker to `update.staging_dir/authorization.json` after an admin-confirmed apply or rollback request. The marker is the only input the root helper trusts:

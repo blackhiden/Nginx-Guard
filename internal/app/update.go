@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,19 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/update"
 )
 
+const (
+	// updateHistoryLimit bounds the history returned by the status view.
+	updateHistoryLimit = 20
+	// updateResultActor identifies the privileged helper that wrote the result.
+	updateResultActor = "update-helper"
+	// updateResultOperation is the audit operation for a completed helper result.
+	updateResultOperation = "update.result"
+	// maxUpdateResultBytes bounds the helper result file.
+	maxUpdateResultBytes = 64 << 10
+	// maxUpdateResultDetail bounds the stored result detail.
+	maxUpdateResultDetail = 512
+)
+
 // ErrUpdateDisabled indicates the opt-in update feature is not enabled.
 var ErrUpdateDisabled = errors.New("the update feature is disabled")
 
@@ -34,14 +49,27 @@ var ErrUpdateConfirmationRequired = errors.New("explicit apply confirmation is r
 // UpdateStatus is the transport-safe update lifecycle view. It never exposes
 // the manifest URL, the staging path, or raw artifact bytes.
 type UpdateStatus struct {
-	Enabled        bool       `json:"enabled"`
-	State          string     `json:"state"`
-	CurrentVersion string     `json:"current_version"`
-	StagedVersion  string     `json:"staged_version,omitempty"`
-	Channel        string     `json:"channel"`
-	LastCheckAt    *time.Time `json:"last_check_at,omitempty"`
-	LastError      string     `json:"last_error,omitempty"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	Enabled        bool                `json:"enabled"`
+	State          string              `json:"state"`
+	CurrentVersion string              `json:"current_version"`
+	StagedVersion  string              `json:"staged_version,omitempty"`
+	Channel        string              `json:"channel"`
+	LastCheckAt    *time.Time          `json:"last_check_at,omitempty"`
+	LastError      string              `json:"last_error,omitempty"`
+	UpdatedAt      time.Time           `json:"updated_at"`
+	History        []UpdateHistoryView `json:"history,omitempty"`
+}
+
+// UpdateHistoryView is the transport-safe view of one append-only update
+// lifecycle record. It never exposes filesystem paths or artifact bytes.
+type UpdateHistoryView struct {
+	ID          string    `json:"id"`
+	FromVersion string    `json:"from_version"`
+	ToVersion   string    `json:"to_version"`
+	State       string    `json:"state"`
+	Actor       string    `json:"actor"`
+	OccurredAt  time.Time `json:"occurred_at"`
+	Detail      string    `json:"detail,omitempty"`
 }
 
 // UpdateAvailability is the transport-safe result of an update check.
@@ -114,7 +142,195 @@ func (service *UpdateService) UpdateStatus(ctx context.Context) (UpdateStatus, e
 		checkedAt := state.LastCheckAt
 		status.LastCheckAt = &checkedAt
 	}
+	records, err := service.repository.ListHistory(ctx, updateHistoryLimit)
+	if err != nil {
+		return UpdateStatus{}, fmt.Errorf("read update history: %w", err)
+	}
+	status.History = make([]UpdateHistoryView, 0, len(records))
+	for _, record := range records {
+		status.History = append(status.History, UpdateHistoryView{
+			ID:          record.ID,
+			FromVersion: record.FromVersion,
+			ToVersion:   record.ToVersion,
+			State:       record.State,
+			Actor:       record.Actor,
+			OccurredAt:  record.OccurredAt,
+			Detail:      record.Detail,
+		})
+	}
 	return status, nil
+}
+
+// Recover records the outcome of a privileged apply or rollback that completed
+// while the daemon was stopped. It reads the bounded helper result file, records
+// the outcome in update_history and audit_log, updates update_state, and removes
+// the result file. It is idempotent across restarts: a result already recorded
+// is not recorded again. It never stores the manifest URL, staging path, or
+// artifact bytes.
+func (service *UpdateService) Recover(ctx context.Context) error {
+	if !service.configuration.Enabled || service.configuration.StagingDir == "" {
+		return nil
+	}
+	resultPath := filepath.Join(service.configuration.StagingDir, update.ResultFileName)
+	contents, err := readBoundedUpdateFile(resultPath, maxUpdateResultBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read update result: %w", err)
+	}
+	result, err := parseUpdateResult(contents)
+	if err != nil {
+		quarantineUpdateResult(resultPath)
+		return err
+	}
+	state, err := service.repository.GetState(ctx)
+	if err != nil {
+		return fmt.Errorf("read update state: %w", err)
+	}
+	now := service.now().UTC()
+	occurredAt := updateResultCompletedAt(result, now)
+	history := store.UpdateHistory{
+		ID:          updateResultID(result),
+		FromVersion: result.PreviousVersion,
+		ToVersion:   result.Version,
+		State:       result.State,
+		Actor:       updateResultActor,
+		OccurredAt:  occurredAt,
+		Detail:      result.Detail,
+	}
+	auditRecord := store.AuditRecord{
+		ID:         history.ID + "-audit",
+		OccurredAt: occurredAt,
+		Actor:      updateResultActor,
+		Operation:  updateResultOperation,
+		TargetType: "update",
+		TargetID:   result.Version,
+		Reason:     result.State,
+	}
+	next := state
+	next.CurrentVersion = currentVersionForResult(result)
+	next.State = result.State
+	next.StagedVersion = ""
+	next.StagedPath = ""
+	next.StagedSHA256 = ""
+	next.LastError = ""
+	if result.State == store.UpdateStateFailed {
+		next.LastError = result.Detail
+	}
+	next.UpdatedAt = now
+	if err := service.repository.RecordResult(ctx, history, auditRecord, next); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			// The result was already recorded on a previous start.
+			removeUpdateResult(resultPath)
+			return nil
+		}
+		return fmt.Errorf("record update result: %w", err)
+	}
+	removeUpdateResult(resultPath)
+	return nil
+}
+
+// parseUpdateResult decodes and validates the bounded helper result file.
+func parseUpdateResult(contents []byte) (update.ApplyResult, error) {
+	var result update.ApplyResult
+	if err := json.Unmarshal(contents, &result); err != nil {
+		return update.ApplyResult{}, fmt.Errorf("decode update result: %w", err)
+	}
+	if result.SchemaVersion != update.ApplyResultSchemaVersion {
+		return update.ApplyResult{}, errors.New("update result schema version is unsupported")
+	}
+	switch result.State {
+	case store.UpdateStateApplied, store.UpdateStateFailed, store.UpdateStateRolledBack:
+	default:
+		return update.ApplyResult{}, fmt.Errorf("update result state %q is unsupported", result.State)
+	}
+	if err := validateUpdateVersion(result.Version); err != nil {
+		return update.ApplyResult{}, fmt.Errorf("update result version: %w", err)
+	}
+	if result.PreviousVersion != "" {
+		if err := validateUpdateVersion(result.PreviousVersion); err != nil {
+			return update.ApplyResult{}, fmt.Errorf("update result previous version: %w", err)
+		}
+	}
+	if len(result.Detail) > maxUpdateResultDetail {
+		result.Detail = strings.ToValidUTF8(result.Detail[:maxUpdateResultDetail], "")
+	}
+	result.Detail = sanitizeUpdateDetail(result.Detail)
+	return result, nil
+}
+
+// sanitizeUpdateDetail removes absolute filesystem paths from a helper detail so
+// the durable history and status never expose a staging or install path.
+func sanitizeUpdateDetail(detail string) string {
+	if detail == "" {
+		return ""
+	}
+	fields := strings.Fields(detail)
+	for index, field := range fields {
+		if strings.HasPrefix(strings.Trim(field, `"'`), "/") {
+			fields[index] = "<path>"
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
+// validateUpdateVersion rejects an empty, oversized, or path-like version.
+func validateUpdateVersion(version string) error {
+	if version == "" || len(version) > 128 {
+		return errors.New("version is empty or exceeds the bound")
+	}
+	if strings.ContainsAny(version, "/\\") || strings.ContainsRune(version, 0) {
+		return errors.New("version contains an unsafe character")
+	}
+	return nil
+}
+
+// updateResultCompletedAt returns the parsed completion time, or the fallback.
+func updateResultCompletedAt(result update.ApplyResult, fallback time.Time) time.Time {
+	if result.CompletedAt == "" {
+		return fallback
+	}
+	parsed, err := time.Parse(time.RFC3339, result.CompletedAt)
+	if err != nil {
+		return fallback
+	}
+	return parsed.UTC()
+}
+
+// currentVersionForResult returns the version running after the result.
+func currentVersionForResult(result update.ApplyResult) string {
+	if result.State == store.UpdateStateApplied {
+		return result.Version
+	}
+	if result.PreviousVersion != "" {
+		return result.PreviousVersion
+	}
+	return result.Version
+}
+
+// updateResultID derives a stable identifier from the result content so a
+// restart cannot record the same result twice.
+func updateResultID(result update.ApplyResult) string {
+	canonical, err := json.Marshal(result)
+	if err != nil {
+		canonical = []byte(result.Operation + "|" + result.Version + "|" + result.State + "|" + result.CompletedAt)
+	}
+	sum := sha256.Sum256(canonical)
+	return "update-result-" + hex.EncodeToString(sum[:])
+}
+
+// removeUpdateResult removes the processed result file, ignoring a missing file.
+// A removal failure is safe: the next start re-reads the file and skips the
+// already-recorded result.
+func removeUpdateResult(path string) {
+	_ = os.Remove(path)
+}
+
+// quarantineUpdateResult renames an unreadable result file so it is not
+// re-parsed on every start. It preserves the file for operator inspection.
+func quarantineUpdateResult(path string) {
+	_ = os.Rename(path, path+".invalid")
 }
 
 // CheckUpdate runs the bounded manifest check, persists the result, and audits it.

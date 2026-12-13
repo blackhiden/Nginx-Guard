@@ -365,6 +365,8 @@ CREATE INDEX idx_update_history_time
 
 `update_state` is a single row (`id = 1`) that records the current and staged versions, the staged path and SHA-256, the lifecycle state, the last check time, and the last error. `update_history` is append-only and records each lifecycle transition with the actor and detail. The migration never stores the manifest URL, the raw artifact bytes, or credentials. Rollback is binary-only; the schema is forward-only.
 
+On daemon start, the daemon records the privileged helper's `result.json` outcome as one `update_history` row and one `update.result` audit record, and updates `update_state` with the current version and last result. The recording is atomic and idempotent: the history ID is a stable hash of the result content, so a restart cannot duplicate rows. The result file never contains the manifest URL, staging path, or artifact bytes.
+
 ### DDL notes
 
 - The partial unique index prevents two simultaneously pending / active entries for the same family and CIDR. If a block is re-applied after expiration, create a new history row.
