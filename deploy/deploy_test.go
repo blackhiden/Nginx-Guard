@@ -208,7 +208,7 @@ func TestUpdateHelperUnitsAreNarrowAndRootOwned(t *testing.T) {
 		"Group=root",
 		"ProtectSystem=strict",
 		"ExecStart=/usr/libexec/nginx-guard/nginx-guard-update --staging-dir /var/lib/nginx-guard/updates --marker /var/lib/nginx-guard/updates/authorization.json",
-		"ReadWritePaths=/usr/libexec/nginx-guard /usr/share/nginx-guard/web /var/lib/nginx-guard/updates",
+		"ReadWritePaths=/usr/libexec/nginx-guard /usr/share/nginx-guard/web /var/lib/nginx-guard/updates /var/backups/nginx-guard /etc/systemd/system",
 		"ReadOnlyPaths=/etc/nginx-guard",
 		"NoNewPrivileges=yes",
 		"RestrictAddressFamilies=AF_UNIX",

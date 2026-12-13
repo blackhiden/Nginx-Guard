@@ -24,6 +24,6 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/usr/libexec/nginx-guard /usr/share/nginx-guard/web /var/lib/nginx-guard/updates
+ReadWritePaths=/usr/libexec/nginx-guard /usr/share/nginx-guard/web /var/lib/nginx-guard/updates /var/backups/nginx-guard /etc/systemd/system
 ReadOnlyPaths=/etc/nginx-guard
 UMask=0077

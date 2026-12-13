@@ -50,10 +50,24 @@ func run(args []string, stdout, stderr io.Writer, publicKeyPath string) error {
 	if err != nil {
 		return err
 	}
+	applier, err := update.NewApplier(update.ApplyOptions{
+		BinDir:       update.DefaultBinDir,
+		AssetDir:     update.DefaultAssetDir,
+		UnitDir:      update.DefaultUnitDir,
+		DatabasePath: update.DefaultDatabasePath,
+		BackupDir:    update.DefaultBackupDir,
+		ResultPath:   filepath.Join(*stagingDir, update.ResultFileName),
+		Services:     update.ExecServiceManager{},
+		Readiness:    update.HTTPReadiness{URL: update.DefaultReadinessURL},
+	})
+	if err != nil {
+		return err
+	}
 	executor, err := update.NewExecutor(update.ExecutorOptions{
 		StagingDir: *stagingDir,
 		MarkerPath: *markerPath,
 		PublicKey:  publicKey,
+		Applier:    applier,
 	})
 	if err != nil {
 		return err
@@ -66,7 +80,7 @@ func run(args []string, stdout, stderr io.Writer, publicKeyPath string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "verified %s at %s\n", verified.Version, verified.Path)
+	fmt.Fprintf(stdout, "applied %s\n", verified.Version)
 	return nil
 }
 

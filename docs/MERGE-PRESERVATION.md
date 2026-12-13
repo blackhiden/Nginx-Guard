@@ -2,7 +2,7 @@
 
 **Purpose:** Preserve the nginx-guard self-update feature when this repository merges changes from `upstream`.
 **Feature domain:** `update`
-**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, and the privileged helper verification gate (UPD-030) are implemented; the apply and rollback procedures (UPD-031/UPD-034) and the daemon apply route (UPD-032) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
+**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), and the apply procedure (UPD-031) are implemented; the daemon apply route (UPD-032) and the admin rollback and retention (UPD-034) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 
 ## 1. Why this document exists
 
@@ -47,9 +47,9 @@ The feature is partially implemented. The paths below are the feature domain; up
 | `deploy/release/build.sh` | Generate and sign the manifest | Re-apply the manifest step |
 | `deploy/release/verify.sh` | Verify the manifest | Re-apply the verification step |
 | `.github/workflows/release.yml` | Publish the manifest and signature | Re-apply the publish step |
-| `deploy/systemd/nginx-guardd.service` | Versioned `ExecStart` (if adopted) | Re-apply the `ExecStart` change |
-| `deploy/systemd/nginx-guard-web.service` | Versioned `--assets` (if adopted) | Re-apply the `--assets` change |
-| `deploy/debian/install.sh` | Versioned layout and update units | Re-apply the installer changes |
+| `deploy/systemd/nginx-guardd.service` | Versioned `ExecStart` (`current/nginx-guardd`) | Re-apply the `ExecStart` change |
+| `deploy/systemd/nginx-guard-web.service` | Versioned `ExecStart` and `--assets .../current` | Re-apply the `ExecStart`/`--assets` change |
+| `deploy/debian/install.sh` | Versioned layout, `current` symlinks, and update units | Re-apply the installer changes |
 | `docs/ARCHITECTURE.md`, `docs/SPECIFICATION.md`, `docs/SCHEMA.md`, `docs/CODE_GRAPH.md`, `docs/OPERATIONS.md`, `docs/RELEASE.md`, `README.md`, `CHANGELOG.md` | Feature documentation | Re-apply the feature sections; keep upstream sections |
 
 ### 2.3 Dependency boundary

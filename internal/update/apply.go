@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -41,11 +44,564 @@ const (
 )
 
 var (
-	// ErrApplyNotImplemented reports that the apply procedure is owned by UPD-031.
+	// ErrApplyNotImplemented reports that no apply procedure is configured.
 	ErrApplyNotImplemented = errors.New("apply procedure is not implemented")
 	// ErrRollbackNotImplemented reports that the rollback procedure is owned by UPD-034.
 	ErrRollbackNotImplemented = errors.New("rollback procedure is not implemented")
 )
+
+const (
+	// DaemonUnit is the systemd unit that runs the privileged daemon.
+	DaemonUnit = "nginx-guardd.service"
+	// WebUnit is the systemd unit that runs the unprivileged WebUI.
+	WebUnit = "nginx-guard-web.service"
+	// ResultFileName is the bounded result file written after an apply attempt.
+	ResultFileName = "result.json"
+	// ApplyResultSchemaVersion is the supported apply result schema version.
+	ApplyResultSchemaVersion = 1
+	// ApplyStateApplied reports a successful apply.
+	ApplyStateApplied = "applied"
+	// ApplyStateFailed reports a failed apply that was restored.
+	ApplyStateFailed = "failed"
+	// currentLinkName is the atomic version pointer inside the install layout.
+	currentLinkName = "current"
+	// versionsDirName holds the versioned install directories.
+	versionsDirName = "versions"
+	// DefaultBinDir is the versioned binary install root.
+	DefaultBinDir = "/usr/libexec/nginx-guard"
+	// DefaultAssetDir is the versioned WebUI asset install root.
+	DefaultAssetDir = "/usr/share/nginx-guard/web"
+	// DefaultUnitDir is the systemd unit directory.
+	DefaultUnitDir = "/etc/systemd/system"
+	// DefaultDatabasePath is the daemon SQLite database.
+	DefaultDatabasePath = "/var/lib/nginx-guard/guard.db"
+	// DefaultBackupDir is the documented database backup directory.
+	DefaultBackupDir = "/var/backups/nginx-guard"
+	// DefaultReadinessURL is the loopback readiness endpoint.
+	DefaultReadinessURL = "http://127.0.0.1:9817/readyz"
+	// DefaultReadinessTimeout bounds the readiness gate.
+	DefaultReadinessTimeout = 60 * time.Second
+	// DefaultReadinessPollInterval is the readiness poll interval.
+	DefaultReadinessPollInterval = 500 * time.Millisecond
+)
+
+// ApplyResult is the bounded result file written after an apply attempt.
+//
+// It records only the operation, versions, state, and a short detail. It never
+// contains filesystem paths, artifact bytes, or credentials.
+type ApplyResult struct {
+	SchemaVersion   int    `json:"schema_version"`
+	Operation       string `json:"operation"`
+	Version         string `json:"version"`
+	PreviousVersion string `json:"previous_version,omitempty"`
+	State           string `json:"state"`
+	Detail          string `json:"detail,omitempty"`
+	CompletedAt     string `json:"completed_at"`
+}
+
+// ServiceManager runs the fixed service-management commands used by apply.
+//
+// Implementations must run fixed commands with fixed arguments and must never
+// accept operator-supplied command fragments.
+type ServiceManager interface {
+	Stop(ctx context.Context, unit string) error
+	Start(ctx context.Context, unit string) error
+	DaemonReload(ctx context.Context) error
+}
+
+// ReadinessChecker reports whether the daemon is ready to serve.
+type ReadinessChecker interface {
+	Ready(ctx context.Context) (bool, error)
+}
+
+// ApplyOptions configures the privileged apply procedure.
+type ApplyOptions struct {
+	// BinDir is the versioned binary install root.
+	BinDir string
+	// AssetDir is the versioned WebUI asset install root.
+	AssetDir string
+	// UnitDir is the systemd unit directory.
+	UnitDir string
+	// DatabasePath is the daemon SQLite database.
+	DatabasePath string
+	// BackupDir is the documented database backup directory.
+	BackupDir string
+	// ResultPath is the bounded result file written after an apply attempt.
+	ResultPath string
+	// Services runs the fixed service-management commands.
+	Services ServiceManager
+	// Readiness reports daemon readiness.
+	Readiness ReadinessChecker
+	// ReadinessTimeout bounds the readiness gate; zero uses the default.
+	ReadinessTimeout time.Duration
+	// PollInterval is the readiness poll interval; zero uses the default.
+	PollInterval time.Duration
+	// Now returns the current time; it defaults to time.Now.
+	Now func() time.Time
+}
+
+// Applier applies a verified staged bundle with backup, swap, restart, and
+// health gating. It never flushes firewall state and never opens SQLite.
+type Applier struct {
+	binDir           string
+	assetDir         string
+	unitDir          string
+	databasePath     string
+	backupDir        string
+	resultPath       string
+	services         ServiceManager
+	readiness        ReadinessChecker
+	readinessTimeout time.Duration
+	pollInterval     time.Duration
+	now              func() time.Time
+}
+
+// NewApplier validates the options and returns an Applier.
+func NewApplier(options ApplyOptions) (*Applier, error) {
+	if options.BinDir == "" || !filepath.IsAbs(options.BinDir) {
+		return nil, errors.New("binary install directory must be an absolute path")
+	}
+	if options.AssetDir == "" || !filepath.IsAbs(options.AssetDir) {
+		return nil, errors.New("asset install directory must be an absolute path")
+	}
+	if options.UnitDir == "" || !filepath.IsAbs(options.UnitDir) {
+		return nil, errors.New("systemd unit directory must be an absolute path")
+	}
+	if options.DatabasePath == "" || !filepath.IsAbs(options.DatabasePath) {
+		return nil, errors.New("database path must be an absolute path")
+	}
+	if options.BackupDir == "" || !filepath.IsAbs(options.BackupDir) {
+		return nil, errors.New("backup directory must be an absolute path")
+	}
+	if options.ResultPath == "" || !filepath.IsAbs(options.ResultPath) {
+		return nil, errors.New("result path must be an absolute path")
+	}
+	if options.Services == nil {
+		return nil, errors.New("apply procedure requires a service manager")
+	}
+	if options.Readiness == nil {
+		return nil, errors.New("apply procedure requires a readiness checker")
+	}
+	if options.ReadinessTimeout <= 0 {
+		options.ReadinessTimeout = DefaultReadinessTimeout
+	}
+	if options.PollInterval <= 0 {
+		options.PollInterval = DefaultReadinessPollInterval
+	}
+	if options.Now == nil {
+		options.Now = time.Now
+	}
+	return &Applier{
+		binDir:           filepath.Clean(options.BinDir),
+		assetDir:         filepath.Clean(options.AssetDir),
+		unitDir:          filepath.Clean(options.UnitDir),
+		databasePath:     filepath.Clean(options.DatabasePath),
+		backupDir:        filepath.Clean(options.BackupDir),
+		resultPath:       filepath.Clean(options.ResultPath),
+		services:         options.Services,
+		readiness:        options.Readiness,
+		readinessTimeout: options.ReadinessTimeout,
+		pollInterval:     options.PollInterval,
+		now:              options.Now,
+	}, nil
+}
+
+// Apply installs a verified staged bundle with backup, swap, restart, and
+// health gating. On any failure it restores the previous version and restarts
+// the services. It is idempotent: applying the already-current version is a
+// no-op success. It never flushes firewall state.
+func (applier *Applier) Apply(ctx context.Context, bundle VerifiedBundle) (ApplyResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ApplyResult{}, err
+	}
+	if bundle.Version == "" || bundle.Path == "" {
+		return ApplyResult{}, errors.New("verified bundle is incomplete")
+	}
+	previous, err := applier.currentVersion()
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if previous == bundle.Version {
+		result := applier.result(OperationApply, bundle.Version, previous, ApplyStateApplied, "already current")
+		if err := applier.writeResult(result); err != nil {
+			return result, err
+		}
+		return result, nil
+	}
+
+	// Stop the WebUI first, then the daemon, so the database is quiescent
+	// before the documented backup procedure runs.
+	if err := applier.services.Stop(ctx, WebUnit); err != nil {
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("stop WebUI: %w", err))
+	}
+	if err := applier.services.Stop(ctx, DaemonUnit); err != nil {
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("stop daemon: %w", err))
+	}
+
+	backup, err := applier.backup(previous)
+	if err != nil {
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("back up current state: %w", err))
+	}
+	if err := applier.install(bundle); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("install bundle: %w", err))
+	}
+	if err := applier.flip(bundle.Version); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("swap version: %w", err))
+	}
+	if err := applier.installUnits(bundle); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("install units: %w", err))
+	}
+	if err := applier.services.DaemonReload(ctx); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("reload systemd: %w", err))
+	}
+	if err := applier.services.Start(ctx, DaemonUnit); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("start daemon: %w", err))
+	}
+	if err := applier.waitReady(ctx); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("readiness gate: %w", err))
+	}
+	if err := applier.services.Start(ctx, WebUnit); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("start WebUI: %w", err))
+	}
+
+	result := applier.result(OperationApply, bundle.Version, previous, ApplyStateApplied, "")
+	if err := applier.writeResult(result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// fail restores the previous version, restarts the services, and writes a
+// failed result. It returns the result together with the original error.
+func (applier *Applier) fail(ctx context.Context, version, previous string, cause error) (ApplyResult, error) {
+	applier.restoreServices(ctx)
+	result := applier.result(OperationApply, version, previous, ApplyStateFailed, cause.Error())
+	if err := applier.writeResult(result); err != nil {
+		return result, errors.Join(cause, err)
+	}
+	return result, cause
+}
+
+// restoreServices restarts the daemon and then the WebUI after a restore.
+// It stops first so a daemon already running the failed version is replaced
+// with the restored version.
+func (applier *Applier) restoreServices(ctx context.Context) {
+	_ = applier.services.Stop(ctx, WebUnit)
+	_ = applier.services.Stop(ctx, DaemonUnit)
+	_ = applier.services.Start(ctx, DaemonUnit)
+	_ = applier.services.Start(ctx, WebUnit)
+}
+
+// waitReady polls the readiness endpoint until it reports ready or the bounded
+// timeout expires.
+func (applier *Applier) waitReady(ctx context.Context) error {
+	deadline := applier.now().Add(applier.readinessTimeout)
+	for {
+		ready, err := applier.readiness.Ready(ctx)
+		if err == nil && ready {
+			return nil
+		}
+		if applier.now().After(deadline) {
+			if err != nil {
+				return fmt.Errorf("daemon did not become ready: %w", err)
+			}
+			return errors.New("daemon did not become ready before the timeout")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(applier.pollInterval):
+		}
+	}
+}
+
+// result builds a bounded apply result.
+func (applier *Applier) result(operation, version, previous, state, detail string) ApplyResult {
+	return ApplyResult{
+		SchemaVersion:   ApplyResultSchemaVersion,
+		Operation:       operation,
+		Version:         version,
+		PreviousVersion: previous,
+		State:           state,
+		Detail:          detail,
+		CompletedAt:     applier.now().UTC().Format(time.RFC3339),
+	}
+}
+
+// writeResult writes the bounded result file atomically.
+func (applier *Applier) writeResult(result ApplyResult) error {
+	contents, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode apply result: %w", err)
+	}
+	contents = append(contents, '\n')
+	if err := os.MkdirAll(filepath.Dir(applier.resultPath), 0o750); err != nil {
+		return fmt.Errorf("create result directory: %w", err)
+	}
+	temp := applier.resultPath + ".tmp"
+	if err := os.WriteFile(temp, contents, 0o600); err != nil {
+		return fmt.Errorf("write apply result: %w", err)
+	}
+	if err := os.Rename(temp, applier.resultPath); err != nil {
+		os.Remove(temp)
+		return fmt.Errorf("commit apply result: %w", err)
+	}
+	return nil
+}
+
+// currentVersion returns the version the current symlink points at, or an
+// empty string when the install layout is not versioned yet.
+func (applier *Applier) currentVersion() (string, error) {
+	linkPath := filepath.Join(applier.binDir, currentLinkName)
+	target, err := os.Readlink(linkPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read current version link: %w", err)
+	}
+	version := filepath.Base(target)
+	if version == "" || version == "." || version == ".." || strings.ContainsAny(version, "/\\") {
+		return "", errors.New("current version link is not a safe version segment")
+	}
+	return version, nil
+}
+
+// backupState records what is needed to restore the previous install.
+type backupState struct {
+	dir             string
+	previousVersion string
+	versioned       bool
+}
+
+// backup copies the database and its sidecars, and snapshots a flat install
+// layout. The daemon must already be stopped so the database is consistent.
+func (applier *Applier) backup(previous string) (backupState, error) {
+	timestamp := applier.now().UTC().Format("20060102T150405Z")
+	dir := filepath.Join(applier.backupDir, timestamp)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return backupState{}, fmt.Errorf("create backup directory: %w", err)
+	}
+	state := backupState{dir: dir, previousVersion: previous, versioned: previous != ""}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		source := applier.databasePath + suffix
+		if _, err := os.Stat(source); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return backupState{}, fmt.Errorf("inspect database file: %w", err)
+		}
+		if err := copyFile(source, filepath.Join(dir, filepath.Base(source)), 0o600); err != nil {
+			return backupState{}, fmt.Errorf("back up database: %w", err)
+		}
+	}
+	if !state.versioned {
+		if err := copyTree(applier.binDir, filepath.Join(dir, "bin"), 0o755); err != nil {
+			return backupState{}, fmt.Errorf("back up binaries: %w", err)
+		}
+		if err := copyTree(applier.assetDir, filepath.Join(dir, "web"), 0o644); err != nil {
+			return backupState{}, fmt.Errorf("back up assets: %w", err)
+		}
+	}
+	return state, nil
+}
+
+// restore returns the install layout to the previous version.
+func (applier *Applier) restore(backup backupState) {
+	if backup.versioned {
+		_ = applier.flip(backup.previousVersion)
+		return
+	}
+	_ = os.Remove(filepath.Join(applier.binDir, currentLinkName))
+	_ = os.Remove(filepath.Join(applier.assetDir, currentLinkName))
+	_ = copyTree(filepath.Join(backup.dir, "bin"), applier.binDir, 0o755)
+	_ = copyTree(filepath.Join(backup.dir, "web"), applier.assetDir, 0o644)
+}
+
+// install copies the verified bundle into the versioned install layout.
+func (applier *Applier) install(bundle VerifiedBundle) error {
+	binVersionDir := filepath.Join(applier.binDir, versionsDirName, bundle.Version)
+	assetVersionDir := filepath.Join(applier.assetDir, versionsDirName, bundle.Version)
+	if err := os.MkdirAll(binVersionDir, 0o755); err != nil {
+		return fmt.Errorf("create binary version directory: %w", err)
+	}
+	if err := os.MkdirAll(assetVersionDir, 0o755); err != nil {
+		return fmt.Errorf("create asset version directory: %w", err)
+	}
+	if err := copyTree(filepath.Join(bundle.Path, "bin"), binVersionDir, 0o755); err != nil {
+		return fmt.Errorf("install binaries: %w", err)
+	}
+	if err := copyTree(filepath.Join(bundle.Path, "web"), assetVersionDir, 0o644); err != nil {
+		return fmt.Errorf("install assets: %w", err)
+	}
+	return nil
+}
+
+// flip atomically points the current symlinks at the target version.
+func (applier *Applier) flip(version string) error {
+	if err := flipSymlink(filepath.Join(applier.binDir, currentLinkName), filepath.Join(versionsDirName, version)); err != nil {
+		return fmt.Errorf("swap binary version: %w", err)
+	}
+	if err := flipSymlink(filepath.Join(applier.assetDir, currentLinkName), filepath.Join(versionsDirName, version)); err != nil {
+		return fmt.Errorf("swap asset version: %w", err)
+	}
+	return nil
+}
+
+// installUnits copies the bundle's systemd units when they are present.
+func (applier *Applier) installUnits(bundle VerifiedBundle) error {
+	for _, name := range []string{DaemonUnit, WebUnit} {
+		source := filepath.Join(bundle.Path, name)
+		if _, err := os.Stat(source); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("inspect unit %s: %w", name, err)
+		}
+		if err := copyFile(source, filepath.Join(applier.unitDir, name), 0o644); err != nil {
+			return fmt.Errorf("install unit %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// copyTree copies a directory tree, refusing symlinks and preserving modes.
+func copyTree(src, dst string, mode os.FileMode) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%q is not a directory", src)
+	}
+	return filepath.WalkDir(src, func(current string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		relative, err := filepath.Rel(src, current)
+		if err != nil {
+			return err
+		}
+		if relative == "." {
+			return os.MkdirAll(dst, 0o755)
+		}
+		target := filepath.Join(dst, relative)
+		if entry.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to copy symlink %q", current)
+		}
+		return copyFile(current, target, mode)
+	})
+}
+
+// copyFile copies a regular file atomically with the requested mode.
+func copyFile(src, dst string, mode os.FileMode) error {
+	source, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	temp := dst + ".tmp"
+	target, err := os.OpenFile(temp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(target, source); err != nil {
+		target.Close()
+		os.Remove(temp)
+		return err
+	}
+	if err := target.Close(); err != nil {
+		os.Remove(temp)
+		return err
+	}
+	if err := os.Rename(temp, dst); err != nil {
+		os.Remove(temp)
+		return err
+	}
+	return nil
+}
+
+// flipSymlink atomically replaces linkPath with a symlink to target.
+func flipSymlink(linkPath, target string) error {
+	temp := linkPath + ".tmp"
+	if err := os.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Symlink(target, temp); err != nil {
+		return err
+	}
+	if err := os.Rename(temp, linkPath); err != nil {
+		os.Remove(temp)
+		return err
+	}
+	return nil
+}
+
+// ExecServiceManager runs systemctl with fixed arguments. It never invokes a
+// shell and never accepts operator-supplied command fragments.
+type ExecServiceManager struct{}
+
+// Stop stops a unit.
+func (ExecServiceManager) Stop(ctx context.Context, unit string) error {
+	return runSystemctl(ctx, "stop", unit)
+}
+
+// Start starts a unit.
+func (ExecServiceManager) Start(ctx context.Context, unit string) error {
+	return runSystemctl(ctx, "start", unit)
+}
+
+// DaemonReload reloads the systemd manager configuration.
+func (ExecServiceManager) DaemonReload(ctx context.Context) error {
+	return runSystemctl(ctx, "daemon-reload")
+}
+
+func runSystemctl(ctx context.Context, args ...string) error {
+	command := exec.CommandContext(ctx, "systemctl", args...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// HTTPReadiness polls a readiness endpoint over HTTP.
+type HTTPReadiness struct {
+	URL    string
+	Client *http.Client
+}
+
+// Ready reports whether the readiness endpoint returns HTTP 200.
+func (checker HTTPReadiness) Ready(ctx context.Context) (bool, error) {
+	client := checker.Client
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, checker.URL, nil)
+	if err != nil {
+		return false, err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return false, err
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	return response.StatusCode == http.StatusOK, nil
+}
 
 // AuthorizationMarker is the bounded daemon-written authorization document.
 //
@@ -157,6 +713,9 @@ type ExecutorOptions struct {
 	Now func() time.Time
 	// ReadFile reads a bounded file; it defaults to os.ReadFile.
 	ReadFile func(string) ([]byte, error)
+	// Applier runs the apply procedure after verification. When nil, Execute
+	// returns ErrApplyNotImplemented for an apply request.
+	Applier *Applier
 }
 
 // Executor re-verifies a daemon authorization marker and staged bundle.
@@ -176,6 +735,7 @@ type Executor struct {
 	clockSkew        time.Duration
 	now              func() time.Time
 	readFile         func(string) ([]byte, error)
+	applier          *Applier
 }
 
 // NewExecutor validates the options and returns an Executor.
@@ -224,6 +784,7 @@ func NewExecutor(options ExecutorOptions) (*Executor, error) {
 		clockSkew:        options.ClockSkew,
 		now:              options.Now,
 		readFile:         options.ReadFile,
+		applier:          options.Applier,
 	}, nil
 }
 
@@ -323,9 +884,8 @@ func (executor *Executor) Verify(ctx context.Context) (AuthorizationMarker, Veri
 }
 
 // Execute re-verifies the marker and bundle, then dispatches the requested
-// operation. The apply and rollback procedures are owned by UPD-031 and
-// UPD-034; until they land, Execute returns the verified bundle together with
-// ErrApplyNotImplemented or ErrRollbackNotImplemented.
+// operation. An apply request runs the configured Applier; without one it
+// returns ErrApplyNotImplemented. The rollback procedure remains UPD-034.
 func (executor *Executor) Execute(ctx context.Context) (VerifiedBundle, error) {
 	marker, verified, err := executor.Verify(ctx)
 	if err != nil {
@@ -333,7 +893,13 @@ func (executor *Executor) Execute(ctx context.Context) (VerifiedBundle, error) {
 	}
 	switch marker.Operation {
 	case OperationApply:
-		return verified, ErrApplyNotImplemented
+		if executor.applier == nil {
+			return verified, ErrApplyNotImplemented
+		}
+		if _, err := executor.applier.Apply(ctx, verified); err != nil {
+			return verified, err
+		}
+		return verified, nil
 	case OperationRollback:
 		return verified, ErrRollbackNotImplemented
 	default:
