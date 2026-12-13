@@ -589,6 +589,8 @@ Staging is atomic and bounded. The daemon streams the bundle archive to a tempor
 
 The daemon exposes the update lifecycle through the versioned control API. `GET /v1/update` returns the durable lifecycle state and is readable by any authenticated role. `POST /v1/update/check` runs the bounded manifest check, and `POST /v1/update/download` verifies and stages a bundle; both require the `admin` role through `PermissionManageUpdates`, record `update.check`/`update.download` audit entries and append-only `update_history` rows, and never return the manifest URL, staging path, or raw artifact bytes. The routes are part of the WebUI forwarding allowlist. The daemon reuses the `internal/update` `Checker`, `Stager`, `Manifest`, and `UpdateRepository` primitives and never applies an update.
 
+The CLI exposes the same lifecycle through `nginx-guard update status|check|download [--socket PATH] [--output text|json]`. `status` reads `GET /v1/update`; `check` calls `POST /v1/update/check`; `download` reads the release bundle from standard input and calls `POST /v1/update/download`. The commands print the current version, channel, availability, staged version, and last error, never print the manifest URL or staging path, and never apply or roll back an update.
+
 ### Authorization marker
 
 The daemon writes a bounded JSON authorization marker to `update.staging_dir/authorization.json` after an admin-confirmed apply or rollback request. The marker is the only input the root helper trusts:

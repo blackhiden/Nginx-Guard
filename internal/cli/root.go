@@ -66,6 +66,8 @@ func Run(ctx context.Context, arguments []string, stdout, stderr io.Writer) erro
 		return runAllows(ctx, arguments[1:], stdout)
 	case "user":
 		return runUsers(ctx, arguments[1:], stdout)
+	case "update":
+		return runUpdate(ctx, arguments[1:], stdout)
 	case "help", "--help", "-h":
 		printUsage(stdout)
 		return nil
@@ -421,6 +423,128 @@ func readPasswordStdin() (string, error) {
 		return "", errors.New("password input is invalid")
 	}
 	return password, nil
+}
+
+func runUpdate(ctx context.Context, arguments []string, stdout io.Writer) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: nginx-guard update status|check|download [--socket PATH] [--output text|json]")
+	}
+	switch arguments[0] {
+	case "status":
+		return printUpdateStatus(ctx, arguments[1:], stdout)
+	case "check":
+		return checkUpdate(ctx, arguments[1:], stdout)
+	case "download":
+		return downloadUpdate(ctx, arguments[1:], stdout)
+	default:
+		return errors.New("usage: nginx-guard update status|check|download [--socket PATH] [--output text|json]")
+	}
+}
+
+func printUpdateStatus(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("update status", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.UpdateStatus(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printUpdateStatusText(writer, response.Update)
+	})
+}
+
+func checkUpdate(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("update check", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.CheckUpdate(ctx)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printUpdateAvailabilityText(writer, response.Availability)
+	})
+}
+
+// downloadUpdate reads the release bundle from standard input and forwards it to
+// the daemon for verification and staging. It never applies an update.
+func downloadUpdate(ctx context.Context, arguments []string, stdout io.Writer) error {
+	return downloadUpdateFrom(ctx, arguments, stdout, os.Stdin)
+}
+
+func downloadUpdateFrom(ctx context.Context, arguments []string, stdout io.Writer, bundle io.Reader) error {
+	flags := flag.NewFlagSet("update download", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.DownloadUpdate(ctx, bundle)
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printUpdateDownloadText(writer, response.Download)
+	})
+}
+
+func printUpdateStatusText(writer io.Writer, status app.UpdateStatus) {
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(output, "ENABLED\t%t\n", status.Enabled)
+	fmt.Fprintf(output, "STATE\t%s\n", status.State)
+	fmt.Fprintf(output, "CURRENT VERSION\t%s\n", status.CurrentVersion)
+	fmt.Fprintf(output, "STAGED VERSION\t%s\n", status.StagedVersion)
+	fmt.Fprintf(output, "CHANNEL\t%s\n", status.Channel)
+	if status.LastCheckAt != nil {
+		fmt.Fprintf(output, "LAST CHECK\t%s\n", status.LastCheckAt.Format(time.RFC3339))
+	}
+	fmt.Fprintf(output, "LAST ERROR\t%s\n", status.LastError)
+	fmt.Fprintf(output, "UPDATED\t%s\n", status.UpdatedAt.Format(time.RFC3339))
+	output.Flush()
+}
+
+func printUpdateAvailabilityText(writer io.Writer, availability app.UpdateAvailability) {
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(output, "STATUS\t%s\n", availability.Status)
+	fmt.Fprintf(output, "REASON\t%s\n", availability.Reason)
+	fmt.Fprintf(output, "CURRENT VERSION\t%s\n", availability.CurrentVersion)
+	fmt.Fprintf(output, "MANIFEST VERSION\t%s\n", availability.ManifestVersion)
+	fmt.Fprintf(output, "CHANNEL\t%s\n", availability.Channel)
+	fmt.Fprintf(output, "PINNED VERSION\t%s\n", availability.PinnedVersion)
+	fmt.Fprintf(output, "CHECKED\t%s\n", availability.CheckedAt.Format(time.RFC3339))
+	fmt.Fprintf(output, "DETAIL\t%s\n", availability.Detail)
+	output.Flush()
+}
+
+func printUpdateDownloadText(writer io.Writer, download app.UpdateDownloadResult) {
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(output, "STATE\t%s\n", download.State)
+	fmt.Fprintf(output, "VERSION\t%s\n", download.Version)
+	fmt.Fprintf(output, "MANIFEST HASH\t%s\n", download.ManifestHash)
+	fmt.Fprintf(output, "STAGED\t%s\n", download.StagedAt.Format(time.RFC3339))
+	output.Flush()
 }
 
 func printFirewallStatus(ctx context.Context, arguments []string, stdout io.Writer) error {
@@ -1316,6 +1440,9 @@ func printUsage(writer io.Writer) {
   nginx-guard user list [--socket PATH] [--output text|json]
   nginx-guard user disable USER [--socket PATH]
   nginx-guard user password-reset USER --password-stdin [--socket PATH]
+  nginx-guard update status [--socket PATH] [--output text|json]
+  nginx-guard update check [--socket PATH] [--output text|json]
+  nginx-guard update download [--socket PATH] [--output text|json]  (reads the release bundle from standard input)
 `)+"\n")
 }
 

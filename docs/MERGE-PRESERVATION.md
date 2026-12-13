@@ -2,7 +2,7 @@
 
 **Purpose:** Preserve the nginx-guard self-update feature when this repository merges changes from `upstream`.
 **Feature domain:** `update`
-**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, and the privileged helper verification gate (UPD-030) are implemented; the apply and rollback procedures (UPD-031/UPD-034) and the daemon apply route (UPD-032) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
+**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the daemon update routes (UPD-023), the CLI update commands (UPD-024), and the privileged helper verification gate (UPD-030) are implemented; the apply and rollback procedures (UPD-031/UPD-034) and the daemon apply route (UPD-032) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 
 ## 1. Why this document exists
 

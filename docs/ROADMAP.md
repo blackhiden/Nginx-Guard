@@ -399,7 +399,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-024: Add CLI `update status|check|download` commands
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Let operators inspect and stage updates from the CLI.
 - **Files affected:** `internal/cli/root.go`, `internal/cli/root_test.go`.
 - **Implementation details:** Add `nginx-guard update status|check|download [--socket PATH] [--output text|json]`. Use the typed control client. Print version, channel, availability, staged version, and last error. Do not print the manifest URL or staging path.
@@ -408,6 +408,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** CLI tests with a fake control server.
 - **Verification:** `go test ./internal/cli/...`.
 - **Risks:** Output drift; keep the JSON contract stable.
+- **Completion note:** `runUpdate` dispatches `status`, `check`, and `download` to the existing `control.Client` `UpdateStatus`, `CheckUpdate`, and `DownloadUpdate` methods; no client or route logic is duplicated. `status` prints enabled/state/current version/staged version/channel/last check/last error/updated; `check` prints status/reason/current version/manifest version/channel/pinned version/checked/detail; `download` reads the release bundle from standard input and prints state/version/manifest hash/staged time. JSON output reuses the `control.UpdateStatusResponse`, `control.UpdateAvailabilityResponse`, and `control.UpdateDownloadResponse` envelopes. The commands never apply or roll back an update and never print the manifest URL or staging path. Tests start a fake Unix-socket control server and cover text output, stable JSON, bundle forwarding, the disabled-feature error, and rejection of an unknown subcommand (including `apply`).
 
 ### Phase U3: Privileged apply and rollback
 

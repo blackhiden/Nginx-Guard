@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -261,6 +266,199 @@ func TestLocalDoctorChecksUnreadableSourceAsDegraded(t *testing.T) {
 	if !hasDegradedCheck(checks) {
 		t.Fatal("unreadable configured source did not degrade diagnostics")
 	}
+}
+
+func TestUpdateStatusUsesLocalControlAPI(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{})
+	var stdout bytes.Buffer
+	if err := Run(context.Background(), []string{"update", "status", "--socket", socketPath}, &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("Run() returned %v", err)
+	}
+	output := stdout.String()
+	for _, want := range []string{"CURRENT VERSION", "v1.0.0", "STAGED VERSION", "v1.1.0", "CHANNEL", "stable", "LAST ERROR", "previous check failed"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("update status output = %q, want %q", output, want)
+		}
+	}
+	if strings.Contains(output, "/var/lib/nginx-guard") || strings.Contains(output, "https://") {
+		t.Fatalf("update status output leaked a path or URL: %q", output)
+	}
+}
+
+func TestUpdateCheckUsesLocalControlAPI(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{})
+	var stdout bytes.Buffer
+	if err := Run(context.Background(), []string{"update", "check", "--socket", socketPath}, &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("Run() returned %v", err)
+	}
+	output := stdout.String()
+	for _, want := range []string{"STATUS", "available", "REASON", "newer_release", "MANIFEST VERSION", "v1.1.0", "CHANNEL", "stable"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("update check output = %q, want %q", output, want)
+		}
+	}
+}
+
+func TestUpdateDownloadStagesBundleFromReader(t *testing.T) {
+	t.Parallel()
+	server := &fakeUpdateServer{}
+	socketPath := startFakeUpdateServer(t, server)
+	var stdout bytes.Buffer
+	if err := downloadUpdateFrom(context.Background(), []string{"--socket", socketPath}, &stdout, strings.NewReader("release-bundle")); err != nil {
+		t.Fatalf("downloadUpdateFrom() returned %v", err)
+	}
+	output := stdout.String()
+	for _, want := range []string{"STATE", "staged", "VERSION", "v1.1.0", "MANIFEST HASH", "abc123"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("update download output = %q, want %q", output, want)
+		}
+	}
+	if got := string(server.bundle()); got != "release-bundle" {
+		t.Fatalf("forwarded bundle = %q, want %q", got, "release-bundle")
+	}
+}
+
+func TestUpdateStatusJSONOutputIsStable(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{})
+	var stdout bytes.Buffer
+	if err := Run(context.Background(), []string{"update", "status", "--socket", socketPath, "--output", "json"}, &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("Run() returned %v", err)
+	}
+	var response control.UpdateStatusResponse
+	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
+		t.Fatalf("decode update status JSON: %v", err)
+	}
+	if response.Update.CurrentVersion != "v1.0.0" || response.Update.StagedVersion != "v1.1.0" || response.Update.Channel != "stable" || response.Update.LastError != "previous check failed" {
+		t.Fatalf("update status JSON = %#v", response.Update)
+	}
+}
+
+func TestUpdateCheckReportsDisabledFeature(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{disabled: true})
+	err := Run(context.Background(), []string{"update", "check", "--socket", socketPath}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "update_disabled") {
+		t.Fatalf("update check error = %v, want update_disabled", err)
+	}
+}
+
+func TestUpdateRejectsUnknownSubcommand(t *testing.T) {
+	t.Parallel()
+	err := Run(context.Background(), []string{"update", "apply"}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "usage: nginx-guard update status|check|download") {
+		t.Fatalf("update apply error = %v, want usage error", err)
+	}
+}
+
+type fakeUpdateServer struct {
+	disabled   bool
+	mu         sync.Mutex
+	lastBundle []byte
+}
+
+func (server *fakeUpdateServer) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/update", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			writeFakeControlError(writer, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		writeFakeControlJSON(writer, control.UpdateStatusResponse{Update: app.UpdateStatus{
+			Enabled:        !server.disabled,
+			State:          "staged",
+			CurrentVersion: "v1.0.0",
+			StagedVersion:  "v1.1.0",
+			Channel:        "stable",
+			LastError:      "previous check failed",
+			UpdatedAt:      time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+		}})
+	})
+	mux.HandleFunc("/v1/update/check", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeFakeControlError(writer, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		if server.disabled {
+			writeFakeControlError(writer, http.StatusConflict, "update_disabled")
+			return
+		}
+		writeFakeControlJSON(writer, control.UpdateAvailabilityResponse{Availability: app.UpdateAvailability{
+			Status:          "available",
+			Reason:          "newer_release",
+			CurrentVersion:  "v1.0.0",
+			ManifestVersion: "v1.1.0",
+			Channel:         "stable",
+			CheckedAt:       time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+		}})
+	})
+	mux.HandleFunc("/v1/update/download", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeFakeControlError(writer, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		if server.disabled {
+			writeFakeControlError(writer, http.StatusConflict, "update_disabled")
+			return
+		}
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			writeFakeControlError(writer, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		server.mu.Lock()
+		server.lastBundle = body
+		server.mu.Unlock()
+		writeFakeControlJSON(writer, control.UpdateDownloadResponse{Download: app.UpdateDownloadResult{
+			State:        "staged",
+			Version:      "v1.1.0",
+			ManifestHash: "abc123",
+			StagedAt:     time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+		}})
+	})
+	return mux
+}
+
+func (server *fakeUpdateServer) bundle() []byte {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	return append([]byte(nil), server.lastBundle...)
+}
+
+func startFakeUpdateServer(t *testing.T, server *fakeUpdateServer) string {
+	t.Helper()
+	socketPath := filepath.Join(t.TempDir(), "daemon.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen on fake control socket: %v", err)
+	}
+	httpServer := &http.Server{Handler: server.handler()}
+	done := make(chan error, 1)
+	go func() { done <- httpServer.Serve(listener) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown() returned %v", err)
+		}
+		if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve() returned %v", err)
+		}
+	})
+	return socketPath
+}
+
+func writeFakeControlJSON(writer http.ResponseWriter, value any) {
+	writer.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(writer).Encode(value)
+}
+
+func writeFakeControlError(writer http.ResponseWriter, status int, code string) {
+	writer.Header().Set("Content-Type", "application/json")
+	writer.WriteHeader(status)
+	_ = json.NewEncoder(writer).Encode(control.ErrorResponse{Code: code, Message: code})
 }
 
 const testConfiguration = `
