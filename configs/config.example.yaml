@@ -86,5 +86,5 @@ update:
   max_bundle_bytes: 268435456
   max_manifest_bytes: 1048576
   check_interval: 6h
-  public_key: ""
+  public_key: "hXGgD5b/Nuc4dD3ObJ86knzf4pIi2nqxsRlaU7klgxM="
   allow_prerelease: false
