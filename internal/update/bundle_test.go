@@ -192,3 +192,21 @@ func TestCheckDiskSpace(t *testing.T) {
 		t.Fatal("CheckDiskSpace() accepted an impossible requirement")
 	}
 }
+
+func TestValidateBundleArchiveRejectsInvalidGzip(t *testing.T) {
+	t.Parallel()
+
+	if err := ValidateBundleArchive(bytes.NewReader([]byte("not a gzip archive")), defaultLimits()); err == nil {
+		t.Fatal("ValidateBundleArchive() accepted a non-gzip archive")
+	}
+}
+
+func TestValidateBundleArchiveRejectsTotalSizeBound(t *testing.T) {
+	t.Parallel()
+
+	bundle := buildBundle(t, validBundleEntries())
+	limits := BundleLimits{MaxBundleBytes: 32, MaxFileBytes: 1 << 16}
+	if err := ValidateBundleArchive(bytes.NewReader(bundle), limits); err == nil {
+		t.Fatal("ValidateBundleArchive() accepted a bundle above the total size bound")
+	}
+}

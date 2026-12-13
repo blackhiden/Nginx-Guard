@@ -487,9 +487,13 @@ func assertRecorderErrorCode(t *testing.T, response *httptest.ResponseRecorder, 
 type updateStubService struct {
 	*mutationStubService
 	disabled bool
+	status   app.UpdateStatus
 }
 
 func (service updateStubService) UpdateStatus(context.Context) (app.UpdateStatus, error) {
+	if service.status.State != "" {
+		return service.status, nil
+	}
 	return app.UpdateStatus{Enabled: !service.disabled, State: "idle", CurrentVersion: "v1.0.0", Channel: "stable"}, nil
 }
 
@@ -746,6 +750,60 @@ func TestUpdateRollbackRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, rollback)
 	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+// TestUpdateStatusResponseExposesHistoryWithoutPaths verifies the transport
+// contract for the update status view: it carries the durable history and the
+// stable error code, and it never leaks a staging path or manifest URL.
+func TestUpdateStatusResponseExposesHistoryWithoutPaths(t *testing.T) {
+	t.Parallel()
+
+	service := updateStubService{
+		mutationStubService: &mutationStubService{},
+		status: app.UpdateStatus{
+			Enabled:        true,
+			State:          "failed",
+			CurrentVersion: "v1.0.0",
+			Channel:        "stable",
+			LastError:      "readiness gate failed",
+			LastErrorCode:  "readiness_failed",
+			History: []app.UpdateHistoryView{
+				{
+					ID:          "history-1",
+					FromVersion: "v1.0.0",
+					ToVersion:   "v1.1.0",
+					State:       "failed",
+					Actor:       "update-helper",
+					OccurredAt:  time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+					Detail:      "readiness gate failed",
+				},
+			},
+		},
+	}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	request := httptest.NewRequest(http.MethodGet, updatePath, nil).WithContext(browserContext)
+	request.Header.Set(SessionHeader, "viewer")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("update status = %d, body=%s", response.Code, response.Body.String())
+	}
+	var payload UpdateStatusResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode update status: %v", err)
+	}
+	if payload.Update.LastErrorCode != "readiness_failed" {
+		t.Fatalf("last_error_code = %q, want readiness_failed", payload.Update.LastErrorCode)
+	}
+	if len(payload.Update.History) != 1 || payload.Update.History[0].State != "failed" {
+		t.Fatalf("history = %#v, want one failed record", payload.Update.History)
+	}
+	body := response.Body.String()
+	if strings.Contains(body, "/var/lib/nginx-guard") || strings.Contains(body, "https://") {
+		t.Fatalf("update status leaked a path or URL: %s", body)
+	}
 }
 
 func timePointer(value time.Time) *time.Time { return &value }

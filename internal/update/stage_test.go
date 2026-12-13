@@ -254,3 +254,49 @@ func TestNewStagerValidatesOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestStagerHonorsContextCancellation(t *testing.T) {
+	t.Parallel()
+
+	entries := validBundleEntries()
+	manifest := manifestForEntries(entries)
+	bundle := buildBundle(t, entries)
+	stagingDir := t.TempDir()
+	stager := newTestStager(t, stagingDir, StagerOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := stager.Stage(ctx, manifest, bytes.NewReader(bundle)); err == nil {
+		t.Fatal("Stage() accepted a cancelled context")
+	}
+	assertNoPartialStaging(t, stagingDir)
+}
+
+func TestStagerRestagesSameVersionAtomically(t *testing.T) {
+	t.Parallel()
+
+	entries := validBundleEntries()
+	manifest := manifestForEntries(entries)
+	bundle := buildBundle(t, entries)
+	stagingDir := t.TempDir()
+	stager := newTestStager(t, stagingDir, StagerOptions{})
+
+	first, err := stager.Stage(context.Background(), manifest, bytes.NewReader(bundle))
+	if err != nil {
+		t.Fatalf("first Stage() returned an error: %v", err)
+	}
+	second, err := stager.Stage(context.Background(), manifest, bytes.NewReader(bundle))
+	if err != nil {
+		t.Fatalf("second Stage() returned an error: %v", err)
+	}
+	if first.Path != second.Path {
+		t.Fatalf("re-staged path = %q, want %q", second.Path, first.Path)
+	}
+	if _, err := os.Stat(second.Path + ".old"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("re-staging left a backup directory behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(second.Path, StagedMarkerName)); err != nil {
+		t.Fatalf("re-staged bundle is missing the staged marker: %v", err)
+	}
+	assertNoTempFiles(t, stagingDir)
+}

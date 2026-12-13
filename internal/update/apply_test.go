@@ -373,9 +373,11 @@ func TestParseAuthorizationMarkerRejectsTrailingContent(t *testing.T) {
 
 // fakeServiceManager records fixed service commands for apply tests.
 type fakeServiceManager struct {
-	mu        sync.Mutex
-	calls     []string
-	failStart map[string]error
+	mu         sync.Mutex
+	calls      []string
+	failStart  map[string]error
+	failStop   map[string]error
+	failReload error
 }
 
 func (manager *fakeServiceManager) record(call string) {
@@ -386,6 +388,9 @@ func (manager *fakeServiceManager) record(call string) {
 
 func (manager *fakeServiceManager) Stop(_ context.Context, unit string) error {
 	manager.record("stop " + unit)
+	if manager.failStop != nil {
+		return manager.failStop[unit]
+	}
 	return nil
 }
 
@@ -399,7 +404,7 @@ func (manager *fakeServiceManager) Start(_ context.Context, unit string) error {
 
 func (manager *fakeServiceManager) DaemonReload(_ context.Context) error {
 	manager.record("daemon-reload")
-	return nil
+	return manager.failReload
 }
 
 func (manager *fakeServiceManager) snapshot() []string {
@@ -956,5 +961,306 @@ func TestNewApplierValidatesOptions(t *testing.T) {
 		if _, err := NewApplier(options); err == nil {
 			t.Errorf("%s: NewApplier() accepted invalid options", name)
 		}
+	}
+}
+
+// TestApplierAbortsBeforeSwapWhenBackupFails covers the migration preflight
+// safety: the database backup runs before the version swap, so a backup
+// failure must leave the previous version installed and the services running.
+func TestApplierAbortsBeforeSwapWhenBackupFails(t *testing.T) {
+	t.Parallel()
+
+	bundle := verifiedBundleFor(t)
+	layout := newApplyLayout(t, "v1.0.0")
+	// Make the backup root a regular file so the backup directory cannot be created.
+	if err := os.WriteFile(layout.backupDir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	result, err := applier.Apply(context.Background(), bundle)
+	if err == nil {
+		t.Fatal("Apply() accepted a failed database backup")
+	}
+	if result.State != ApplyStateFailed {
+		t.Fatalf("result state = %q, want %q", result.State, ApplyStateFailed)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.0.0" {
+		t.Fatalf("binary current after failed backup = %q, want v1.0.0", got)
+	}
+	if got := currentTarget(t, layout.assetDir); got != "v1.0.0" {
+		t.Fatalf("asset current after failed backup = %q, want v1.0.0", got)
+	}
+	// The failed apply must restart the services it stopped.
+	calls := services.snapshot()
+	if len(calls) == 0 || calls[len(calls)-1] != "start "+WebUnit {
+		t.Fatalf("services were not restarted after a failed backup: %v", calls)
+	}
+}
+
+// TestApplierRestoresOnInstallFailure verifies that a bundle that cannot be
+// installed restores the previous version instead of leaving a partial swap.
+func TestApplierRestoresOnInstallFailure(t *testing.T) {
+	t.Parallel()
+
+	layout := newApplyLayout(t, "v1.0.0")
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	// A staged path without a bin/ directory fails during install.
+	brokenPath := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(brokenPath, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundle := VerifiedBundle{Version: "v1.2.3", Path: brokenPath}
+
+	result, err := applier.Apply(context.Background(), bundle)
+	if err == nil {
+		t.Fatal("Apply() accepted a bundle without binaries")
+	}
+	if result.State != ApplyStateFailed {
+		t.Fatalf("result state = %q, want %q", result.State, ApplyStateFailed)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.0.0" {
+		t.Fatalf("binary current after failed install = %q, want v1.0.0", got)
+	}
+}
+
+// TestApplierRestoresOnDaemonReloadFailure verifies that a systemd reload
+// failure restores the previous version.
+func TestApplierRestoresOnDaemonReloadFailure(t *testing.T) {
+	t.Parallel()
+
+	bundle := verifiedBundleFor(t)
+	layout := newApplyLayout(t, "v1.0.0")
+	services := &fakeServiceManager{failReload: errors.New("daemon-reload failed")}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	result, err := applier.Apply(context.Background(), bundle)
+	if err == nil {
+		t.Fatal("Apply() accepted a failed systemd reload")
+	}
+	if result.State != ApplyStateFailed {
+		t.Fatalf("result state = %q, want %q", result.State, ApplyStateFailed)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.0.0" {
+		t.Fatalf("binary current after failed reload = %q, want v1.0.0", got)
+	}
+}
+
+// TestApplierRestoresOnDaemonStartFailure verifies that a daemon start failure
+// restores the previous version.
+func TestApplierRestoresOnDaemonStartFailure(t *testing.T) {
+	t.Parallel()
+
+	bundle := verifiedBundleFor(t)
+	layout := newApplyLayout(t, "v1.0.0")
+	services := &fakeServiceManager{failStart: map[string]error{DaemonUnit: errors.New("start failed")}}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	result, err := applier.Apply(context.Background(), bundle)
+	if err == nil {
+		t.Fatal("Apply() accepted a failed daemon start")
+	}
+	if result.State != ApplyStateFailed {
+		t.Fatalf("result state = %q, want %q", result.State, ApplyStateFailed)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.0.0" {
+		t.Fatalf("binary current after failed daemon start = %q, want v1.0.0", got)
+	}
+}
+
+// TestApplierRestoresOnWebStartFailure verifies that a WebUI start failure
+// restores the previous version.
+func TestApplierRestoresOnWebStartFailure(t *testing.T) {
+	t.Parallel()
+
+	bundle := verifiedBundleFor(t)
+	layout := newApplyLayout(t, "v1.0.0")
+	services := &fakeServiceManager{failStart: map[string]error{WebUnit: errors.New("start failed")}}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	result, err := applier.Apply(context.Background(), bundle)
+	if err == nil {
+		t.Fatal("Apply() accepted a failed WebUI start")
+	}
+	if result.State != ApplyStateFailed {
+		t.Fatalf("result state = %q, want %q", result.State, ApplyStateFailed)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.0.0" {
+		t.Fatalf("binary current after failed WebUI start = %q, want v1.0.0", got)
+	}
+}
+
+// TestApplierAppliesFlatLayout verifies that a non-versioned install layout is
+// snapshotted and upgraded to the versioned layout.
+func TestApplierAppliesFlatLayout(t *testing.T) {
+	t.Parallel()
+
+	bundle := verifiedBundleFor(t)
+	layout := newApplyLayout(t, "")
+	// Populate the flat layout with the current binaries and assets.
+	for _, name := range []string{"nginx-guard", "nginx-guardd", "nginx-guard-web"} {
+		if err := os.WriteFile(filepath.Join(layout.binDir, name), []byte("flat "+name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(layout.assetDir, "index.html"), []byte("flat index"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	result, err := applier.Apply(context.Background(), bundle)
+	if err != nil {
+		t.Fatalf("Apply() returned an error: %v", err)
+	}
+	if result.State != ApplyStateApplied {
+		t.Fatalf("result state = %q, want %q", result.State, ApplyStateApplied)
+	}
+	if result.PreviousVersion != "" {
+		t.Fatalf("result previous version = %q, want empty", result.PreviousVersion)
+	}
+	if got := currentTarget(t, layout.binDir); got != bundle.Version {
+		t.Fatalf("binary current = %q, want %q", got, bundle.Version)
+	}
+	// The flat layout must be snapshotted before the upgrade.
+	entries, err := os.ReadDir(layout.backupDir)
+	if err != nil {
+		t.Fatalf("read backup directory: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("backup entries = %d, want 1", len(entries))
+	}
+	backupBin := filepath.Join(layout.backupDir, entries[0].Name(), "bin", "nginx-guardd")
+	if _, err := os.Stat(backupBin); err != nil {
+		t.Fatalf("flat binary backup missing: %v", err)
+	}
+}
+
+// TestApplierBackupIncludesDatabaseSidecars verifies that the SQLite WAL and
+// shared-memory sidecars are backed up with the database.
+func TestApplierBackupIncludesDatabaseSidecars(t *testing.T) {
+	t.Parallel()
+
+	bundle := verifiedBundleFor(t)
+	layout := newApplyLayout(t, "v1.0.0")
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.WriteFile(layout.database+suffix, []byte("sidecar"+suffix), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	if _, err := applier.Apply(context.Background(), bundle); err != nil {
+		t.Fatalf("Apply() returned an error: %v", err)
+	}
+	entries, err := os.ReadDir(layout.backupDir)
+	if err != nil {
+		t.Fatalf("read backup directory: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("backup entries = %d, want 1", len(entries))
+	}
+	backupDir := filepath.Join(layout.backupDir, entries[0].Name())
+	base := filepath.Base(layout.database)
+	for _, name := range []string{base, base + "-wal", base + "-shm"} {
+		if _, err := os.Stat(filepath.Join(backupDir, name)); err != nil {
+			t.Fatalf("backup missing %q: %v", name, err)
+		}
+	}
+}
+
+// TestExecutorRejectsDetachedSignatureMismatch verifies that a staged bundle
+// whose release.json.sig disagrees with release.json is refused.
+func TestExecutorRejectsDetachedSignatureMismatch(t *testing.T) {
+	t.Parallel()
+
+	publicKey, privateKey := testKeyPair(t)
+	stagingDir, stagedPath, manifest := stageSignedBundle(t, privateKey)
+	hash := manifestHashForTest(t, manifest)
+	now := time.Now()
+	markerPath := writeMarker(t, stagingDir, OperationApply, manifest.Version, hash, now)
+
+	sigPath := filepath.Join(stagedPath, "release.json.sig")
+	if err := os.WriteFile(sigPath, []byte("different-signature\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	executor := newTestExecutor(t, stagingDir, markerPath, publicKey, now)
+	if _, _, err := executor.Verify(context.Background()); err == nil {
+		t.Fatal("Verify() accepted a mismatched detached signature")
+	}
+}
+
+// TestExecutorRejectsSymlinkedStagedDirectory verifies that a staged version
+// directory that is a symlink is refused.
+func TestExecutorRejectsSymlinkedStagedDirectory(t *testing.T) {
+	t.Parallel()
+
+	publicKey, privateKey := testKeyPair(t)
+	stagingDir, stagedPath, manifest := stageSignedBundle(t, privateKey)
+	hash := manifestHashForTest(t, manifest)
+	now := time.Now()
+	markerPath := writeMarker(t, stagingDir, OperationApply, manifest.Version, hash, now)
+
+	realPath := stagedPath + ".real"
+	if err := os.Rename(stagedPath, realPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realPath, stagedPath); err != nil {
+		t.Fatal(err)
+	}
+
+	executor := newTestExecutor(t, stagingDir, markerPath, publicKey, now)
+	if _, _, err := executor.Verify(context.Background()); err == nil {
+		t.Fatal("Verify() accepted a symlinked staged directory")
+	}
+}
+
+// TestAuthorizationMarkerVerifyFreshness covers the marker freshness window.
+func TestAuthorizationMarkerVerifyFreshness(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	marker := func(issuedAt time.Time) AuthorizationMarker {
+		return AuthorizationMarker{IssuedAt: issuedAt.UTC().Format(time.RFC3339)}
+	}
+	cases := []struct {
+		name      string
+		marker    AuthorizationMarker
+		maxAge    time.Duration
+		clockSkew time.Duration
+		wantErr   bool
+	}{
+		{name: "fresh", marker: marker(now.Add(-time.Minute)), maxAge: 15 * time.Minute, clockSkew: time.Minute},
+		{name: "stale", marker: marker(now.Add(-time.Hour)), maxAge: 15 * time.Minute, clockSkew: time.Minute, wantErr: true},
+		{name: "future", marker: marker(now.Add(time.Hour)), maxAge: 15 * time.Minute, clockSkew: time.Minute, wantErr: true},
+		{name: "within skew", marker: marker(now.Add(30 * time.Second)), maxAge: 15 * time.Minute, clockSkew: time.Minute},
+		{name: "zero max age", marker: marker(now), maxAge: 0, clockSkew: time.Minute, wantErr: true},
+		{name: "negative skew", marker: marker(now), maxAge: 15 * time.Minute, clockSkew: -time.Second, wantErr: true},
+		{name: "bad timestamp", marker: AuthorizationMarker{IssuedAt: "yesterday"}, maxAge: 15 * time.Minute, clockSkew: time.Minute, wantErr: true},
+	}
+	for _, testCase := range cases {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			err := testCase.marker.VerifyFreshness(now, testCase.maxAge, testCase.clockSkew)
+			if testCase.wantErr && err == nil {
+				t.Fatalf("VerifyFreshness() accepted %s", testCase.name)
+			}
+			if !testCase.wantErr && err != nil {
+				t.Fatalf("VerifyFreshness() rejected %s: %v", testCase.name, err)
+			}
+		})
 	}
 }

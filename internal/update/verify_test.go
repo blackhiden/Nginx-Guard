@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -156,5 +158,21 @@ func TestVerifyBundleRejectsTamperedFile(t *testing.T) {
 	manifest.Artifacts = []Artifact{artifact}
 	if err := VerifyBundle(manifest, directory, 1<<20); err == nil {
 		t.Fatal("VerifyBundle() accepted a tampered file")
+	}
+}
+
+// errorReader fails every read so VerifyArtifact must surface the read error.
+type errorReader struct{}
+
+func (errorReader) Read([]byte) (int, error) {
+	return 0, errors.New("read failed")
+}
+
+func TestVerifyArtifactRejectsReadError(t *testing.T) {
+	t.Parallel()
+
+	artifact := Artifact{Name: "bin/nginx-guard", SHA256: strings.Repeat("a", 64), Size: 16}
+	if err := VerifyArtifact(errorReader{}, artifact, 1<<20); err == nil {
+		t.Fatal("VerifyArtifact() accepted a failing reader")
 	}
 }

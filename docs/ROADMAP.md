@@ -524,7 +524,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-050: Add unit, integration, and regression tests
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Cover the update domain end to end.
 - **Files affected:** `internal/update/*_test.go`, `internal/control/server_test.go`, `internal/cli/root_test.go`, `web/src/main.test.ts`, `deploy/deploy_test.go`.
 - **Implementation details:** Cover manifest parsing, signature tamper, checksum mismatch, path traversal, oversized bundles, disk-full, concurrent staging, apply/rollback, migration preflight, restart recovery, auth/CSRF/role checks, and CLI/WebUI contracts.
@@ -533,6 +533,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** As listed.
 - **Verification:** `go test ./...`, `go test -race ./...`, `pnpm --dir web test`.
 - **Risks:** Flaky filesystem tests; use temp directories and fakes.
+- **Completion note:** The update domain is covered end to end. Existing suites already covered manifest parsing, signature tamper, checksum mismatch, path traversal, oversized bundles, disk-full, concurrent staging, apply/rollback, restart recovery, auth/CSRF/role checks, and the CLI/WebUI contracts. UPD-050 adds the remaining security-critical gaps in `internal/update`: the migration-preflight backup safety (a failed database backup aborts before the version swap and restarts the services), apply restore on install/systemd-reload/daemon-start/WebUI-start failure, the flat (non-versioned) layout snapshot-and-upgrade path, database `-wal`/`-shm` sidecar backup, detached `release.json.sig` mismatch, symlinked staged-directory refusal, authorization-marker freshness (stale/future/skew/bad timestamp), stager context cancellation and atomic re-staging of the same version, invalid-gzip and total-size-bound bundle rejection, and artifact read-error handling. Verification: `go test ./...`, `go test -race ./...`, `go vet ./...`, `gofmt -l ./cmd ./internal ./deploy ./tests` (clean), `pnpm --dir web test` (19 tests), `pnpm --dir web lint`, and `pnpm --dir web build` all pass.
 
 #### UPD-051: Security review of the update path
 
