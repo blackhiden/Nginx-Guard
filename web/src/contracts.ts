@@ -271,3 +271,78 @@ export interface AllowsResponse {
 export interface AllowResponse {
   allow: AllowEntry;
 }
+
+export interface UpdateHistory {
+  id: string;
+  from_version: string;
+  to_version: string;
+  state: string;
+  actor: string;
+  occurred_at: string;
+  detail?: string;
+}
+
+export interface UpdateStatus {
+  enabled: boolean;
+  state: string;
+  current_version: string;
+  staged_version?: string;
+  channel: string;
+  last_check_at?: string;
+  last_error?: string;
+  last_error_code?: string;
+  updated_at: string;
+  history?: UpdateHistory[];
+}
+
+export interface UpdateAvailability {
+  status: string;
+  reason: string;
+  current_version: string;
+  manifest_version?: string;
+  channel: string;
+  pinned_version?: string;
+  checked_at: string;
+  detail?: string;
+}
+
+export interface UpdateStatusResponse {
+  update: UpdateStatus;
+}
+
+export interface UpdateAvailabilityResponse {
+  availability: UpdateAvailability;
+}
+
+export interface UpdateDownloadResult {
+  state: string;
+  version: string;
+  manifest_hash: string;
+  staged_at: string;
+}
+
+export interface UpdateDownloadResponse {
+  download: UpdateDownloadResult;
+}
+
+export interface UpdateApplyResult {
+  state: string;
+  version: string;
+  manifest_hash: string;
+  issued_at: string;
+}
+
+export interface UpdateApplyResponse {
+  apply: UpdateApplyResult;
+}
+
+export interface UpdateRollbackResult {
+  state: string;
+  version: string;
+  manifest_hash: string;
+  issued_at: string;
+}
+
+export interface UpdateRollbackResponse {
+  rollback: UpdateRollbackResult;
+}

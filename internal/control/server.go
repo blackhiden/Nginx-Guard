@@ -97,6 +97,23 @@ type browserService interface {
 	ValidateBrowserCSRF(context.Context, string, string) error
 }
 
+type updateStatusService interface {
+	UpdateStatus(context.Context) (app.UpdateStatus, error)
+}
+
+type updateMutationService interface {
+	CheckUpdate(context.Context, mitigation.Actor, string) (app.UpdateAvailability, error)
+	DownloadUpdate(context.Context, mitigation.Actor, string, io.Reader) (app.UpdateDownloadResult, error)
+}
+
+type updateApplyService interface {
+	ApplyUpdate(context.Context, mitigation.Actor, string, bool) (app.UpdateApplyResult, error)
+}
+
+type updateRollbackService interface {
+	RollbackUpdate(context.Context, mitigation.Actor, string, bool) (app.UpdateRollbackResult, error)
+}
+
 // PeerPolicy restricts privileged local control to explicit Unix peer UIDs.
 type PeerPolicy struct {
 	ControlUIDs []int
@@ -372,6 +389,7 @@ func newHandler(service ReadService, policies ...PeerPolicy) http.Handler {
 	if mutations, ok := service.(MutationService); ok {
 		registerMutationRoutes(mux, mutations, policy)
 	}
+	registerUpdateRoutes(mux, service, policy)
 	return mux
 }
 
@@ -792,6 +810,161 @@ func registerAuthRoutes(mux *http.ServeMux, service MutationService, policy Peer
 	})
 }
 
+func registerUpdateRoutes(mux *http.ServeMux, service ReadService, policy PeerPolicy) {
+	mux.HandleFunc(updatePath, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		statusService, ok := service.(updateStatusService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		if _, err := authorizeRead(request, mutation, policy); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		status, err := statusService.UpdateStatus(request.Context())
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateStatusResponse{Update: status})
+	})
+	mux.HandleFunc(updatePath+"/check", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		mutationService, ok := service.(updateMutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageUpdates)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		availability, err := mutationService.CheckUpdate(request.Context(), actor, requestID(request))
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateAvailabilityResponse{Availability: availability})
+	})
+	mux.HandleFunc(updatePath+"/download", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		mutationService, ok := service.(updateMutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageUpdates)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		result, err := mutationService.DownloadUpdate(request.Context(), actor, requestID(request), request.Body)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateDownloadResponse{Download: result})
+	})
+	mux.HandleFunc(updatePath+"/apply", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		applyService, ok := service.(updateApplyService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageUpdates)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		var body UpdateApplyRequest
+		if err := decodeJSON(request, &body); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		if !body.Confirm {
+			writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
+			return
+		}
+		result, err := applyService.ApplyUpdate(request.Context(), actor, requestID(request), body.Confirm)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateApplyResponse{Apply: result})
+	})
+	mux.HandleFunc(updatePath+"/rollback", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		rollbackService, ok := service.(updateRollbackService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageUpdates)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		var body UpdateRollbackRequest
+		if err := decodeJSON(request, &body); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		if !body.Confirm {
+			writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
+			return
+		}
+		result, err := rollbackService.RollbackUpdate(request.Context(), actor, requestID(request), body.Confirm)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateRollbackResponse{Rollback: result})
+	})
+}
+
 func parseBlockFilter(request *http.Request) (app.BlockFilter, error) {
 	filter := app.BlockFilter{Limit: 100}
 	if value := request.URL.Query().Get("limit"); value != "" {
@@ -978,6 +1151,14 @@ func writeOperationError(writer http.ResponseWriter, err error) {
 		writeError(writer, http.StatusConflict, "conflict", stableMessage("conflict"))
 	case errors.Is(err, store.ErrNotFound):
 		writeError(writer, http.StatusNotFound, "not_found", stableMessage("not_found"))
+	case errors.Is(err, app.ErrUpdateDisabled):
+		writeError(writer, http.StatusConflict, "update_disabled", stableMessage("update_disabled"))
+	case errors.Is(err, app.ErrUpdateConfirmationRequired):
+		writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
+	case errors.Is(err, app.ErrUpdateNotStaged):
+		writeError(writer, http.StatusConflict, "update_not_staged", stableMessage("update_not_staged"))
+	case errors.Is(err, app.ErrUpdateNotApplied):
+		writeError(writer, http.StatusConflict, "update_not_applied", stableMessage("update_not_applied"))
 	default:
 		writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
 	}
@@ -999,6 +1180,14 @@ func stableMessage(code string) string {
 		return "the requested state transition is not allowed"
 	case "not_found":
 		return "the requested record was not found"
+	case "update_disabled":
+		return "the update feature is not enabled"
+	case "confirmation_required":
+		return "explicit confirmation is required"
+	case "update_not_staged":
+		return "no verified update bundle is staged"
+	case "update_not_applied":
+		return "no applied update is available to roll back"
 	default:
 		return "the daemon cannot complete this request"
 	}

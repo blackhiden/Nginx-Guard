@@ -286,6 +286,36 @@ func (client *Client) ResetUserPassword(ctx context.Context, id string, request 
 	return client.request(ctx, http.MethodPost, usersPath+"/"+url.PathEscape(id)+"/password", request, nil)
 }
 
+// UpdateStatus retrieves the durable update lifecycle state.
+func (client *Client) UpdateStatus(ctx context.Context) (UpdateStatusResponse, error) {
+	var response UpdateStatusResponse
+	return response, client.get(ctx, updatePath, &response)
+}
+
+// CheckUpdate requests a bounded manifest check.
+func (client *Client) CheckUpdate(ctx context.Context) (UpdateAvailabilityResponse, error) {
+	var response UpdateAvailabilityResponse
+	return response, client.request(ctx, http.MethodPost, updatePath+"/check", struct{}{}, &response)
+}
+
+// DownloadUpdate forwards a bundle for verification and staging.
+func (client *Client) DownloadUpdate(ctx context.Context, bundle io.Reader) (UpdateDownloadResponse, error) {
+	var response UpdateDownloadResponse
+	return response, client.requestStream(ctx, http.MethodPost, updatePath+"/download", bundle, &response)
+}
+
+// ApplyUpdate requests an explicit administrator-confirmed apply of the staged bundle.
+func (client *Client) ApplyUpdate(ctx context.Context, request UpdateApplyRequest) (UpdateApplyResponse, error) {
+	var response UpdateApplyResponse
+	return response, client.request(ctx, http.MethodPost, updatePath+"/apply", request, &response)
+}
+
+// RollbackUpdate requests an explicit administrator-confirmed rollback of the installed version.
+func (client *Client) RollbackUpdate(ctx context.Context, request UpdateRollbackRequest) (UpdateRollbackResponse, error) {
+	var response UpdateRollbackResponse
+	return response, client.request(ctx, http.MethodPost, updatePath+"/rollback", request, &response)
+}
+
 // Forward calls a fixed, versioned daemon API contract on behalf of the unprivileged WebUI process.
 func (client *Client) Forward(ctx context.Context, forward ForwardRequest) (ForwardResponse, error) {
 	parsedPath, err := url.Parse(forward.Path)
@@ -331,6 +361,47 @@ func (client *Client) Forward(ctx context.Context, forward ForwardRequest) (Forw
 	return ForwardResponse{Status: response.StatusCode, Body: json.RawMessage(contents)}, nil
 }
 
+// ForwardStream calls a fixed, versioned daemon API contract with a streaming
+// binary body on behalf of the unprivileged WebUI process. It preserves the
+// same session, CSRF, and request-id headers as Forward.
+func (client *Client) ForwardStream(ctx context.Context, forward ForwardRequest, body io.Reader) (ForwardResponse, error) {
+	parsedPath, err := url.Parse(forward.Path)
+	if err != nil || !allowedForwardPath(parsedPath.Path) {
+		return ForwardResponse{}, fmt.Errorf("invalid forwarded control path")
+	}
+	requestURL := (&url.URL{Scheme: "http", Host: "unix", Path: parsedPath.Path, RawQuery: parsedPath.RawQuery}).String()
+	request, err := http.NewRequestWithContext(ctx, forward.Method, requestURL, body)
+	if err != nil {
+		return ForwardResponse{}, fmt.Errorf("create forwarded control request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/octet-stream")
+	if forward.Session != "" {
+		request.Header.Set(SessionHeader, forward.Session)
+	}
+	if forward.CSRF != "" {
+		request.Header.Set(CSRFHeader, forward.CSRF)
+	}
+	if forward.UserAgent != "" {
+		request.Header.Set("User-Agent", forward.UserAgent)
+	}
+	if forward.RequestID != "" {
+		request.Header.Set(RequestIDHeader, forward.RequestID)
+	}
+	response, err := client.httpClient.Do(request)
+	if err != nil {
+		return ForwardResponse{}, fmt.Errorf("forward control request: %w", err)
+	}
+	defer response.Body.Close()
+	contents, err := io.ReadAll(io.LimitReader(response.Body, 1<<20+1))
+	if err != nil {
+		return ForwardResponse{}, fmt.Errorf("read forwarded control response: %w", err)
+	}
+	if len(contents) > 1<<20 {
+		return ForwardResponse{}, fmt.Errorf("forwarded control response exceeds limit")
+	}
+	return ForwardResponse{Status: response.StatusCode, Body: json.RawMessage(contents)}, nil
+}
+
 func allowedForwardPath(path string) bool {
 	switch path {
 	case statusPath, sourcesPath, eventsPath, policyPath, decisionsPath, doctorPath,
@@ -339,6 +410,7 @@ func allowedForwardPath(path string) bool {
 		automaticPath, reconcilePath, automaticPath + "/rollback",
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
+		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback",
 		authPath + "/login", authPath + "/session", authPath + "/logout":
 		return true
 	default:
@@ -372,6 +444,40 @@ func (client *Client) request(ctx context.Context, method, path string, payload 
 	if payload != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	response, err := client.httpClient.Do(request)
+	if err != nil {
+		return fmt.Errorf("call control API: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		var apiError ErrorResponse
+		if err := json.NewDecoder(response.Body).Decode(&apiError); err == nil && apiError.Code != "" {
+			return fmt.Errorf("control API %s: %s", apiError.Code, apiError.Message)
+		}
+		return fmt.Errorf("control API returned %s", response.Status)
+	}
+	if destination == nil || response.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if err := json.NewDecoder(response.Body).Decode(destination); err != nil {
+		return fmt.Errorf("decode control API response: %w", err)
+	}
+	return nil
+}
+
+// requestStream sends a bounded binary body to a fixed control path.
+func (client *Client) requestStream(ctx context.Context, method, path string, body io.Reader, destination any) error {
+	parsedPath, err := url.Parse(path)
+	if err != nil {
+		return fmt.Errorf("parse control path: %w", err)
+	}
+	requestURL := (&url.URL{Scheme: "http", Host: "unix", Path: parsedPath.Path, RawQuery: parsedPath.RawQuery}).String()
+	request, err := http.NewRequestWithContext(ctx, method, requestURL, body)
+	if err != nil {
+		return fmt.Errorf("create control request: %w", err)
+	}
+	request.Header.Set(RequestIDHeader, uuid.NewString())
+	request.Header.Set("Content-Type", "application/octet-stream")
 	response, err := client.httpClient.Do(request)
 	if err != nil {
 		return fmt.Errorf("call control API: %w", err)

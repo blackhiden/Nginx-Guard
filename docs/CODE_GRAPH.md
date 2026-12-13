@@ -14,6 +14,8 @@ nginx-guard/
 ├── cmd/
 │   ├── nginx-guard/                 # Unix-socket CLI client
 │   ├── nginx-guardd/                # Daemon with durable observe/manual/enforce modes
+│   ├── nginx-guard-release/         # Release manifest signing/verification build tool
+│   ├── nginx-guard-update/          # Root-owned apply/rollback verification helper
 │   └── nginx-guard-web/             # Static-asset server; defaults to 0.0.0.0:8080
 ├── configs/config.example.yaml       # Safe observe-only example
 ├── internal/
@@ -37,6 +39,7 @@ nginx-guard/
 │   │   └── sqlite/                   # Driver, migrations, and SQLite adapters
 │   ├── auth/                         # Argon2id accounts, roles, sessions, CSRF validation
 │   ├── mitigation/                   # Manual and bounded automatic block validation/transitions/recovery
+│   ├── update/                       # Signed manifest, verification, checker, staging, and apply gate
 │   └── web/                          # Authenticated HTTP-to-daemon bridge and assets; configurable IP listener
 ├── web/                              # Vite TypeScript authenticated WebUI and typed HTTP API client
 ├── README.md
@@ -53,6 +56,8 @@ M4 adds domain repositories, `internal/auth`, and `internal/mitigation`. M5 adds
 
 M7 adds `internal/threatintel`, a daemon-owned in-memory local JSONL feed adapter. It validates canonical addresses, source provenance, and expiry under configured cardinality/record bounds, atomically replaces snapshots, and returns at most eight matches per decision. It has no storage, network, firewall, policy-score, or authorization dependency.
 
+M8 adds `internal/update`, the self-update domain. It parses and verifies the signed release manifest, validates the bundle layout, checks a configured HTTPS or local manifest source for a newer compatible release (UPD-020), and stages a verified bundle atomically (UPD-021). The checker injects an `*http.Client`, a clock, and the manifest source; it enforces HTTPS, a bounded response size, host-restricted redirects, and a request timeout, and returns a typed `Availability` result without mutating state or auto-applying. The `Stager` streams the bundle to a bounded temporary file, validates and extracts the archive, verifies every extracted file against the manifest artifacts, writes a `staged.json` marker, and atomically renames the directory into `staging_dir/versions/<version>`; it serializes concurrent staging and never applies an update. The package may import `internal/build` and `internal/config`; it must not import `internal/firewall`, `internal/policy`, `internal/detect`, `internal/cli`, or `internal/web`. UPD-030 adds `cmd/nginx-guard-update`, a root-owned helper that accepts only a staging directory and an authorization marker path. `internal/update.Executor` strictly parses the bounded marker, rejects stale or future-dated markers, binds the marker to the staged `staged.json` marker and canonical manifest hash, verifies the detached manifest signature with the pinned public key, re-verifies every artifact checksum, and validates the staged directory. The helper reads the pinned key from the fixed root-owned `/etc/nginx-guard/update-public-key`, never invokes a shell, and dispatches the verified apply or rollback procedure. UPD-031 adds `internal/update.Applier`, which stops the WebUI then the daemon, backs up the SQLite database and its sidecars into `/var/backups/nginx-guard/<timestamp>/`, installs the verified bundle into `versions/<version>`, atomically flips the `current` symlinks, installs changed units, runs `systemctl daemon-reload`, starts the daemon, polls `/readyz` with a bounded timeout, then starts the WebUI. A failed readiness check restores the previous version, restarts both services, and writes a bounded `result.json`; applying the already-current version is a no-op. The helper never opens SQLite and never touches nftables. UPD-032 adds the daemon apply authorization route and marker writer in `internal/app/update.go`: it re-verifies the staged bundle, writes the bounded `authorization.json` marker atomically, records `update.apply` audit and history, and never executes the apply procedure. UPD-033 adds `UpdateService.Recover`, which reads the helper's bounded `result.json` on daemon start and records the outcome atomically in `update_history`, `audit_log`, and `update_state` through `UpdateRepository.RecordResult`. UPD-034 adds the admin rollback route and marker writer, which re-verifies the applied bundle, writes a bounded `operation: rollback` marker, records `update.rollback` audit and history, and never executes the rollback procedure; `Applier.Rollback` restores the immediately previous versioned install with a readiness gate, and `Applier.pruneVersions` retains the current and one previous version. UPD-041 adds the WebUI `update` route and API client; the WebUI streams a selected bundle to `POST /v1/update/download` through `control.Client.ForwardStream` without buffering it, and the daemon remains authoritative for authorization, CSRF, and confirmation. `deploy/update/` holds the `.path`/`.service` units.
+
 ### Planned layout
 
 ```text
@@ -63,6 +68,8 @@ nginx-guard/
 │   │   └── main.go                 # CLI entry point
 │   ├── nginx-guardd/
 │   │   └── main.go                 # Privileged daemon entry point
+│   ├── nginx-guard-release/
+│   │   └── main.go                 # Release manifest signing/verification build tool
 │   └── nginx-guard-web/
 │       └── main.go                 # Unprivileged WebUI / HTTP entry point
 ├── internal/
@@ -168,6 +175,7 @@ nginx-guard/
 │   ├── prometheus/                    # Local scrape example
 │   ├── release/                       # Reproducible build and artifact checks
 │   ├── systemd/                       # Daemon/WebUI identity and sandbox units
+│   ├── update/                        # Root-owned update helper .path/.service units
 │   └── debian/                        # Debian release-bundle systemd installer
 ├── docs/
 │   ├── PRD.md
@@ -176,14 +184,19 @@ nginx-guard/
 │   ├── ROADMAP.md
 │   ├── SCHEMA.md
 │   ├── SPECIFICATION.md
-│   └── DESIGN.md
+│   ├── DESIGN.md
+│   ├── OPERATIONS.md
+│   ├── RELEASE.md
+│   ├── MERGE-PRESERVATION.md
+│   └── VALIDATION.md
 ├── testdata/
 │   ├── nginx-access-valid.jsonl
 │   ├── nginx-access-invalid.jsonl
 │   └── policy-replay/
 ├── tests/
 │   ├── integration/
-│   └── networkns/
+│   ├── networkns/
+│   └── update/
 ├── go.mod
 ├── go.sum
 ├── Makefile
@@ -371,7 +384,7 @@ Use repository methods with context and transactions. Keep write operations seri
 
 ### `control` and `cli`
 
-The control API is the only privileged control surface. It validates `SO_PEERCRED` against distinct direct-control and WebUI UID allowlists, validates browser sessions/CSRF/roles for WebUI forwarding, and authorizes each operation. The CLI is a thin Unix-socket presentation layer.
+The control API is the only privileged control surface. It validates `SO_PEERCRED` against distinct direct-control and WebUI UID allowlists, validates browser sessions/CSRF/roles for WebUI forwarding, and authorizes each operation. The CLI is a thin Unix-socket presentation layer. The M8 update routes (`GET /v1/update`, `POST /v1/update/check`, `POST /v1/update/download`, `POST /v1/update/apply`, `POST /v1/update/rollback`) delegate to `internal/app.UpdateService`, which reuses the `internal/update` `Checker`, `Stager`, `Manifest`, and `UpdateRepository` primitives; status is readable by any authenticated role and check/download/apply/rollback require `admin` through `PermissionManageUpdates`. Apply and rollback additionally require an explicit `confirm: true` body, re-verify the staged bundle, write the bounded authorization marker, and record `update.apply`/`update.rollback` audit and history without executing the procedure.
 
 ## 7. Configuration and data flow
 

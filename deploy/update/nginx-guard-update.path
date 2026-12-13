@@ -1,0 +1,9 @@
+[Unit]
+Description=nginx-guard update authorization marker watcher
+
+[Path]
+PathExists=/var/lib/nginx-guard/updates/authorization.json
+Unit=nginx-guard-update.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,6 @@
 # nginx-guard production runbook
 
-This runbook describes a supported Linux deployment shape for the current M6 hardening slice and the selected M7 informational threat-intelligence slice. It does not authorize automatic enforcement on a host. Use the separate target-host validation record for topology, Nginx, kernel, and firewall approval.
+This runbook describes a supported Linux deployment shape for the current M6 hardening slice, the selected M7 informational threat-intelligence slice, and the opt-in M8 self-update lifecycle. It does not authorize automatic enforcement on a host. Use the separate target-host validation record for topology, Nginx, kernel, and firewall approval.
 
 ## Target-host restrictions
 
@@ -31,7 +31,14 @@ The installer creates the `nginx-guard-logs` group but does not edit Nginx or gr
 
 The WebUI defaults to `0.0.0.0:8080` and serves plaintext HTTP on all IPv4 interfaces. Restrict port 8080 to trusted networks. For remote administration through a TLS-terminating reverse proxy, set the WebUI systemd unit to `--listen 127.0.0.1:8080` and block direct access to port 8080. The installer prints a warning and a reachable-address hint; it does not configure host firewall rules or TLS.
 
-Install the binaries under `/usr/libexec/nginx-guard/`, static assets under `/usr/share/nginx-guard/web/`, configuration under `/etc/nginx-guard/`, and durable state under `/var/lib/nginx-guard/`. Install the unit files under the host's systemd unit directory and the tmpfiles file under the host's tmpfiles.d directory.
+Install the binaries under `/usr/libexec/nginx-guard/versions/<version>/` with a `current` symlink, static assets under `/usr/share/nginx-guard/web/versions/<version>/` with a `current` symlink, configuration under `/etc/nginx-guard/`, and durable state under `/var/lib/nginx-guard/`. The systemd units execute `current/nginx-guardd` and `current/nginx-guard-web` and pass `--assets /usr/share/nginx-guard/web/current`. Install the unit files under the host's systemd unit directory and the tmpfiles file under the host's tmpfiles.d directory.
+
+### Privileged update helper
+
+The self-update feature installs a separate root-owned helper and two systemd units. `nginx-guard-update.path` watches `/var/lib/nginx-guard/updates/authorization.json`; `nginx-guard-update.service` is a `Type=oneshot`, `User=root` unit with `ProtectSystem=strict` and `ReadWritePaths` limited to `/usr/libexec/nginx-guard`, `/usr/share/nginx-guard/web`, `/var/lib/nginx-guard/updates`, `/var/backups/nginx-guard`, and `/etc/systemd/system`. The helper accepts only `--staging-dir` and `--marker`, reads the pinned Ed25519 release public key from `/etc/nginx-guard/update-public-key`, and never invokes a shell. Provision that key file as `root:root` mode `0644` (or stricter) with the base64 public key before enabling the units; the service refuses to run without it. The tmpfiles file creates `/var/lib/nginx-guard/updates` and `/var/backups/nginx-guard` owned by `nginx-guard`. The daemon authorizes an admin-confirmed apply or rollback by writing the bounded marker; the helper re-verifies the marker, manifest signature, and every artifact checksum, backs up the database and its sidecars into `/var/backups/nginx-guard/<timestamp>/`, installs the verified bundle into `versions/<version>`, flips the `current` symlinks, installs changed units, runs `systemctl daemon-reload`, starts the daemon, polls `/readyz` with a bounded timeout, then starts the WebUI. A failed readiness check restores the previous version, restarts both services, and writes a bounded `result.json`; the daemon records that result on its next start and removes the file. Rollback restores the immediately previous versioned install with the same readiness gate, and retention keeps the current and one previous version under the binary, asset, and staging roots. The helper never opens SQLite, never invokes a shell, and never flushes firewall state. Migrations remain forward-only; rollback restores binaries only. The release bundle and Debian installer do not yet package the helper, its units, or the public-key file, so install them through the deployment's approved configuration-management process until packaging is added.
+
+The helper enforces the key-file boundary: `update.ReadPublicKeyFile` rejects a key file that is not a regular file, is group- or world-writable, or (when the helper runs as root) is not owned by root. The helper unit allows `AF_UNIX AF_INET AF_INET6` so its loopback readiness request to `http://127.0.0.1:9817/readyz` can connect; it makes no outbound connection. After copying the verified bundle into the versioned layout, the helper re-verifies the installed binaries, WebUI assets, and systemd units against the signed manifest before flipping the `current` symlinks and running `systemctl daemon-reload`, so a file swapped in the daemon-writable staging directory after verification cannot be installed.
+
 
 Expected permissions:
 
@@ -42,6 +49,10 @@ Expected permissions:
 - Daemon socket: `0660`, owned by `nginx-guard` and its approved control group. `SO_PEERCRED` remains authoritative for mutation routes.
 - Nginx access logs: readable by the daemon through `nginx-guard-logs`, not writable by the daemon. Nginx configuration must not be writable by that group.
 - Logs: send structured service logs to journald or another protected local sink. Do not include passwords, session tokens, CSRF values, cookies, request bodies, query strings, full user agents, or raw access-log lines.
+
+### Debug logging
+
+Set `runtime.log_level: debug` (or run `nginx-guardd --config ...` with that value) to emit bounded structured diagnostics to stderr/journald. Debug output is opt-in; the default `info` level suppresses it. Debug records include daemon lifecycle, source tailer startup, per-record parse failures, evaluated decisions, automatic-queue outcomes, decision persistence, operating-mode changes, and firewall inspection/reconciliation. The `firewall_plan_built` record lists the expected table, chain, hook, priority, and each timeout set's `default_timeout_ms` and `max_elements`; the `firewall_reconcile_inspect` and `firewall_diagnostics` records list the observed sets and chains. Compare the two to diagnose ownership conflicts such as a set whose observed `default_timeout_ms` is `0` because it was created without a default `timeout` value. Debug records never include raw access-log lines, query strings, credentials, session tokens, or CSRF values. Return the level to `info` after diagnosis to avoid high-volume logging.
 
 The daemon unit is the only unit with `CAP_NET_ADMIN` and access to the nftables netlink family. The WebUI unit has an empty capability bounding set and uses the daemon socket. The CLI has no service unit and no capability grant.
 
@@ -157,3 +168,162 @@ For WebUI disconnects, the bridge reports a daemon-unavailable state. The fronte
 6. Start the WebUI and verify authenticated session, RBAC, logout, and reconnect behavior.
 
 For uninstall, return to `observe`, back up the database, stop services, and remove only verified owned firewall resources using the emergency-disable route. Remove files through the package manager or configuration-management system. Never remove a drifted or unowned table to force an uninstall.
+
+## Self-update runbook (opt-in)
+
+The M8 self-update lifecycle is disabled by default. Enabling it is a security change: the daemon gains an outbound HTTPS client for the configured manifest source (or reads an absolute local manifest path), and a root-owned helper becomes able to replace binaries and restart services after an administrator-authorized apply. Installation, migration, restart, and configuration fallback never enable it.
+
+### Default state and safety model
+
+- `update.enabled: false` is the shipped default in `configs/config.example.yaml` and the installer's first-run configuration. The daemon reports `disabled`, and `POST /v1/update/check`, `/download`, `/apply`, and `/rollback` return `update_disabled`.
+- `GET /v1/update` is readable by any authenticated role. Check, download, apply, and rollback require the `admin` role (`PermissionManageUpdates`); browser requests additionally require a valid CSRF token, and apply and rollback require `confirm: true` (`--yes` on the CLI).
+- The daemon never applies an update. It re-verifies the staged bundle, writes the bounded `authorization.json` marker, and records audit and history. The root-owned `nginx-guard-update` helper performs the swap and restart.
+- The WebUI process never gains root or `CAP_NET_ADMIN` and never buffers the bundle.
+- The current implementation runs a manifest check only when an operator invokes `update check`. `update.check_interval` is validated (`1m..24h`) but no background scheduler is implemented yet; do not rely on automatic checks.
+- Staged bundles, the authorization marker, and the helper result live under `update.staging_dir` (`/var/lib/nginx-guard/updates`). The daemon never returns that path through the API.
+
+### Enablement checklist
+
+Complete every item before setting `update.enabled: true`:
+
+- [ ] The host is a validated deployment (M0) and `doctor`, `/livez`, and `/readyz` are healthy.
+- [ ] The release pipeline publishes `release.json` and `release.json.sig`, and the matching base64 Ed25519 public key is available out of band.
+- [ ] The `nginx-guard-update` helper binary, `deploy/update/nginx-guard-update.path`, `deploy/update/nginx-guard-update.service`, and the tmpfiles entry are installed through approved configuration management. The release bundle and Debian installer do not package them yet.
+- [ ] `/etc/nginx-guard/update-public-key` exists as a regular `root:root` file, mode `0644` or stricter, and is not group- or world-writable.
+- [ ] `update.staging_dir` is an absolute path owned by `nginx-guard` (mode `0750` or stricter) with room for at least two bundles plus the database backups.
+- [ ] `/var/backups/nginx-guard` exists and is writable by the helper.
+- [ ] An `admin` account exists and the operator can authenticate to the CLI or WebUI.
+- [ ] A current database backup exists and the restore procedure in this runbook has been reviewed.
+- [ ] The change is scheduled as a maintenance window; apply restarts both services.
+- [ ] A canary host or vhost is used first.
+
+Then:
+
+1. Install the helper, units, tmpfiles entry, and key file as root, then run `systemctl daemon-reload`.
+2. Set the `update:` section in `/etc/nginx-guard/config.yaml`:
+
+   ```yaml
+   update:
+     enabled: true
+     manifest_url: https://releases.example.test/nginx-guard/release.json
+     channel: stable
+     pinned_version: ""
+     staging_dir: /var/lib/nginx-guard/updates
+     max_bundle_bytes: 268435456
+     max_manifest_bytes: 1048576
+     check_interval: 6h
+     public_key: "<base64 Ed25519 public key>"
+     allow_prerelease: false
+   ```
+
+   Keep `allow_prerelease: false` unless prereleases are explicitly approved. `manifest_url` must be an `https://` URL, an absolute local path, or a `file://` URL with an absolute path.
+3. Run `nginx-guard config validate --file /etc/nginx-guard/config.yaml`. Validation rejects `enabled: true` without a valid source and public key, a non-absolute staging directory, out-of-range bounds, and a check interval outside `1m..24h`.
+4. Enable the marker watcher only after the key file is in place: `systemctl enable --now nginx-guard-update.path`.
+5. Restart the daemon and confirm `nginx-guard update status` reports `ENABLED true`. The durable state stays `disabled` until the first check moves it to `idle`, `available`, or `failed`.
+6. Run `nginx-guard update check` and confirm a stable result (`up_to_date` or `available`). A `signature_invalid` result means the pinned key does not match the release key.
+
+### Signing-key setup
+
+- The Ed25519 private key is held only in CI secrets (`NGINX_GUARD_SIGNING_KEY_FILE`) and never enters the repository or the host.
+- The base64 public key must be identical in two places:
+  - `update.public_key` in the daemon configuration, used by the checker and the daemon's re-verification.
+  - `/etc/nginx-guard/update-public-key`, read by the root helper from a fixed path with no override.
+- Verify a release before staging it:
+
+  ```bash
+  NGINX_GUARD_PUBLIC_KEY="$(cat /path/to/public-key)" \
+    go run ./cmd/nginx-guard-release verify --dir dist --require-signature
+  ```
+
+- Rotation uses a transition window: publish a manifest signed by the new key, distribute the new public key to both locations, restart the daemon, then retire the old key. A mismatch fails checks with `signature_invalid`, and the helper refuses the marker.
+- Never place the private key on the host and never pass it through the CLI or WebUI.
+
+### Operating the lifecycle
+
+| Action | CLI | Role | Notes |
+|---|---|---|---|
+| Status | `nginx-guard update status` | any authenticated | Read-only; includes bounded history |
+| Check | `nginx-guard update check` | `admin` | Bounded manifest fetch; never mutates |
+| Stage | `nginx-guard update download < bundle.tar.gz` | `admin` | Reads the bundle from stdin; verifies and stages |
+| Apply | `nginx-guard update apply --yes` | `admin` | Writes the marker; the helper swaps |
+| Rollback | `nginx-guard update rollback --yes` | `admin` | Restores the previous version |
+
+The WebUI `update` route exposes the same actions. Non-admins see a read-only status. Every action is authorized and audited by the daemon.
+
+Durable states are `disabled`, `idle`, `checking`, `available`, `downloading`, `staged`, `applying`, `applied`, `failed`, and `rolled_back`. `applying` means the daemon has authorized the operation and the helper is running. The daemon restarts during apply, so `update status` may be briefly unavailable; the WebUI keeps the last known state and shows a waiting notice instead of a stale success. The helper writes `result.json` after the new daemon is ready, and the daemon records it on its next start, so `update status` can keep showing `applying` until that restart.
+
+### Apply runbook
+
+1. Confirm `update status` shows `staged` with the expected version, and review the release notes and schema compatibility.
+2. Confirm a current database backup exists. The helper also backs up the database and its `-wal`/`-shm` sidecars into `/var/backups/nginx-guard/<timestamp>/` before swapping.
+3. Announce the maintenance window; both services restart.
+4. Run `nginx-guard update apply --yes`, or use the WebUI apply control with explicit confirmation.
+5. Watch the helper and daemon:
+
+   ```bash
+   systemctl status nginx-guard-update.service
+   journalctl -u nginx-guard-update.service -u nginx-guardd -f
+   ```
+
+6. The helper writes `result.json` after the new daemon is ready, and the daemon records it on its next start. Restart the daemon once to record the outcome, then verify `update status` shows `applied`, the new current version, and a history row; check `/readyz`, `doctor`, `firewall status`, and the audit log.
+7. If readiness fails, the helper restores the previous version automatically and writes a `failed` result. The daemon records it on its next start. Verify `update status` shows the restored version and the failure detail, and investigate before retrying.
+8. After the service is inactive, remove the processed marker so a later boot does not retrigger the watcher:
+
+   ```bash
+   systemctl status nginx-guard-update.service   # must be inactive
+   rm -f /var/lib/nginx-guard/updates/authorization.json
+   ```
+
+   The helper rejects a stale marker, but removing it keeps the boot path quiet.
+
+### Rollback runbook
+
+1. Confirm `update status` shows `applied`. Rollback is refused with `update_not_applied` in any other state.
+2. Confirm the previous version directory still exists. Retention keeps the current and one previous version under the binary, asset, and staging roots.
+3. Run `nginx-guard update rollback --yes`, or use the WebUI rollback control with explicit confirmation.
+4. The helper restores the immediately previous version, backs up the database, restarts the daemon, waits for readiness, then starts the WebUI. A failed readiness check flips back to the version it rolled back from and writes a `failed` result.
+5. The helper writes `result.json` after the restored daemon is ready, and the daemon records it on its next start. Restart the daemon once to record the outcome, then verify `update status` shows `rolled_back` and the restored version, and check `/readyz`, `doctor`, and the audit log. Remove the processed marker as in the apply runbook.
+
+Migrations are forward-only; rollback restores binaries only and never the schema. If the previous binary cannot start against the migrated schema, the helper flips back and records `failed`, and automated rollback is then refused. Recover by fixing forward with the healthy new version, or by a reviewed manual restore:
+
+```bash
+systemctl stop nginx-guard-web.service nginx-guardd.service
+install -m 0600 -o nginx-guard -g nginx-guard \
+  /var/backups/nginx-guard/<timestamp>/guard.db /var/lib/nginx-guard/guard.db
+# Copy guard.db-wal and guard.db-shm from the same backup when present.
+ln -sfn versions/<previous-version> /usr/libexec/nginx-guard/current
+ln -sfn versions/<previous-version> /usr/share/nginx-guard/web/current
+systemctl start nginx-guardd.service nginx-guard-web.service
+```
+
+Use the manual restore only with services stopped, a reviewed backup, and the exact previous version directory. Verify `/readyz`, `doctor`, and the audit log afterwards.
+
+### Emergency stop
+
+Use this when an apply must not proceed or the update path must be taken out of service immediately:
+
+1. Stop the marker watcher so no new authorization marker can trigger the root helper:
+
+   ```bash
+   systemctl disable --now nginx-guard-update.path
+   ```
+
+2. If `nginx-guard-update.service` is already running, let it finish rather than killing it mid-swap. It is health-gated and restores the previous version on failure. Confirm it is inactive afterwards.
+3. Disable the feature in the daemon configuration and restart the daemon:
+
+   ```bash
+   # Set update.enabled: false in /etc/nginx-guard/config.yaml.
+   nginx-guard config validate --file /etc/nginx-guard/config.yaml
+   systemctl restart nginx-guardd.service
+   ```
+
+   `update status` then reports `ENABLED false` (the durable state keeps its last value), and check, download, apply, and rollback return `update_disabled`.
+4. Remove a leftover marker only after the helper service is inactive:
+
+   ```bash
+   rm -f /var/lib/nginx-guard/updates/authorization.json
+   ```
+
+5. Review `update status`, the audit log, and `/var/backups/nginx-guard/` before re-enabling. Re-enabling requires the full enablement checklist again.
+
+Disabling the feature does not delete staged bundles or backups. Remove them only after review, through the approved configuration-management process, and never delete the `current` symlinks or installed version directories by hand outside a reviewed recovery.

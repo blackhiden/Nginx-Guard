@@ -187,6 +187,59 @@ func TestOpenUpgradesFoundationDatabaseToManualControlPlane(t *testing.T) {
 	}
 }
 
+func TestOpenUpgradesToUpdateState(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	path := filepath.Join(t.TempDir(), "guard.db")
+	database, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	if _, err := database.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)`); err != nil {
+		database.Close()
+		t.Fatalf("create migration state: %v", err)
+	}
+	for version := 1; version <= 4; version++ {
+		migration, err := migrationByVersion(version)
+		if err != nil {
+			database.Close()
+			t.Fatal(err)
+		}
+		if _, err := database.Exec(migration.sql); err != nil {
+			database.Close()
+			t.Fatalf("apply migration %d: %v", version, err)
+		}
+		if _, err := database.Exec(`INSERT INTO schema_migrations(version, name, checksum, applied_at_ms) VALUES (?, ?, ?, 1)`, migration.version, migration.name, migration.checksum); err != nil {
+			database.Close()
+			t.Fatalf("record migration %d: %v", version, err)
+		}
+	}
+	if err := database.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+
+	upgraded, err := Open(context, path)
+	if err != nil {
+		t.Fatalf("Open() upgrade returned an error: %v", err)
+	}
+	t.Cleanup(func() { upgraded.Close() })
+
+	for _, table := range []string{"update_state", "update_history"} {
+		var name string
+		if err := upgraded.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
+			t.Fatalf("upgraded database is missing %q: %v", table, err)
+		}
+	}
+	var state string
+	if err := upgraded.QueryRow("SELECT state FROM update_state WHERE id = 1").Scan(&state); err != nil {
+		t.Fatalf("read fresh update state: %v", err)
+	}
+	if state != store.UpdateStateDisabled {
+		t.Fatalf("fresh update state = %q, want disabled", state)
+	}
+}
+
 func migrationByVersion(version int) (migration, error) {
 	migrations, err := loadMigrations()
 	if err != nil {

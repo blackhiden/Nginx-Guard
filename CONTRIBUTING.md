@@ -34,6 +34,8 @@ sh -n deploy/release/verify.sh
 systemd-analyze verify deploy/systemd/nginx-guardd.service deploy/systemd/nginx-guard-web.service
 ```
 
+The release scripts generate and verify the signed manifest with `cmd/nginx-guard-release`, which reuses the `internal/update` schema. A local build without `NGINX_GUARD_SIGNING_KEY_FILE` writes an unsigned manifest and `verify.sh` checks the checksums only. To exercise the signed path locally, generate a throwaway Ed25519 key, write the base64 private key to a file, and set `NGINX_GUARD_SIGNING_KEY_FILE` for the build and `NGINX_GUARD_PUBLIC_KEY` for the verifier. Never commit a signing key. Run `go test ./cmd/nginx-guard-release/...` after changing the tool.
+
 ## Quality requirements
 
 - Keep the daemon as the only future owner of firewall and SQLite access.

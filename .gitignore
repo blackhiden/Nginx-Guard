@@ -1,5 +1,7 @@
 bin/
 coverage/
+dist/
+/nginx-guard-release
 *.db
 *.db-shm
 *.db-wal
@@ -10,3 +12,6 @@ web/coverage/
 session.md
 .agents
 docs/flowrelease.md
+.clinerules
+docs/roadmap-creator.md
+docs/roadmap-worktree.md

@@ -16,6 +16,11 @@ import type {
   SessionResponse,
   SourcesResponse,
   StatusResponse,
+  UpdateApplyResponse,
+  UpdateAvailabilityResponse,
+  UpdateDownloadResponse,
+  UpdateRollbackResponse,
+  UpdateStatusResponse,
 } from "./contracts";
 
 export class APIError extends Error {
@@ -100,6 +105,47 @@ function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   return request<T>("GET", path, undefined, signal);
 }
 
+async function requestBinary<T>(path: string, body: Blob): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/octet-stream",
+        "X-Nginx-Guard-CSRF": csrfToken(),
+      },
+      credentials: "same-origin",
+      body,
+    });
+  } catch {
+    throw new APIError("The WebUI cannot reach its HTTP API.");
+  }
+
+  if (!response.ok) {
+    let payload: APIErrorPayload = {};
+    try {
+      payload = (await response.json()) as APIErrorPayload;
+    } catch {
+      // Use a stable local error when a proxy or daemon response has no JSON body.
+    }
+    throw new APIError(
+      payload.message || "The HTTP API did not accept this request.",
+      response.status,
+      payload.code,
+    );
+  }
+
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw new APIError(
+      "The HTTP API returned an invalid response.",
+      response.status,
+    );
+  }
+}
+
 export const api = {
   status: (signal?: AbortSignal) =>
     get<StatusResponse>("/api/v1/status", signal),
@@ -160,4 +206,18 @@ export const api = {
   audit: (signal?: AbortSignal) => get<AuditResponse>("/api/v1/audit", signal),
   rollbackAutomatic: () =>
     request<{ blocks: Block[] }>("POST", "/api/v1/automatic/rollback", {}),
+  updateStatus: (signal?: AbortSignal) =>
+    get<UpdateStatusResponse>("/api/v1/update", signal),
+  checkUpdate: () =>
+    request<UpdateAvailabilityResponse>("POST", "/api/v1/update/check", {}),
+  downloadUpdate: (bundle: Blob) =>
+    requestBinary<UpdateDownloadResponse>("/api/v1/update/download", bundle),
+  applyUpdate: () =>
+    request<UpdateApplyResponse>("POST", "/api/v1/update/apply", {
+      confirm: true,
+    }),
+  rollbackUpdate: () =>
+    request<UpdateRollbackResponse>("POST", "/api/v1/update/rollback", {
+      confirm: true,
+    }),
 };

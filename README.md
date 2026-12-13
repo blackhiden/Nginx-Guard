@@ -1,6 +1,6 @@
 # nginx-guard
 
-`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane, the first M5 automatic-mitigation workflow, the M6 production-hardening slice, and the first M7 informational threat-intelligence enrichment slice while preserving a durable observe-only default. The repository includes three separately runnable binaries:
+`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane, the first M5 automatic-mitigation workflow, the M6 production-hardening slice, the first M7 informational threat-intelligence enrichment slice, and the M8 signed self-update lifecycle while preserving a durable observe-only default. The repository includes three separately runnable binaries:
 
 - `nginx-guardd`: daemon that owns application state and will be the only process permitted to control nftables.
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
@@ -11,6 +11,8 @@ M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-onl
 M6 adds loopback-only daemon liveness/readiness/metrics endpoints, bounded low-cardinality Prometheus metrics, strict daemon configuration permission checks, SQLite permission reassertion, systemd/tmpfiles deployment artifacts, separate daemon/CLI/WebUI identities, reproducible release scripts, an optional Debian systemd installer, an Nginx structured-log example, and the production runbook in `docs/OPERATIONS.md`. Builds and tests do not install or activate services; explicitly running the installer enables and starts the daemon and WebUI without modifying nftables or Nginx configuration. The WebUI listens on all IPv4 interfaces by default; it serves plaintext HTTP, so restrict port 8080 to trusted networks or use a TLS-terminating reverse proxy with direct backend access blocked.
 
 M7 adds an optional local JSONL threat-intelligence feed. Validated IP/CIDR indicators carry a bounded provenance string and expiry time, are held only in memory, and are attached to recent decision explanations for operator review. Feed matches never change policy scores or actions, never make a source eligible, never create or extend a block, and never write nftables. An enabled feed with no valid snapshot is reported as degraded while the last valid snapshot remains available; readiness and enforcement gates remain independent of this informational signal.
+
+M8 adds an opt-in signed self-update lifecycle. The daemon checks a signed release manifest, verifies and stages a bundle, and an administrator can apply or roll back the staged release from the CLI or WebUI. The daemon never executes the apply itself: it writes a bounded authorization marker, and a root-owned `nginx-guard-update` helper invoked by a systemd `.path`/`.service` pair performs the file replacement and service restart. The feature is disabled by default (`update.enabled: false`), the WebUI never gains root or `CAP_NET_ADMIN`, and the helper accepts only a staging directory and a marker path.
 
 ## Quick start
 
@@ -55,7 +57,7 @@ export NGINX_GUARD_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ./deploy/release/verify.sh dist
 ```
 
-The release script builds all three Go binaries and the WebUI, then writes the installable bundle to `dist/`. It installs frontend dependencies from the pinned lockfile. **It removes and recreates an existing `dist/` directory**, so move any release artifact there before rebuilding. Copy the verified `dist/` bundle to the Debian systemd host where you intend to install nginx-guard. For automated GitHub Releases, push a `v*` version tag; the release workflow runs checks and attaches a Linux `amd64` bundle and SHA-256 checksum. See [`docs/RELEASE.md`](docs/RELEASE.md).
+The release script builds all three Go binaries and the WebUI, then writes the installable bundle to `dist/`. It installs frontend dependencies from the pinned lockfile. **It removes and recreates an existing `dist/` directory**, so move any release artifact there before rebuilding. It also writes `release.json` with every bundle artifact's SHA-256 and size; when `NGINX_GUARD_SIGNING_KEY_FILE` points at a base64 Ed25519 private key, it signs the manifest and writes `release.json.sig`. A local build without a key writes an unsigned manifest and `verify.sh` checks the checksums only; set `NGINX_GUARD_PUBLIC_KEY` (or the signing key file) to require and verify the signature. Copy the verified `dist/` bundle to the Debian systemd host where you intend to install nginx-guard. For automated GitHub Releases, push a `v*` version tag; the release workflow runs checks, signs the manifest with the `NGINX_GUARD_SIGNING_KEY` secret, rejects a bad signature or checksum, and attaches a Linux `amd64` bundle, SHA-256 checksum, `release.json`, and `release.json.sig`. See [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ### Debian-based installation
 
@@ -146,9 +148,14 @@ nginx-guard user create --username USER --role admin|operator|viewer --password-
 nginx-guard user list [--socket PATH] [--output text|json]
 nginx-guard user disable USER [--socket PATH]
 nginx-guard user password-reset USER --password-stdin [--socket PATH]
+nginx-guard update status [--socket PATH] [--output text|json]
+nginx-guard update check [--socket PATH] [--output text|json]
+nginx-guard update download [--socket PATH] [--output text|json]
+nginx-guard update apply --yes [--socket PATH] [--output text|json]
+nginx-guard update rollback --yes [--socket PATH] [--output text|json]
 ```
 
-`events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate. `policy mode preview` is a server-side dry-run; `policy mode set enforce` is administrator-only and refuses unsafe topology, ownership, or authorization state. `policy automatic-plan` runs the same server-side eligibility gates without creating bans or changing nftables. `firewall reconcile` performs a fresh administrator-authorized inspection of only the configured owned resources; the WebUI reads the cached bounded result, and automatic polling also refreshes it through the daemon lifecycle. `automatic rollback --yes` removes only active automatic blocks through the typed mutator and records confirmed revocations.
+`events tail` returns a bounded in-memory snapshot of canonical events, newest first. It never returns raw source lines and omits query strings. `events replay` remains parser-only. `policy test` replays JSONL through that parser, rolling aggregation, signals, and the supplied strict policy YAML in memory; it does not contact the daemon, write SQLite, or communicate with a firewall. `policy calibrate` evaluates every accepted input event but emits only aggregate action/reason counts and an input SHA-256 fingerprint. It reports `false_positive_candidates` only for input that an operator has independently classified as benign; it neither persists the input nor decides that traffic is legitimate. `policy mode preview` is a server-side dry-run; `policy mode set enforce` is administrator-only and refuses unsafe topology, ownership, or authorization state. `policy automatic-plan` runs the same server-side eligibility gates without creating bans or changing nftables. `firewall reconcile` performs a fresh administrator-authorized inspection of only the configured owned resources; the WebUI reads the cached bounded result, and automatic polling also refreshes it through the daemon lifecycle. `automatic rollback --yes` removes only active automatic blocks through the typed mutator and records confirmed revocations. `update status` shows the durable update lifecycle (current version, channel, staged version, last error) and recent update history; `update check` runs the bounded manifest check; `update download` reads the release bundle from standard input and forwards it to the daemon for verification and staging. On daemon start, the daemon records the privileged helper's `result.json` outcome (`applied`/`failed`/`rolled_back`) in the append-only update history and audit log, updates the durable state, and removes the result file. `update apply --yes` requires explicit confirmation and asks the daemon to authorize the staged version; the daemon re-verifies the staged bundle, writes the bounded authorization marker, and records the audit/history entry, while the root-owned helper performs the swap. `update rollback --yes` requires explicit confirmation and asks the daemon to authorize restoring the previous version. The CLI never executes the apply or rollback itself, never bypasses the daemon, and never prints the manifest URL or staging path.
 
 ### Optional threat-intelligence feed
 
@@ -159,6 +166,26 @@ Set `threat_intelligence.enabled: true` and point `threat_intelligence.path` at 
 ```
 
 The daemon validates addresses with `net/netip`, canonicalizes host addresses to `/32` or `/128`, ignores already expired records, collapses duplicates by source and indicator, and enforces the configured indicator and record-size limits. Reloads are whole-file replacements. A malformed, unreadable, oversized, or expired-only file never replaces the last valid snapshot. Feed state is in-memory and is not recovered from SQLite. Use the decisions view, `decisions list`, `status`, and `doctor` to inspect enrichment and feed health. The feed is advisory only and is never an automatic standalone ban criterion.
+
+## Self-update workflow
+
+The self-update feature is opt-in and disabled by default (`update.enabled: false`). When enabled, the daemon checks a signed release manifest, verifies and stages a bundle, and an administrator can apply or roll back the staged release from the CLI or WebUI. The daemon never executes the apply itself: it writes a bounded authorization marker, and a root-owned `nginx-guard-update` helper invoked by a systemd `.path`/`.service` pair performs the file replacement and service restart. The WebUI process never gains root or `CAP_NET_ADMIN`, and the helper accepts only a staging directory and a marker path, never a shell command or arbitrary filesystem path.
+
+```yaml
+update:
+  enabled: false
+  manifest_url: https://releases.example.test/nginx-guard/release.json
+  channel: stable
+  pinned_version: ""
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  max_manifest_bytes: 1048576
+  check_interval: 6h
+  public_key: "" # base64 Ed25519 release public key
+  allow_prerelease: false
+```
+
+Enabling the feature requires an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key. The daemon pins the public key in `update.public_key`; the helper reads the matching key from the fixed root-owned `/etc/nginx-guard/update-public-key`. Releases are described by a signed `release.json` and a detached `release.json.sig`; checksum-only verification is never accepted. The apply procedure backs up the database, installs into a versioned layout, flips the `current` symlinks, restarts the daemon, waits for `/readyz`, then starts the WebUI; a failed readiness check rolls back automatically. Migrations are forward-only and rollback restores binaries only. The release bundle and Debian installer do not yet package the helper, its units, or the public-key file, so install them separately until packaging is added. See `docs/OPERATIONS.md`, `docs/RELEASE.md`, `docs/SPECIFICATION.md` §15/§16, and `docs/MERGE-PRESERVATION.md`.
 
 ## M4 manual mitigation workflow
 
@@ -249,6 +276,12 @@ Before considering a deployment for automatic enforcement, run `policy calibrate
 ## Production hardening
 
 See `docs/OPERATIONS.md` for installation, identity and permission requirements, backup/restore, migrations, Nginx deployment validation, firewall/mode gates, restart recovery, drift handling, emergency rollback, and uninstall. See `docs/RELEASE.md` for reproducible binaries, frontend asset builds, release layout, and artifact verification. The optional daemon endpoints are `/livez`, `/readyz`, and `/metrics`; the default configuration keeps metrics disabled until explicitly enabled.
+
+## Debug logging
+
+`nginx-guardd` emits structured JSON logs to stderr/journald. Set `runtime.log_level: debug` in the configuration to enable bounded debug diagnostics; the default `info` level suppresses them. Debug records cover daemon lifecycle, source tailer startup, per-record parse failures, evaluated decisions, automatic-queue outcomes, decision persistence, operating-mode changes, and firewall inspection/reconciliation.
+
+The `firewall_plan_built` record lists the expected table, chain, hook, priority, and each timeout set's `default_timeout_ms` and `max_elements`. The `firewall_reconcile_inspect` and `firewall_diagnostics` records list the observed sets and chains. Compare the expected and observed records to diagnose ownership conflicts, such as a set whose observed `default_timeout_ms` is `0` because it was created without a default `timeout` value. Debug records never include raw access-log lines, query strings, credentials, session tokens, or CSRF values. Return the level to `info` after diagnosis to avoid high-volume logging.
 
 ## WebUI design decisions
 

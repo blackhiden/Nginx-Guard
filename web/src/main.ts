@@ -11,6 +11,8 @@ import type {
   Principal,
   ReconciliationStatus,
   SourceStatus,
+  UpdateAvailability,
+  UpdateStatus,
 } from "./contracts";
 import { hrefForRoute, routeFromHash, type Route } from "./router";
 import { applyTheme, loadTheme, saveTheme, type Theme } from "./theme";
@@ -47,6 +49,15 @@ interface OperationsModel {
   notice?: string;
 }
 
+interface UpdateModel {
+  state: DataState;
+  status?: UpdateStatus;
+  availability?: UpdateAvailability;
+  error?: string;
+  notice?: string;
+  submitting?: boolean;
+}
+
 const rootElement = document.querySelector<HTMLDivElement>("#app");
 if (!rootElement) {
   throw new Error("WebUI root element is missing.");
@@ -65,8 +76,13 @@ let operations: OperationsModel = {
   blocksState: "idle",
   allowsState: "idle",
 };
+let update: UpdateModel = { state: "idle" };
 let activeRequest: AbortController | undefined;
 let pollTimer: number | undefined;
+const UPDATE_POLL_INTERVAL_MS = 2000;
+const UPDATE_POLL_MAX_ATTEMPTS = 150; // 5 minutes at 2s
+let updatePollTimer: number | undefined;
+let updatePollAttempts = 0;
 
 applyTheme(currentTheme);
 render();
@@ -148,6 +164,7 @@ async function logout(): Promise<void> {
       blocksState: "idle",
       allowsState: "idle",
     };
+    update = { state: "idle" };
     render();
   }
 }
@@ -159,6 +176,10 @@ async function loadRouteData(): Promise<void> {
   }
   if (currentRoute === "allows") {
     await loadAllows();
+    return;
+  }
+  if (currentRoute === "update") {
+    await loadUpdate();
     return;
   }
   await loadDashboard();
@@ -265,6 +286,171 @@ async function loadAllows(): Promise<void> {
   render();
 }
 
+async function loadUpdate(): Promise<void> {
+  const hasStatus = Boolean(update.status);
+  if (!hasStatus) {
+    update = { ...update, state: "loading", error: undefined };
+    render();
+  }
+  try {
+    const response = await api.updateStatus();
+    update = {
+      ...update,
+      status: response.update,
+      state: "ready",
+      error: undefined,
+    };
+    if (isUpdateInFlight(response.update.state)) {
+      startUpdatePolling();
+    } else {
+      stopUpdatePolling();
+    }
+  } catch (error) {
+    if (error instanceof APIError && error.status === 401) {
+      expireSession();
+      render();
+      return;
+    }
+    if (isUpdateInFlight(update.status?.state)) {
+      // The daemon may be restarting to apply the update. Keep the last
+      // known in-flight state and keep polling instead of flashing an error.
+      update = {
+        ...update,
+        notice: "Waiting for the daemon to report the update result…",
+      };
+      startUpdatePolling();
+      render();
+      return;
+    }
+    update = {
+      ...update,
+      state: "error",
+      error: apiMessage(error, "The update status could not be loaded."),
+    };
+    stopUpdatePolling();
+  }
+  render();
+}
+
+async function checkUpdate(): Promise<void> {
+  update = { ...update, error: undefined, notice: undefined };
+  render();
+  try {
+    const response = await api.checkUpdate();
+    update = {
+      ...update,
+      availability: response.availability,
+      notice: `Update check completed: ${response.availability.status}.`,
+    };
+    await loadUpdate();
+  } catch (error) {
+    update = {
+      ...update,
+      error: apiMessage(error, "The update check could not be completed."),
+    };
+    render();
+  }
+}
+
+async function stageUpdate(form: HTMLFormElement): Promise<void> {
+  const input = form.querySelector<HTMLInputElement>("[name='bundle']");
+  const file = input?.files?.[0];
+  if (!file) {
+    update = { ...update, error: "Select a release bundle before staging." };
+    render();
+    return;
+  }
+  if (
+    !window.confirm(
+      `Stage ${file.name} after the daemon verifies its signature and checksums?`,
+    )
+  )
+    return;
+  await performUpdateOperation(form, async () => {
+    const response = await api.downloadUpdate(file);
+    update.notice = `Verified bundle ${response.download.version} is staged.`;
+    await loadUpdate();
+  });
+}
+
+async function applyUpdate(): Promise<void> {
+  if (update.submitting) return;
+  if (
+    !window.confirm(
+      "Apply the staged release? The daemon will authorize a privileged helper to restart the services.",
+    )
+  )
+    return;
+  update = { ...update, error: undefined, notice: undefined, submitting: true };
+  render();
+  try {
+    const response = await api.applyUpdate();
+    update = {
+      ...update,
+      submitting: false,
+      notice: `Apply authorized for ${response.apply.version}. Waiting for the helper to complete; this page refreshes automatically.`,
+    };
+    await loadUpdate();
+  } catch (error) {
+    update = {
+      ...update,
+      submitting: false,
+      error: apiMessage(error, "The update could not be applied."),
+    };
+    render();
+  }
+}
+
+async function rollbackUpdate(): Promise<void> {
+  if (update.submitting) return;
+  if (
+    !window.confirm(
+      "Roll back to the previous installed version? Migrations are forward-only; only binaries are restored.",
+    )
+  )
+    return;
+  update = { ...update, error: undefined, notice: undefined, submitting: true };
+  render();
+  try {
+    const response = await api.rollbackUpdate();
+    update = {
+      ...update,
+      submitting: false,
+      notice: `Rollback authorized for ${response.rollback.version}. Waiting for the helper to complete; this page refreshes automatically.`,
+    };
+    await loadUpdate();
+  } catch (error) {
+    update = {
+      ...update,
+      submitting: false,
+      error: apiMessage(error, "The rollback could not be completed."),
+    };
+    render();
+  }
+}
+
+async function performUpdateOperation(
+  form: HTMLFormElement,
+  operation: () => Promise<void>,
+): Promise<void> {
+  const errorElement = form.querySelector<HTMLElement>("[data-form-error]");
+  const submit = form.querySelector<HTMLButtonElement>("button[type='submit']");
+  if (errorElement) errorElement.textContent = "";
+  if (submit) submit.disabled = true;
+  try {
+    await operation();
+    form.reset();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "The update operation could not be completed.",
+      );
+  } finally {
+    if (submit) submit.disabled = false;
+  }
+}
+
 async function addBlock(form: HTMLFormElement): Promise<void> {
   const formData = new FormData(form);
   const target = String(formData.get("target") || "");
@@ -365,6 +551,7 @@ function handleDataError(error: unknown, fallback: string): void {
 
 function expireSession(): void {
   stopPolling();
+  stopUpdatePolling();
   principal = undefined;
   sessionState = "unauthenticated";
   dashboard = emptyDashboard("idle");
@@ -374,6 +561,7 @@ function expireSession(): void {
     blocksState: "idle",
     allowsState: "idle",
   };
+  update = { state: "idle" };
 }
 
 function emptyDashboard(state: DataState): DashboardModel {
@@ -391,6 +579,33 @@ function stopPolling(): void {
   if (pollTimer === undefined) return;
   window.clearInterval(pollTimer);
   pollTimer = undefined;
+  stopUpdatePolling();
+}
+
+function isUpdateInFlight(state?: string): boolean {
+  return (
+    state === "checking" || state === "downloading" || state === "applying"
+  );
+}
+
+function startUpdatePolling(): void {
+  if (updatePollTimer !== undefined) return;
+  updatePollAttempts = 0;
+  updatePollTimer = window.setInterval(() => {
+    updatePollAttempts += 1;
+    if (updatePollAttempts > UPDATE_POLL_MAX_ATTEMPTS) {
+      stopUpdatePolling();
+      return;
+    }
+    void loadUpdate();
+  }, UPDATE_POLL_INTERVAL_MS);
+}
+
+function stopUpdatePolling(): void {
+  if (updatePollTimer === undefined) return;
+  window.clearInterval(updatePollTimer);
+  updatePollTimer = undefined;
+  updatePollAttempts = 0;
 }
 
 function render(): void {
@@ -410,6 +625,7 @@ function render(): void {
           ${navLink("blocks", "Blocks")}
           ${navLink("allows", "Allowlists")}
           ${navLink("system", "System")}
+          ${navLink("update", "Updates")}
         </nav>
         <div class="sidebar-note"><span class="mode-label">${escapeHTML(principal.role)} session</span><p>Every operational action is authorized and audited by the daemon.</p></div>
       </aside>
@@ -458,6 +674,8 @@ function routeView(): string {
       return decisionsView();
     case "system":
       return systemView();
+    case "update":
+      return updateView();
     default:
       return overviewView();
   }
@@ -679,6 +897,150 @@ function systemStateView(): string {
   return `${modeControls()}${firewallPosture()}${automaticRollbackControl()}<section class="diagnostic-list" aria-label="Diagnostic checks">${dashboard.checks.map(diagnosticRow).join("")}</section>${auditPanel()}`;
 }
 
+function updateView(): string {
+  const canManage = principal?.role === "admin";
+  return `<section class="page-heading compact" aria-labelledby="update-title"><div><p class="eyebrow">RELEASE LIFECYCLE</p><h1 id="update-title">Check, stage, apply, and roll back deliberately.</h1><p class="lede">The daemon verifies the signed manifest and every artifact checksum before staging. A privileged helper performs the apply and rollback; this process never gains root or firewall capability.</p></div><button class="primary-button" type="button" data-action="refresh-update">Refresh update state</button></section>${updateNotice()}${canManage ? updateControls() : permissionNote("Only administrators can check, stage, apply, or roll back a release. This view is read-only for your role.")}${updateStateView()}`;
+}
+
+function updateNotice(): string {
+  const messages = [update.notice, update.error].filter(Boolean);
+  return messages.length === 0
+    ? ""
+    : `<section class="operation-notice${update.error ? " is-error" : ""}" aria-live="polite">${escapeHTML(messages.join(" "))}</section>`;
+}
+
+function updateControls(): string {
+  const status = update.status;
+  const inFlight =
+    isUpdateInFlight(status?.state) || Boolean(update.submitting);
+  const staged = status?.state === "staged" && Boolean(status.staged_version);
+  const applied = status?.state === "applied";
+  const checkDisabled = inFlight ? " disabled" : "";
+  const stageDisabled = inFlight ? " disabled" : "";
+  const applyDisabled = staged && !inFlight ? "" : " disabled";
+  const rollbackDisabled = applied && !inFlight ? "" : " disabled";
+  return `<section class="operation-form"><div><p class="eyebrow">ADMIN CONTROLS</p><h2>Authorized release actions</h2><p>Check the configured manifest, stage a verified bundle, apply the staged release, or roll back the installed version. Every action is authorized and audited by the daemon.</p></div><div class="update-controls"><button class="secondary-button" type="button" data-action="check-update"${checkDisabled}>Check for updates</button><form data-form="stage-update"><label>Release bundle<input name="bundle" type="file" accept=".tar.gz,.tgz,application/gzip,application/octet-stream" required${stageDisabled}></label><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit"${stageDisabled}>Verify and stage bundle</button></form><div class="update-action-row"><button class="primary-button" type="button" data-action="apply-update"${applyDisabled}>Apply staged release</button><button class="secondary-button" type="button" data-action="rollback-update"${rollbackDisabled}>Roll back installed release</button></div><p class="form-error" data-update-error aria-live="polite"></p></div></section>`;
+}
+
+function updateStateBanner(status: UpdateStatus): string {
+  const state = status.state;
+  let title = "";
+  let detail = "";
+  let kind = "pending";
+  switch (state) {
+    case "checking":
+      title = "Checking for updates";
+      detail =
+        "The daemon is checking the configured manifest source. This page refreshes automatically.";
+      kind = "pending";
+      break;
+    case "downloading":
+      title = "Downloading and verifying the bundle";
+      detail =
+        "The daemon is verifying the signed manifest and every artifact checksum before staging.";
+      kind = "pending";
+      break;
+    case "staged":
+      title = "Update staged and ready to apply";
+      detail =
+        "A verified bundle is staged. Apply it when you are ready; the daemon will authorize a privileged helper.";
+      kind = "ready";
+      break;
+    case "applying":
+      title = "Applying the update";
+      detail =
+        "The privileged helper is applying the update. The daemon will restart; this page refreshes automatically.";
+      kind = "pending";
+      break;
+    case "applied":
+      title = "Update applied";
+      detail = "The new version is running and ready.";
+      kind = "ready";
+      break;
+    case "failed":
+      title = "Update failed";
+      detail = `The apply failed${status.last_error_code ? ` (${status.last_error_code})` : ""}. The previous version (${status.current_version || "unknown"}) was restored. See the durable history below for the rollback result.`;
+      kind = "fail";
+      break;
+    case "rolled_back":
+      title = "Update rolled back";
+      detail =
+        "The previous version was restored. See the durable history below for the rollback result.";
+      kind = "revoked";
+      break;
+    default:
+      return "";
+  }
+  return `<section class="update-banner update-banner-${kind}" role="status" aria-live="polite"><div><p class="eyebrow">UPDATE ${escapeHTML(state.toUpperCase())}</p><h2>${escapeHTML(title)}</h2><p>${escapeHTML(detail)}</p></div></section>`;
+}
+
+function updateStateView(): string {
+  if (update.state === "loading")
+    return panel(
+      "Loading update state",
+      "Reading the durable update lifecycle from the daemon.",
+      "loading",
+    );
+  if (update.state === "error")
+    return panel(
+      "Update state is unavailable",
+      update.error || "Retry the authenticated update request.",
+      "error",
+      true,
+    );
+  const status = update.status;
+  if (!status)
+    return panel(
+      "No update state returned",
+      "The daemon returned no update lifecycle record for this session.",
+      "empty",
+    );
+  const availability = update.availability;
+  const availabilityView = availability
+    ? `<section class="content-section" aria-labelledby="update-availability-title"><div class="section-heading"><div><p class="eyebrow">LAST CHECK RESULT</p><h2 id="update-availability-title">${escapeHTML(availability.status)}</h2></div><span class="status-label ${updateStateClass(availability.status)}">${escapeHTML(availability.reason)}</span></div><dl class="service-facts"><div><dt>Current version</dt><dd>${escapeHTML(availability.current_version)}</dd></div><div><dt>Available version</dt><dd>${escapeHTML(availability.manifest_version || "None")}</dd></div><div><dt>Channel</dt><dd>${escapeHTML(availability.channel)}</dd></div><div><dt>Pinned version</dt><dd>${escapeHTML(availability.pinned_version || "Not pinned")}</dd></div><div><dt>Checked</dt><dd>${escapeHTML(formatTimestamp(availability.checked_at))}</dd></div></dl><p class="posture-detail">${escapeHTML(availability.detail || "No additional detail was returned.")}</p></section>`
+    : "";
+  const errorRow = status.last_error_code
+    ? `<div><dt>Last error</dt><dd><code class="error-code">${escapeHTML(status.last_error_code)}</code>${status.last_error ? `<span class="error-detail">${escapeHTML(status.last_error)}</span>` : ""}</dd></div>`
+    : `<div><dt>Last error</dt><dd>No error recorded</dd></div>`;
+  return `${updateStateBanner(status)}<section class="focus-panel" aria-labelledby="update-summary-title"><div class="focus-copy"><p class="eyebrow">CURRENT UPDATE STATE</p><h2 id="update-summary-title">${escapeHTML(status.state)}</h2><p>${status.enabled ? "The opt-in update feature is enabled." : "The opt-in update feature is disabled. Enable it in the daemon configuration before checking for releases."}</p></div><dl class="service-facts"><div><dt>Current version</dt><dd>${escapeHTML(status.current_version || "Unknown")}</dd></div><div><dt>Staged version</dt><dd>${escapeHTML(status.staged_version || "None")}</dd></div><div><dt>Channel</dt><dd>${escapeHTML(status.channel || "Unknown")}</dd></div><div><dt>Last check</dt><dd>${status.last_check_at ? escapeHTML(formatTimestamp(status.last_check_at)) : "Never"}</dd></div>${errorRow}<div><dt>Updated</dt><dd>${escapeHTML(formatTimestamp(status.updated_at))}</dd></div></dl></section>${availabilityView}${updateHistoryView(status)}`;
+}
+
+function updateHistoryView(status: UpdateStatus): string {
+  const history = status.history ?? [];
+  if (history.length === 0)
+    return panel(
+      "No update history",
+      "The daemon has not recorded an update lifecycle event yet.",
+      "empty",
+    );
+  return `<section class="content-section" aria-labelledby="update-history-title"><div class="section-heading"><div><p class="eyebrow">DURABLE HISTORY</p><h2 id="update-history-title">Recent update lifecycle</h2></div></div><div class="operation-list">${history
+    .slice(0, 20)
+    .map(
+      (record) =>
+        `<article class="operation-row"><div><div class="operation-row-heading"><code>${escapeHTML(record.from_version || "unknown")} → ${escapeHTML(record.to_version || "unknown")}</code><span class="status-label ${updateStateClass(record.state)}">${escapeHTML(record.state)}</span></div><p>${escapeHTML(record.detail || "No detail recorded")}</p><dl class="operation-meta"><div><dt>Actor</dt><dd>${escapeHTML(record.actor)}</dd></div><div><dt>Occurred</dt><dd>${escapeHTML(formatTimestamp(record.occurred_at))}</dd></div></dl></div></article>`,
+    )
+    .join("")}</div></section>`;
+}
+
+function updateStateClass(state: string): string {
+  switch (state) {
+    case "applied":
+    case "staged":
+    case "available":
+      return "state-ready";
+    case "checking":
+    case "downloading":
+    case "applying":
+      return "state-pending";
+    case "failed":
+      return "state-fail";
+    case "rolled_back":
+      return "state-revoked";
+    default:
+      return "state-allow";
+  }
+}
+
 function firewallPosture(): string {
   const firewall = dashboard.firewall;
   const reconciliation = dashboard.reconciliation;
@@ -750,6 +1112,8 @@ function topbarContext(): string {
       return "Address exemptions";
     case "system":
       return "System posture";
+    case "update":
+      return "Release lifecycle";
     default:
       return "Operational overview";
   }
@@ -854,6 +1218,25 @@ function bindInteractions(): void {
   document
     .querySelector<HTMLButtonElement>("[data-action='rollback-automatic']")
     ?.addEventListener("click", () => void rollbackAutomatic());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='refresh-update']")
+    ?.addEventListener("click", () => void loadUpdate());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='check-update']")
+    ?.addEventListener("click", () => void checkUpdate());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='apply-update']")
+    ?.addEventListener("click", () => void applyUpdate());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='rollback-update']")
+    ?.addEventListener("click", () => void rollbackUpdate());
+  document
+    .querySelector<HTMLFormElement>("[data-form='stage-update']")
+    ?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      if (form instanceof HTMLFormElement) void stageUpdate(form);
+    });
 }
 
 async function rollbackAutomatic(): Promise<void> {

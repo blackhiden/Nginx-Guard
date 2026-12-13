@@ -59,6 +59,19 @@ jobs:
       - name: Run Go race tests
         run: go test -race ./...
 
+      - name: Prepare release signing key
+        env:
+          NGINX_GUARD_SIGNING_KEY: ${{ secrets.NGINX_GUARD_SIGNING_KEY }}
+        run: |
+          if [ -z "$NGINX_GUARD_SIGNING_KEY" ]; then
+            echo "NGINX_GUARD_SIGNING_KEY secret is not configured" >&2
+            exit 1
+          fi
+          umask 077
+          key_file="$RUNNER_TEMP/nginx-guard-signing-key"
+          printf '%s' "$NGINX_GUARD_SIGNING_KEY" > "$key_file"
+          echo "NGINX_GUARD_SIGNING_KEY_FILE=$key_file" >> "$GITHUB_ENV"
+
       - name: Build release bundle
         env:
           NGINX_GUARD_VERSION: ${{ github.ref_name }}
@@ -72,6 +85,26 @@ jobs:
           ./deploy/release/verify.sh dist
           test "$(dist/bin/nginx-guard version)" = "$GITHUB_REF_NAME"
 
+      - name: Verify release bundle rejects tampering
+        run: |
+          cp -R dist dist-tamper
+          printf 'tampered' >> dist-tamper/bin/nginx-guard
+          if ./deploy/release/verify.sh dist-tamper; then
+            echo "verification accepted a tampered bundle" >&2
+            exit 1
+          fi
+          rm -rf dist-tamper
+
+      - name: Verify release bundle rejects a bad signature
+        run: |
+          cp -R dist dist-badsig
+          printf 'AAAA' > dist-badsig/release.json.sig
+          if ./deploy/release/verify.sh dist-badsig; then
+            echo "verification accepted a bad signature" >&2
+            exit 1
+          fi
+          rm -rf dist-badsig
+
       - name: Create archive and checksum
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -79,6 +112,8 @@ jobs:
           archive="nginx-guard-${RELEASE_TAG}-linux-amd64.tar.gz"
           tar -C dist -czf "$archive" .
           sha256sum "$archive" > "${archive}.sha256"
+          cp dist/release.json release.json
+          cp dist/release.json.sig release.json.sig
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
           echo "checksum=${archive}.sha256" >> "$GITHUB_OUTPUT"
         id: package
@@ -90,6 +125,8 @@ jobs:
           path: |
             ${{ steps.package.outputs.archive }}
             ${{ steps.package.outputs.checksum }}
+            release.json
+            release.json.sig
           if-no-files-found: error
           retention-days: 7
 

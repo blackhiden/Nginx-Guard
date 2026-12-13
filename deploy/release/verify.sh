@@ -21,3 +21,12 @@ if find "$artifact" -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.servi
     echo "release contains credential-like values" >&2
     exit 1
 fi
+
+# Verify the signed release manifest and every artifact checksum. When a public
+# key or signing key file is available, the signature is mandatory; a local
+# build without a key is checked for checksums only.
+require_signature=""
+if [ -n "${NGINX_GUARD_PUBLIC_KEY:-}" ] || [ -n "${NGINX_GUARD_SIGNING_KEY_FILE:-}" ]; then
+    require_signature="--require-signature"
+fi
+go run ./cmd/nginx-guard-release verify --dir "$artifact" $require_signature

@@ -219,6 +219,17 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 
 `nginx-guard-web` is a separate unprivileged process with an authenticated HTTP-to-daemon bridge. Its default listener is `0.0.0.0:8080`, and the CLI `--listen` flag accepts IP addresses or `localhost`. Its public operational entry point is login; all other forwarded `/api/v1` routes first validate the daemon-backed browser session. The bridge uses a fixed route allowlist, `HttpOnly`/`SameSite=Strict` session cookie, independent `SameSite=Strict` CSRF cookie, same-origin validation, JSON content-type checks, and bounded request/response bodies. The frontend provides real sign-in, dashboard, decision, system, temporary block, and allowlist views with loading, empty, error, unauthenticated, and role-limited states. The daemon remains authoritative for all authorization and audit decisions.
 
+### FR-015: Self-update and release lifecycle
+
+- The daemon may check, download, verify, and stage a signed release when `update.enabled` is true. The feature is disabled by default.
+- A release is described by a signed manifest (Ed25519) plus SHA-256 checksums. Checksum-only verification is insufficient.
+- The daemon verifies the manifest signature and every artifact checksum before staging. Unsigned, tampered, truncated, oversized, wrong-architecture, or path-traversing bundles are refused.
+- The daemon never applies an update itself. An authorized administrator requests an apply through the CLI or WebUI; the daemon writes a bounded signed authorization marker, and a root-owned `nginx-guard-update` helper re-verifies the marker and bundle before replacing files and restarting services.
+- Apply is health-gated: the helper backs up the database and current binaries/assets, stops the WebUI then the daemon, swaps the versioned layout, restarts the daemon, waits for readiness, then starts the WebUI. A failed readiness check triggers automatic rollback.
+- Apply and rollback require the `admin` role, CSRF, and explicit confirmation, and are audited.
+- The WebUI process never gains root or `CAP_NET_ADMIN`; the daemon never accepts arbitrary shell commands or filesystem paths.
+- Migrations are forward-only; rollback restores binaries only, never the schema.
+
 ### M2 policy document
 
 M2 policy files are one strict YAML document. The top-level document contains `id`, positive `version`, `limits.max_tracked_keys`, `limits.max_events_per_key`, `limits.max_paths`, default `rules`, and optional lower-case `vhosts` overrides. Each rule declares a `host` or `vhost` scope, a window between one second and one hour, one or more supported signals, and `observe_score`, `recommendation_score`, and `require_multiple_signals` decision settings. Count signal thresholds and weights are positive; status-ratio thresholds are greater than zero and no more than one; only 401, 403, 404, and 429 ratio signals are accepted. Existing policy files with unknown YAML fields or invalid bounds are rejected before daemon start.
@@ -261,6 +272,11 @@ nginx-guard user create --username USER --role admin|operator|viewer
 nginx-guard user list
 nginx-guard user disable USER
 nginx-guard user password-reset USER --password-stdin
+nginx-guard update status [--output text|json]
+nginx-guard update check [--output text|json]
+nginx-guard update download [--output text|json]
+nginx-guard update apply --yes [--output text|json]
+nginx-guard update rollback --yes [--output text|json]
 ```
 
 CLI requirements:
@@ -342,6 +358,17 @@ nftables:
 metrics:
   enabled: true
   listen: 127.0.0.1:9817
+
+update:
+  enabled: false
+  manifest_url: https://releases.example.test/nginx-guard/release.json
+  channel: stable
+  pinned_version: ""
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  check_interval: 6h
+  public_key: "" # base64 Ed25519 release public key
+  allow_prerelease: false
 ```
 
 The example management CIDR is documentation-only and must be replaced. A production config validator should warn if no management network is protected. The selected hook, priority, and topology must be verified against the host's actual firewall before apply.
@@ -487,3 +514,109 @@ The implementation must enforce these invariants:
 - [NGINX access log module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 - [Linux nftables netlink specification](https://docs.kernel.org/netlink/specs/nftables.html)
 - [Go nftables package](https://pkg.go.dev/github.com/google/nftables)
+
+## 15. Release manifest schema
+
+A release is described by a signed JSON manifest (`release.json`) and a detached Ed25519 signature (`release.json.sig`). The manifest is the signed payload; the signature is over the canonical manifest bytes with the `signature` field omitted.
+
+```json
+{
+  "schema_version": 1,
+  "version": "v1.2.3",
+  "commit": "0123456789abcdef",
+  "build_date": "2026-12-13T00:00:00Z",
+  "channel": "stable",
+  "min_schema_version": 1,
+  "max_schema_version": 5,
+  "arch": "linux/amd64",
+  "artifacts": [
+    {"name": "bin/nginx-guard", "sha256": "…", "size": 1024}
+  ],
+  "signature": "base64-ed25519-signature"
+}
+```
+
+- `schema_version` must be `1`.
+- `version` is a semantic version; `channel` is `stable` or `prerelease`.
+- `min_schema_version`/`max_schema_version` bound the compatible database schema.
+- `arch` is the target architecture (for example `linux/amd64`).
+- `artifacts[]` lists every file in the bundle with its SHA-256 and size. Names are safe relative paths; absolute paths, `..`, and duplicates are rejected.
+- `signature` is a base64 Ed25519 signature over the canonical manifest bytes (the manifest with `signature` omitted). Artifacts are sorted by name before encoding so the canonical bytes are deterministic.
+
+`release.json` includes the `signature` field and `release.json.sig` holds the same detached signature. A verifier rejects a bundle when the two signatures differ, when the signature does not verify against the pinned public key, when an artifact checksum or size does not match, or when the bundle layout is not the expected allowlisted set. The manifest and signature are excluded from the artifact list so the manifest never describes itself.
+
+The daemon pins the release public key in `update.public_key`. Key rotation uses a transition window: publish a manifest signed by the new key, distribute the new public key, then retire the old key. The private key never enters the repository; it is held only in CI secrets.
+## 16. Update state machine and configuration
+
+The update lifecycle is a single durable state machine:
+
+```text
+disabled -> idle -> checking -> available -> downloading -> staged -> applying -> applied
+                                                                          |
+                                                                          +-> failed -> rolled_back
+```
+
+- `disabled`: the feature is off (`update.enabled: false`).
+- `idle`: enabled and waiting for the next check.
+- `checking`: a manifest check is in flight.
+- `available`: a newer compatible release is available.
+- `downloading`: a verified bundle is being downloaded and staged.
+- `staged`: a verified bundle is staged and ready to apply.
+- `applying`: an admin-confirmed apply is in progress.
+- `applied`: the new version is running and ready.
+- `failed`: the apply failed; the previous version is restored.
+- `rolled_back`: an admin-confirmed rollback restored the previous version.
+
+The `update:` configuration section is opt-in and disabled by default:
+
+```yaml
+update:
+  enabled: false
+  manifest_url: https://releases.example.test/nginx-guard/release.json
+  channel: stable
+  pinned_version: ""
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  max_manifest_bytes: 1048576
+  check_interval: 6h
+  public_key: "" # base64 Ed25519 release public key
+  allow_prerelease: false
+```
+
+Validation rejects `enabled: true` without an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key, a non-absolute staging directory, a non-positive or oversized bundle bound, a non-positive or oversized manifest response bound, a check interval outside `1m..24h`, and an unsupported channel. The durable `update_state` row and append-only `update_history` table are defined in `docs/SCHEMA.md`.
+
+Staging is atomic and bounded. The daemon streams the bundle archive to a temporary file under `update.staging_dir`, bounded by `update.max_bundle_bytes`, validates the archive layout, extracts it into a temporary versioned directory, verifies every extracted file against the manifest artifacts, writes a `staged.json` marker containing the canonical manifest hash and artifact hashes, and renames the directory into `update.staging_dir/versions/<version>`. A failed download or verification removes all partial state, and concurrent staging is serialized. Staging never applies an update.
+
+The daemon exposes the update lifecycle through the versioned control API. `GET /v1/update` returns the durable lifecycle state and is readable by any authenticated role. `POST /v1/update/check` runs the bounded manifest check, and `POST /v1/update/download` verifies and stages a bundle; both require the `admin` role through `PermissionManageUpdates`, record `update.check`/`update.download` audit entries and append-only `update_history` rows, and never return the manifest URL, staging path, or raw artifact bytes. The routes are part of the WebUI forwarding allowlist. The daemon reuses the `internal/update` `Checker`, `Stager`, `Manifest`, and `UpdateRepository` primitives and never applies an update.
+
+The CLI exposes the same lifecycle through `nginx-guard update status|check|download|apply|rollback [--socket PATH] [--output text|json]`. `status` reads `GET /v1/update`; `check` calls `POST /v1/update/check`; `download` reads the release bundle from standard input and calls `POST /v1/update/download`; `apply --yes` calls `POST /v1/update/apply` with `confirm: true`; and `rollback --yes` calls `POST /v1/update/rollback` with `confirm: true`. The commands print the current version, channel, availability, staged version, and last error, never print the manifest URL or staging path, and never execute an apply or rollback themselves; the daemon authorizes the operation and the root-owned helper performs it.
+
+The WebUI exposes the same lifecycle through a dedicated `update` route. It shows the current version, staged version, channel, last check, last result, availability detail, and bounded durable history. Administrators can check the manifest, stage a selected release bundle, apply the staged release, and roll back the installed version; each action requires explicit confirmation and is authorized and audited by the daemon. Non-admins see a read-only status. The WebUI forwards `GET /v1/update`, `POST /v1/update/check`, `POST /v1/update/download`, `POST /v1/update/apply`, and `POST /v1/update/rollback` through the existing authenticated bridge. The bundle upload is streamed to the daemon as `application/octet-stream` with the browser session and CSRF headers; the WebUI process never buffers the bundle, never gains root or `CAP_NET_ADMIN`, and never applies or rolls back an update itself.
+
+The WebUI renders every durable lifecycle state (`checking`, `downloading`, `staged`, `applying`, `applied`, `failed`, `rolled_back`) with a state banner. While an update is in flight it polls `GET /v1/update` on a bounded interval and stops when the state settles; a poll failure during an in-flight state keeps the last known state and shows a waiting notice instead of a hard error, so a daemon restart during apply never shows a stale success. Apply, check, stage, and rollback controls are disabled while an update is in flight. `GET /v1/update` includes a stable, non-sensitive `last_error_code` derived from the durable last error, and the daemon sanitizes `last_error` before it leaves the daemon so no staging or install path reaches the browser. A failed apply shows the restored version and the durable rollback result in the history.
+
+On daemon start, the daemon reads the bounded `update.staging_dir/result.json` written by the privileged helper and records the outcome. A result with state `applied`, `failed`, or `rolled_back` is recorded as one append-only `update_history` row and one `update.result` audit record, and `update_state` is updated with the current version and last result. The recording is atomic and idempotent: the history ID is a stable hash of the result content, so a restart cannot duplicate the history or audit rows. The daemon removes the result file after recording and quarantines a malformed file as `result.json.invalid`. The result file never contains the manifest URL, staging path, or artifact bytes, and the audit record stores only the version, state, and detail. `GET /v1/update` includes a bounded `history` list (newest first) so operators can review the durable lifecycle without a separate route.
+
+### Authorization marker
+
+The daemon writes a bounded JSON authorization marker to `update.staging_dir/authorization.json` after an admin-confirmed apply or rollback request. The marker is the only input the root helper trusts:
+
+```json
+{
+  "schema_version": 1,
+  "operation": "apply",
+  "version": "v1.2.3",
+  "manifest_hash": "64-lowercase-hex",
+  "nonce": "opaque-random-value",
+  "issued_at": "2026-12-13T00:00:00Z",
+  "actor": "admin"
+}
+```
+
+- `schema_version` must be `1`; `operation` is `apply` or `rollback`.
+- `version` is the target semantic version; `manifest_hash` is the canonical manifest hash recorded in `staged.json`. For `operation: rollback`, `version` is the currently installed version being rolled back from and `manifest_hash` is that version's staged bundle hash; the helper restores the immediately previous versioned install and never accepts a filesystem path from the daemon.
+- `nonce` is a bounded opaque value; `issued_at` is RFC3339; `actor` is the requesting administrator.
+- The helper rejects unknown fields, a stale marker (older than 15 minutes by default), a future-dated marker (beyond one minute of clock skew), a version or hash that does not match the staged bundle, a manifest signature that does not verify against the pinned public key, an artifact checksum mismatch, and any unexpected staged file.
+- The helper reads the pinned Ed25519 release public key from the fixed root-owned `/etc/nginx-guard/update-public-key`. It never accepts an arbitrary key path, command, or shell fragment.
+- The helper validates the pinned key file: it must be a regular file, must not be group- or world-writable, and, when the helper runs as root, must be owned by root. After copying the verified bundle into the versioned layout, the helper re-verifies the installed binaries, WebUI assets, and systemd units against the signed manifest before flipping the `current` symlinks and running `systemctl daemon-reload`, closing the TOCTOU window between the initial verification and the copy from the daemon-writable staging directory.
+- UPD-030 implements the marker schema and the helper verification gate. UPD-031 implements the apply procedure: after re-verification the helper stops the WebUI then the daemon, backs up the SQLite database and its sidecars into `/var/backups/nginx-guard/<timestamp>/`, installs the verified bundle into `versions/<version>`, atomically flips the `current` symlinks, installs changed units, runs `systemctl daemon-reload`, starts the daemon, polls `/readyz` with a bounded timeout, then starts the WebUI. A failed readiness check restores the previous version, restarts both services, and writes a bounded `result.json`; applying the already-current version is a no-op. The helper never opens SQLite, never invokes a shell, and never flushes firewall state. UPD-032 implements the daemon apply authorization route and marker writer: `POST /v1/update/apply` requires `admin`, CSRF for browser peers, and an explicit `confirm: true` body; the daemon re-verifies the staged bundle, writes the bounded marker atomically, records `update.apply` audit and history, and moves the durable state to `applying`. UPD-034 implements admin rollback and bounded retention: `POST /v1/update/rollback` requires `admin`, CSRF for browser peers, and `confirm: true`; the daemon requires durable state `applied`, re-verifies the staged bundle for the currently installed version, writes a bounded `operation: rollback` marker, records `update.rollback` audit and history, and moves the durable state to `applying`. The helper's `Applier.Rollback` restores the immediately previous versioned install, backs up the database, flips the `current` symlinks, restarts the daemon, waits for readiness, then starts the WebUI; a failed readiness check restores the version it rolled back from. `Applier.pruneVersions` retains the current and one previous version under the binary, asset, and staging roots and removes older safe version directories, bounded to 16 removals per root. `nginx-guard update rollback --yes` is the typed CLI client. Migrations remain forward-only; rollback restores binaries only.

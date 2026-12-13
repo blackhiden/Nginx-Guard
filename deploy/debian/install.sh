@@ -70,7 +70,7 @@ RELEASE_DIR=$(CDPATH= cd -- "$RELEASE_DIR" && pwd) || fail "cannot access releas
 [ -f /etc/debian_version ] || fail 'this installer supports Debian-based systems only'
 [ -d /run/systemd/system ] || fail 'systemd is not running; install from a booted systemd host'
 
-for command_name in getent groupadd useradd usermod id install chown chmod cp find grep awk sed systemctl systemd-tmpfiles systemd-analyze mktemp dirname mv rm; do
+for command_name in getent groupadd useradd usermod id install chown chmod cp find grep awk sed head ln systemctl systemd-tmpfiles systemd-analyze mktemp dirname mv rm; do
     command -v "$command_name" >/dev/null 2>&1 || fail "required command not found: $command_name"
 done
 
@@ -78,13 +78,22 @@ for required_file in \
     bin/nginx-guard bin/nginx-guardd bin/nginx-guard-web \
     web/index.html configs/config.example.yaml \
     configs/policies.d/web-abuse-default.example.yaml \
-    nginx-guardd.service nginx-guard-web.service nginx-guard.tmpfiles; do
+    nginx-guardd.service nginx-guard-web.service nginx-guard.tmpfiles \
+    BUILD-METADATA; do
     [ -f "$RELEASE_DIR/$required_file" ] || fail "release bundle is missing $required_file"
 done
 for binary in nginx-guard nginx-guardd nginx-guard-web; do
     [ -x "$RELEASE_DIR/bin/$binary" ] || fail "release binary is not executable: $binary"
 done
 [ -z "$(find "$RELEASE_DIR/web" -type l -print -quit)" ] || fail 'WebUI asset bundle must not contain symbolic links'
+
+VERSION=$(sed -n 's/^version=//p' "$RELEASE_DIR/BUILD-METADATA" | head -n 1)
+[ -n "$VERSION" ] || fail 'release bundle is missing a version in BUILD-METADATA'
+case "$VERSION" in
+    *[!A-Za-z0-9._-]*) fail "release version contains unsafe characters: $VERSION" ;;
+esac
+BIN_VERSION_DIR=$BIN_DIR/versions/$VERSION
+ASSET_VERSION_DIR=$ASSET_DIR/versions/$VERSION
 
 NOLOGIN=/usr/sbin/nologin
 [ -x "$NOLOGIN" ] || fail "required no-login shell not found: $NOLOGIN"
@@ -147,28 +156,39 @@ WEB_UID=$(id -u "$WEB_USER")
 [ ! -L /usr/share/nginx-guard ] || fail '/usr/share/nginx-guard must not be a symbolic link'
 [ ! -L "$ASSET_DIR" ] || fail "$ASSET_DIR must not be a symbolic link"
 for path in \
-    "$BIN_DIR/nginx-guard" "$BIN_DIR/nginx-guardd" "$BIN_DIR/nginx-guard-web" \
     /etc/systemd/system/nginx-guardd.service \
     /etc/systemd/system/nginx-guard-web.service \
     /usr/lib/tmpfiles.d/nginx-guard.conf \
     /run/nginx-guard /var/lib/nginx-guard; do
     [ ! -L "$path" ] || fail "$path must not be a symbolic link"
 done
-[ -z "$(find "$ASSET_DIR" -type l -print -quit 2>/dev/null || true)" ] || \
+[ -z "$(find "$ASSET_VERSION_DIR" -type l -print -quit 2>/dev/null || true)" ] || \
     fail 'installed WebUI assets must not contain symbolic links'
-install -d -o root -g root -m 0755 "$BIN_DIR" /usr/share/nginx-guard
-install -d -o root -g root -m 0755 "$ASSET_DIR"
+install -d -o root -g root -m 0755 "$BIN_DIR" "$BIN_DIR/versions" /usr/share/nginx-guard
+install -d -o root -g root -m 0755 "$ASSET_DIR" "$ASSET_DIR/versions"
+install -d -o root -g root -m 0755 "$BIN_VERSION_DIR" "$ASSET_VERSION_DIR"
 install -d -o root -g "$SERVICE_GROUP" -m 0750 "$CONFIG_DIR" "$POLICY_DIR"
 chown root:"$SERVICE_GROUP" "$CONFIG_DIR" "$POLICY_DIR"
 chmod 0750 "$CONFIG_DIR" "$POLICY_DIR"
 
-install -o root -g root -m 0755 "$RELEASE_DIR/bin/nginx-guard" "$BIN_DIR/nginx-guard"
-install -o root -g root -m 0755 "$RELEASE_DIR/bin/nginx-guardd" "$BIN_DIR/nginx-guardd"
-install -o root -g root -m 0755 "$RELEASE_DIR/bin/nginx-guard-web" "$BIN_DIR/nginx-guard-web"
-cp -R "$RELEASE_DIR/web/." "$ASSET_DIR/"
-chown -R root:root "$ASSET_DIR"
-find "$ASSET_DIR" -type d -exec chmod 0755 {} +
-find "$ASSET_DIR" -type f -exec chmod 0644 {} +
+install -o root -g root -m 0755 "$RELEASE_DIR/bin/nginx-guard" "$BIN_VERSION_DIR/nginx-guard"
+install -o root -g root -m 0755 "$RELEASE_DIR/bin/nginx-guardd" "$BIN_VERSION_DIR/nginx-guardd"
+install -o root -g root -m 0755 "$RELEASE_DIR/bin/nginx-guard-web" "$BIN_VERSION_DIR/nginx-guard-web"
+cp -R "$RELEASE_DIR/web/." "$ASSET_VERSION_DIR/"
+chown -R root:root "$ASSET_VERSION_DIR"
+find "$ASSET_VERSION_DIR" -type d -exec chmod 0755 {} +
+find "$ASSET_VERSION_DIR" -type f -exec chmod 0644 {} +
+
+flip_current() {
+    link=$1
+    target=$2
+    temp=$link.tmp
+    rm -f -- "$temp"
+    ln -s "$target" "$temp"
+    mv -T -- "$temp" "$link"
+}
+flip_current "$BIN_DIR/current" "versions/$VERSION"
+flip_current "$ASSET_DIR/current" "versions/$VERSION"
 
 if [ ! -e "$POLICY_DIR/web-abuse-default.yaml" ]; then
     [ ! -L "$POLICY_DIR/web-abuse-default.yaml" ] || fail 'default policy path must not be a symbolic link'
@@ -197,7 +217,7 @@ if [ -e "$CONFIG_FILE" ]; then
     done
     chown root:"$SERVICE_GROUP" "$CONFIG_FILE"
     chmod 0640 "$CONFIG_FILE"
-    "$BIN_DIR/nginx-guard" config validate --file "$CONFIG_FILE" >/dev/null || \
+    "$BIN_DIR/current/nginx-guard" config validate --file "$CONFIG_FILE" >/dev/null || \
         fail 'existing configuration validation failed; services were not activated'
 else
     TEMP_CONFIG=$(mktemp "$CONFIG_DIR/.config.yaml.XXXXXX")
@@ -212,7 +232,7 @@ else
         "$RELEASE_DIR/configs/config.example.yaml" > "$TEMP_CONFIG"
     chown root:"$SERVICE_GROUP" "$TEMP_CONFIG"
     chmod 0640 "$TEMP_CONFIG"
-    "$BIN_DIR/nginx-guard" config validate --file "$TEMP_CONFIG" >/dev/null || \
+    "$BIN_DIR/current/nginx-guard" config validate --file "$TEMP_CONFIG" >/dev/null || \
         fail 'configuration validation failed; no services were activated'
     mv "$TEMP_CONFIG" "$CONFIG_FILE"
     TEMP_CONFIG=
@@ -252,5 +272,5 @@ printf 'WebUI listener: 0.0.0.0:8080 (all IPv4 interfaces)\n'
 printf 'Open the WebUI at http://<server-address>:8080/ from a reachable network.\n'
 printf 'WARNING: WebUI traffic is plaintext HTTP. Restrict port 8080 to trusted networks or use a TLS-terminating reverse proxy; do not expose it directly to the public Internet.\n'
 printf '\nBootstrap the first WebUI administrator using the reserved CLI identity:\n'
-printf '  sudo -u %s %s/nginx-guard user bootstrap --username ADMIN --password-stdin\n' "$CLI_USER" "$BIN_DIR"
+printf '  sudo -u %s %s/current/nginx-guard user bootstrap --username ADMIN --password-stdin\n' "$CLI_USER" "$BIN_DIR"
 printf 'The password is read from standard input. The installer does not create credentials.\n'

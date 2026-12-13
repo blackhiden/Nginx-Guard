@@ -171,3 +171,119 @@ The selected M7 slice was validated without host firewall, Nginx, service, or ca
 - daemon decision enrichment while preserving the existing `allow` action and zero score.
 
 The feed is local-file only in this slice. No outbound request, credential, retry, external action, or new dependency exists. Feed state is in memory and no SQLite migration was added. An enabled feed without a valid snapshot marks status/diagnostics degraded, but does not alter readiness's firewall safety gates or authorize any mutation. The M7 slice is complete for its selected exit criteria; the remaining M7 candidates and the open M5/M6/M2 gates are not claimed complete.
+
+## M8 Phase U1 signed release pipeline validation (UPD-013)
+
+The signed release pipeline was validated on the development host without installing a service, changing Nginx, changing the host firewall, or granting a new host capability:
+
+- `sh -n deploy/release/build.sh deploy/release/verify.sh` passed.
+- `./deploy/release/build.sh` built all three binaries and the WebUI and wrote `dist/release.json` with the SHA-256 and size of every bundle artifact. Without a signing key it wrote an unsigned manifest and printed a warning.
+- `./deploy/release/verify.sh dist` passed and verified every artifact checksum and the allowlisted bundle layout.
+- A throwaway Ed25519 key signed the bundle and `NGINX_GUARD_PUBLIC_KEY=... ./deploy/release/verify.sh dist` verified the signature and checksums.
+- Appending bytes to a copied binary was rejected with an artifact size mismatch.
+- Replacing `release.json.sig` with an invalid signature was rejected.
+- Verifying with a different public key was rejected with a signature verification failure.
+- `go test ./cmd/nginx-guard-release/... ./deploy/ ./internal/update/` passed, including sign/verify, tampered artifact, tampered signature, mismatched signature, and unsigned-manifest tests.
+- `go test ./...` and `go vet ./...` passed.
+
+The CI workflow was not executed from this repository. The workflow now requires the `NGINX_GUARD_SIGNING_KEY` secret, writes it to `$RUNNER_TEMP` with `umask 077`, signs the manifest, verifies the signature and checksums, runs the two tamper checks, and publishes `release.json` and `release.json.sig` with the tarball and checksum. The private key is never committed or uploaded. The release workflow has not yet published a release from this repository.
+
+## M8 Phase U5 end-to-end update lifecycle validation (UPD-052)
+
+The full update lifecycle was validated on the development host inside a disposable private user and mount namespace. The test never installed a system service, changed Nginx, changed the host firewall, or granted a new host capability.
+
+Command:
+
+```bash
+go test ./tests/update/... -run TestUpdateLifecycleEndToEnd -v
+```
+
+Result: `PASS` (`ok github.com/nginx-guard/nginx-guard/tests/update`). The verbose child output showed the production helper completing both operations:
+
+```text
+privileged helper: completed update operation for v1.1.0
+privileged helper: completed update operation for v1.1.0
+```
+
+The test re-executes itself under `unshare --user --map-root-user --mount --propagation private` and mounts disposable tmpfs filesystems over `/var`, `/usr/libexec`, `/usr/share`, and `/etc`. Inside that namespace it:
+
+1. Installs the current `v1.0.0` versioned layout (`versions/v1.0.0` plus `current` symlinks) and its systemd units.
+2. Creates the SQLite database through the production migration runner, seeds a durable `update_state` row and an audit sentinel, checkpoints the WAL, and records the schema version and migration count.
+3. Publishes a signed `v1.1.0` bundle with a throwaway Ed25519 key, writes the pinned public key to `/etc/nginx-guard/update-public-key`, and writes the signed manifest source.
+4. Runs the production `update.Checker` and asserts `available` for the newer compatible release.
+5. Runs the production `update.Stager` and asserts the bundle is verified and staged atomically.
+6. Runs the real `nginx-guard-update` helper binary with a bounded authorization marker. The helper re-verifies the marker, manifest signature, and every artifact checksum, backs up the database, installs `versions/v1.1.0`, flips the `current` symlinks, installs the changed units, runs `systemctl daemon-reload`, starts the daemon, polls the real loopback `/readyz` endpoint, then starts the WebUI.
+7. Asserts the applied result, the new `current` version, the installed unit, the retained versions, the database backup, and the unchanged live database.
+8. Runs the helper again with a rollback marker and asserts the restored `v1.0.0` version, the `rolled_back` result, the database backup, and the unchanged live database.
+9. Reopens the database through the production migration runner and asserts the schema version and migration count are unchanged, the audit sentinel survives, and the seeded `update_state` row is intact. This confirms the database is preserved and migrations are forward-only.
+
+The test uses a fixed-argument fake `systemctl` because systemd is not run inside the user namespace, and a local HTTP readiness endpoint on `127.0.0.1:9817` because the helper polls the documented fixed readiness URL. The helper binary is built with `CGO_ENABLED=0` so it runs after `/etc` is hidden. The test skips when `unshare`, `go`, or the readiness port is unavailable; it never falls back to the developer or production host paths.
+
+Limitations: this is a disposable namespace test, not a full VM or a real systemd boot. It does not exercise a real service manager, a real daemon process, or a real WebUI process. The existing `internal/update` tests cover the failure, tamper, and readiness-failure paths; this test covers the successful end-to-end lifecycle and the database/migration invariants.
+
+## M8 final verification and integration pass
+
+This pass re-ran the complete M8 self-update verification against the exit criteria and the Update release gate on the development host. It installed no system service, changed no Nginx configuration, changed no host firewall state, and granted no new host capability. The release build used a throwaway Ed25519 key generated only for this run; the key was deleted afterward and never entered the repository.
+
+### Command results
+
+| Command | Result |
+|---|---|
+| `gofmt -l ./cmd ./internal ./tests` | Clean (no output, exit 0) |
+| `go test ./...` | Pass (all packages `ok`) |
+| `go test -race ./...` | Pass (exit 0) |
+| `go vet ./...` | Pass (exit 0) |
+| `go build ./...` | Pass (exit 0) |
+| `make verify` | Pass (exit 0; Go vet + Go tests + frontend tests) |
+| `pnpm --dir web format` | Exit 0; corrected pre-existing line-wrap drift in `web/src/main.ts` and `web/src/main.test.ts` (formatting only) |
+| `pnpm --dir web lint` | Pass (exit 0) |
+| `pnpm --dir web test` | Pass (19 tests) |
+| `pnpm --dir web build` | Pass (exit 0) |
+| `sh -n deploy/release/build.sh deploy/release/verify.sh deploy/debian/install.sh` | Pass (exit 0) |
+| `systemd-analyze verify deploy/systemd/*.service deploy/update/*.service` | Only the expected missing-executable warnings for the not-installed `current/` binaries and helper; no unit syntax or directive errors |
+| `./deploy/release/build.sh && ./deploy/release/verify.sh dist` | Pass with a throwaway signing key; `dist/` removed afterward |
+
+The `systemd-analyze verify` exit status is non-zero only because the units reference `/usr/libexec/nginx-guard/current/...` and `/usr/libexec/nginx-guard/nginx-guard-update`, which are not installed on this development host. This matches the previously recorded M6/UPD-030 result and is not a unit defect.
+
+### Exit-criteria evidence
+
+| Exit criterion | Result | Evidence |
+|---|---|---|
+| Signed manifest + checksums verify | Pass | Signed `release.json` + `release.json.sig` built and verified with `NGINX_GUARD_PUBLIC_KEY`; `TestManifestSignAndVerify`, `TestVerifyManifestAcceptsSignedManifest`, `TestVerifyBundleAcceptsMatchingFiles` |
+| Tampered/unsigned/oversized/wrong-arch/path-traversing bundles refused | Pass | Manual tamper: appended artifact byte → size mismatch; replaced `release.json.sig` → signatures differ; wrong public key → signature verification failed. Unit tests: `TestManifestVerifyRejectsTamperedPayload`, `TestVerifyArtifactRejectsOversizedArtifact`, `TestValidateBundleArchiveRejectsTraversal`, `TestValidateBundleArchiveRejectsOversizedFile`, `TestStagerRejectsOversizedBundle`, `TestCheckerReportsOversizedResponse`, checker `arch mismatch` case |
+| Apply only after explicit admin confirmation and audited | Pass | `TestUpdateApplyRouteRequiresAdminCSRFAndConfirmation`, `TestApplyUpdateRequiresExplicitConfirmation`, `TestApplyUpdateWritesBoundedAuthorizationMarker`, `TestRollbackUpdateRequiresExplicitConfirmation`, `TestRollbackUpdateWritesRollbackMarker` |
+| Failed readiness auto-rolls back | Pass | `TestApplierRollsBackOnReadinessFailure`, `TestApplierRollbackRestoresOnReadinessFailure` |
+| WebUI never gains root/`CAP_NET_ADMIN`; daemon never accepts arbitrary shell/paths | Pass | `nginx-guard-web.service` runs as `nginx-guard-web` with an empty `CapabilityBoundingSet=`; helper runs fixed `--staging-dir`/`--marker` args only; `TestServiceArtifactsKeepPrivilegeInTheDaemonOnly`, `TestUpdateHelperUnitsAreNarrowAndRootOwned`, `TestUpdateHelperHasNoShellPath`, `TestApplyUpdateRejectsStagedPathOutsideStagingDirectory` |
+| DB backup + forward-only migration preflight part of apply | Pass | `TestApplierAbortsBeforeSwapWhenBackupFails`, `TestApplierBackupIncludesDatabaseSidecars`; `TestUpdateLifecycleEndToEnd` asserts the schema version and migration count are unchanged and seeded rows survive |
+| `update.enabled` false by default | Pass | `configs/config.example.yaml` ships `enabled: false`; the Debian installer copies that file and only overrides socket/database/UIDs/mode/topology/nftables, preserving `update.enabled: false` |
+| Daemon `update.public_key` and helper key match the release key | Pass (procedure) | `verify.sh` with `--require-signature` verified the throwaway key; the runbook requires the same base64 key in `update.public_key` and `/etc/nginx-guard/update-public-key` |
+| Operator can disable the feature and stop the `.path` unit | Pass (documented) | `docs/OPERATIONS.md` "Emergency stop" disables `nginx-guard-update.path`, sets `update.enabled: false`, and removes the marker |
+| Apply/rollback/emergency-stop runbook reviewed; DB restore path tested | Pass (documented) | `docs/OPERATIONS.md` self-update runbook; the e2e test exercises the database backup and forward-only migration invariants |
+
+The end-to-end lifecycle test also passed in this pass:
+
+```bash
+go test ./tests/update/... -run TestUpdateLifecycleEndToEnd -v
+```
+
+Result: `PASS` (`ok github.com/nginx-guard/nginx-guard/tests/update`), with the production helper completing both the apply and rollback operations for `v1.1.0`.
+
+### Findings and limitations
+
+- The committed `web/src/main.ts` and `web/src/main.test.ts` were not Prettier-formatted; the required `pnpm --dir web format` command rewrapped a few long lines. The change is formatting only and is retained so the tree matches the formatter output.
+- The release build requires `NGINX_GUARD_VERSION`; the pass supplied `v0.1.0`, the current commit, and a UTC build date, matching `docs/RELEASE.md`.
+- The CI release workflow was not executed from this repository; the local signed build/verify and the tamper checks stand in for it.
+- The release bundle and Debian installer still do not package the `nginx-guard-update` helper, its units, or the public-key file; this remains the documented packaging gap (see `docs/ARCHITECTURE.md` §15 and `docs/RELEASE.md`).
+- The e2e test is a disposable namespace test, not a real systemd boot or VM; it does not exercise a real service manager, daemon process, or WebUI process.
+
+### Gate status update
+
+| Gate | Status | Reason |
+|---|---|---|
+| M8 signed manifest + checksum verification | Passed | Signed build verified with a pinned public key; tamper/wrong-key refused |
+| M8 bundle refusal (tampered/unsigned/oversized/wrong-arch/path-traversal) | Passed | Manual tamper checks and unit tests |
+| M8 admin-confirmed, audited apply | Passed | Control-route and service tests |
+| M8 readiness-gated automatic rollback | Passed | Applier tests |
+| M8 privilege boundary (no WebUI root/`CAP_NET_ADMIN`, no arbitrary shell/paths) | Passed | Unit files and deploy tests |
+| M8 database backup + forward-only migration preflight | Passed | Applier tests and e2e test |
+| M8 helper/units/key packaging in release bundle | Open (documented) | Release bundle and installer do not yet package the helper, units, or key file |

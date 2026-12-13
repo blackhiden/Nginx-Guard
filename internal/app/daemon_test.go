@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +13,7 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
 	"github.com/nginx-guard/nginx-guard/internal/mitigation"
 	"github.com/nginx-guard/nginx-guard/internal/policy"
+	"github.com/nginx-guard/nginx-guard/internal/store"
 )
 
 func TestNewUsesDurableObserveModeForFreshDatabase(t *testing.T) {
@@ -169,5 +172,74 @@ func TestModeTransitionPersistsAndAuditsManualMode(t *testing.T) {
 	var operation string
 	if err := restarted.database.QueryRow("SELECT operation FROM audit_log WHERE operation = 'policy.mode.change'").Scan(&operation); err != nil {
 		t.Fatalf("read mode audit: %v", err)
+	}
+}
+
+func TestUpdateServiceDisabledByDefault(t *testing.T) {
+	t.Parallel()
+
+	configuration := config.Config{
+		Runtime: config.RuntimeConfig{Mode: config.ModeObserve, Database: filepath.Join(t.TempDir(), "guard.db")},
+		Policy:  config.PolicyConfig{DefaultBanDuration: time.Minute, MaximumActiveBans: 1},
+	}
+	daemon, err := New(context.Background(), configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+
+	status, err := daemon.UpdateStatus(context.Background())
+	if err != nil {
+		t.Fatalf("UpdateStatus() returned an error: %v", err)
+	}
+	if status.Enabled || status.State != store.UpdateStateDisabled {
+		t.Fatalf("UpdateStatus() = %#v, want disabled", status)
+	}
+	if _, err := daemon.CheckUpdate(context.Background(), mitigation.Actor{ID: "local:1000"}, "check"); !errors.Is(err, ErrUpdateDisabled) {
+		t.Fatalf("CheckUpdate() error = %v, want ErrUpdateDisabled", err)
+	}
+	if _, err := daemon.DownloadUpdate(context.Background(), mitigation.Actor{ID: "local:1000"}, "download", strings.NewReader("bundle")); !errors.Is(err, ErrUpdateDisabled) {
+		t.Fatalf("DownloadUpdate() error = %v, want ErrUpdateDisabled", err)
+	}
+	if _, err := daemon.ApplyUpdate(context.Background(), mitigation.Actor{ID: "local:1000"}, "apply", true); !errors.Is(err, ErrUpdateDisabled) {
+		t.Fatalf("ApplyUpdate() error = %v, want ErrUpdateDisabled", err)
+	}
+}
+
+func TestUpdateStatusReturnsDurableStateWithoutPaths(t *testing.T) {
+	t.Parallel()
+
+	configuration := config.Config{
+		Runtime: config.RuntimeConfig{Mode: config.ModeObserve, Database: filepath.Join(t.TempDir(), "guard.db")},
+		Policy:  config.PolicyConfig{DefaultBanDuration: time.Minute, MaximumActiveBans: 1},
+	}
+	daemon, err := New(context.Background(), configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+
+	if err := daemon.repositories.Update.SetState(context.Background(), store.UpdateState{
+		CurrentVersion: "v1.0.0",
+		StagedVersion:  "v1.1.0",
+		StagedPath:     "/var/lib/nginx-guard/updates/versions/v1.1.0",
+		State:          store.UpdateStateStaged,
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SetState() returned an error: %v", err)
+	}
+	status, err := daemon.UpdateStatus(context.Background())
+	if err != nil {
+		t.Fatalf("UpdateStatus() returned an error: %v", err)
+	}
+	if status.StagedVersion != "v1.1.0" || status.State != store.UpdateStateStaged {
+		t.Fatalf("UpdateStatus() = %#v, want staged v1.1.0", status)
+	}
+	encoded, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "/var/lib") {
+		t.Fatalf("UpdateStatus() exposed a filesystem path: %s", encoded)
 	}
 }

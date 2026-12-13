@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nginx-guard/nginx-guard/internal/app"
 	"github.com/nginx-guard/nginx-guard/internal/control"
 )
 
@@ -198,6 +199,106 @@ func TestAuthenticatedHTTPBridgeForwardsOnlyAfterSessionValidation(t *testing.T)
 	}
 	if third.Header.Get(control.SessionHeader) != "opaque-session" || third.Header.Get(control.CSRFHeader) != "opaque-csrf" {
 		t.Fatalf("block forwarding headers are incomplete")
+	}
+}
+
+func TestHTTPBridgeForwardsUpdateStatusAndStreamsBundle(t *testing.T) {
+	t.Parallel()
+
+	socketPath := filepath.Join(t.TempDir(), "daemon.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan *http.Request, 8)
+	bodies := make(chan string, 8)
+	server := &http.Server{Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		request.Body.Close()
+		requestCopy := request.Clone(context.Background())
+		requestCopy.Body = io.NopCloser(strings.NewReader(string(body)))
+		requests <- requestCopy
+		bodies <- string(body)
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/v1/auth/session":
+			if request.Header.Get(control.SessionHeader) != "opaque-session" {
+				writer.WriteHeader(http.StatusUnauthorized)
+				_, _ = writer.Write([]byte(`{"code":"unauthenticated","message":"authentication is required"}`))
+				return
+			}
+			_ = json.NewEncoder(writer).Encode(control.SessionResponse{Principal: control.PrincipalResponse{UserID: "admin", Role: "admin", SessionID: "session-id"}})
+		case "/v1/update":
+			_ = json.NewEncoder(writer).Encode(control.UpdateStatusResponse{Update: app.UpdateStatus{Enabled: true, State: "staged", CurrentVersion: "v1.0.0", StagedVersion: "v1.1.0", Channel: "stable"}})
+		case "/v1/update/download":
+			if request.Header.Get(control.SessionHeader) != "opaque-session" || request.Header.Get(control.CSRFHeader) != "opaque-csrf" {
+				writer.WriteHeader(http.StatusForbidden)
+				_, _ = writer.Write([]byte(`{"code":"csrf_invalid","message":"the request could not be validated"}`))
+				return
+			}
+			_ = json.NewEncoder(writer).Encode(control.UpdateDownloadResponse{Download: app.UpdateDownloadResult{State: "staged", Version: "v1.1.0"}})
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		context, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(context)
+		<-serveDone
+	})
+	client, err := control.NewClient(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetsDirectory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(assetsDirectory, "index.html"), []byte("<main>nginx-guard</main>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler := newHandler(assetsDirectory, client)
+
+	status := httptest.NewRequest(http.MethodGet, "/api/v1/update", nil)
+	status.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "opaque-session"})
+	statusResponse := httptest.NewRecorder()
+	handler.ServeHTTP(statusResponse, status)
+	if statusResponse.Code != http.StatusOK || !strings.Contains(statusResponse.Body.String(), `"staged_version":"v1.1.0"`) {
+		t.Fatalf("update status response = %d %q", statusResponse.Code, statusResponse.Body.String())
+	}
+
+	bundle := "verified-bundle-bytes"
+	download := httptest.NewRequest(http.MethodPost, "/api/v1/update/download", strings.NewReader(bundle))
+	download.Host = "ui.example.test"
+	download.Header.Set("Origin", "http://ui.example.test")
+	download.Header.Set("Content-Type", "application/octet-stream")
+	download.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "opaque-session"})
+	download.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "opaque-csrf"})
+	downloadResponse := httptest.NewRecorder()
+	handler.ServeHTTP(downloadResponse, download)
+	if downloadResponse.Code != http.StatusOK || !strings.Contains(downloadResponse.Body.String(), `"version":"v1.1.0"`) {
+		t.Fatalf("update download response = %d %q", downloadResponse.Code, downloadResponse.Body.String())
+	}
+
+	first := <-requests
+	firstBody := <-bodies
+	second := <-requests
+	secondBody := <-bodies
+	third := <-requests
+	thirdBody := <-bodies
+	fourth := <-requests
+	fourthBody := <-bodies
+	if first.URL.Path != "/v1/auth/session" || second.URL.Path != "/v1/update" || third.URL.Path != "/v1/auth/session" || fourth.URL.Path != "/v1/update/download" {
+		t.Fatalf("forwarded paths = %s, %s, %s, %s", first.URL.Path, second.URL.Path, third.URL.Path, fourth.URL.Path)
+	}
+	if firstBody != "" || secondBody != "" || thirdBody != "" {
+		t.Fatalf("unexpected forwarded bodies = %q, %q, %q", firstBody, secondBody, thirdBody)
+	}
+	if fourthBody != bundle {
+		t.Fatalf("forwarded bundle = %q, want %q", fourthBody, bundle)
+	}
+	if fourth.Header.Get(control.SessionHeader) != "opaque-session" || fourth.Header.Get(control.CSRFHeader) != "opaque-csrf" {
+		t.Fatalf("download forwarding headers are incomplete")
 	}
 }
 

@@ -26,6 +26,7 @@ type Config struct {
 	NFTables    NFTablesConfig           `yaml:"nftables"`
 	Metrics     MetricsConfig            `yaml:"metrics"`
 	ThreatIntel ThreatIntelligenceConfig `yaml:"threat_intelligence"`
+	Update      UpdateConfig             `yaml:"update"`
 }
 
 // RuntimeConfig contains daemon-local paths and safe operating mode.
@@ -112,4 +113,18 @@ type ThreatIntelligenceConfig struct {
 	ReloadInterval time.Duration `yaml:"reload_interval"`
 	MaxIndicators  int           `yaml:"max_indicators"`
 	MaxRecordBytes int           `yaml:"max_record_bytes"`
+}
+
+// UpdateConfig describes the optional signed self-update lifecycle.
+type UpdateConfig struct {
+	Enabled          bool          `yaml:"enabled"`
+	ManifestURL      string        `yaml:"manifest_url"`
+	Channel          string        `yaml:"channel"`
+	PinnedVersion    string        `yaml:"pinned_version"`
+	StagingDir       string        `yaml:"staging_dir"`
+	MaxBundleBytes   int64         `yaml:"max_bundle_bytes"`
+	MaxManifestBytes int64         `yaml:"max_manifest_bytes"`
+	CheckInterval    time.Duration `yaml:"check_interval"`
+	PublicKey        string        `yaml:"public_key"`
+	AllowPrerelease  bool          `yaml:"allow_prerelease"`
 }

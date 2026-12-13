@@ -1,0 +1,33 @@
+[Unit]
+Description=nginx-guard privileged update helper
+Documentation=file:/usr/share/doc/nginx-guard/OPERATIONS.md
+After=local-fs.target
+ConditionPathExists=/var/lib/nginx-guard/updates/authorization.json
+ConditionPathExists=/etc/nginx-guard/update-public-key
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/libexec/nginx-guard/nginx-guard-update --staging-dir /var/lib/nginx-guard/updates --marker /var/lib/nginx-guard/updates/authorization.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# The helper talks to systemd over a Unix socket and polls the daemon's
+# loopback readiness endpoint (http://127.0.0.1:9817/readyz) over TCP, so it
+# needs AF_UNIX plus the loopback address families. It never makes an outbound
+# network connection.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/usr/libexec/nginx-guard /usr/share/nginx-guard/web /var/lib/nginx-guard/updates /var/backups/nginx-guard /etc/systemd/system
+ReadOnlyPaths=/etc/nginx-guard
+UMask=0077

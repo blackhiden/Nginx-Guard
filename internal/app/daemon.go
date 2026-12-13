@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"maps"
 	"net/netip"
 	"os"
@@ -24,6 +26,7 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/event"
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
 	firenftables "github.com/nginx-guard/nginx-guard/internal/firewall/nftables"
+	"github.com/nginx-guard/nginx-guard/internal/logging"
 	"github.com/nginx-guard/nginx-guard/internal/metrics"
 	"github.com/nginx-guard/nginx-guard/internal/mitigation"
 	"github.com/nginx-guard/nginx-guard/internal/pipeline"
@@ -38,6 +41,7 @@ import (
 // Daemon owns daemon-local dependencies and read-only foundation services.
 type Daemon struct {
 	configuration    config.Config
+	logger           *slog.Logger
 	database         *sql.DB
 	repositories     *sqlitestore.Repositories
 	authentication   *auth.Service
@@ -59,6 +63,7 @@ type Daemon struct {
 	disabler         firewall.FoundationDisabler
 	firewallOn       bool
 	reconciliation   ReconciliationStatus
+	updateService    *UpdateService
 
 	mu             sync.RWMutex
 	modeMu         sync.RWMutex
@@ -94,11 +99,29 @@ type metricCounters struct {
 const maxEventSnapshot = 500
 
 // New opens daemon-owned dependencies and runs migrations before serving requests.
+// It builds a structured logger from the configured runtime log level.
 func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
+	level := strings.TrimSpace(configuration.Runtime.LogLevel)
+	if level == "" {
+		level = "info"
+	}
+	logger, err := logging.New(level, os.Stderr)
+	if err != nil {
+		return nil, err
+	}
+	return NewWithLogger(ctx, configuration, logger)
+}
+
+// NewWithLogger is New with an explicit structured logger for daemon diagnostics.
+func NewWithLogger(ctx context.Context, configuration config.Config, logger *slog.Logger) (*Daemon, error) {
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
 	firewallPlan, err := buildFirewallPlan(configuration)
 	if err != nil {
 		return nil, fmt.Errorf("build firewall plan: %w", err)
 	}
+	logger.Debug("firewall_plan_built", firewallPlanLogArgs(firewallPlan)...)
 
 	database, err := sqlitestore.Open(ctx, configuration.Runtime.Database)
 	if err != nil {
@@ -127,6 +150,11 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 	}
 
 	repositories := sqlitestore.NewRepositories(database)
+	updateService, err := buildUpdateService(configuration.Update, repositories.Update, repositories.Audit)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
 	operatingMode, err := repositories.Mode.Get(ctx)
 	if err != nil {
 		database.Close()
@@ -182,6 +210,7 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 	}
 	daemon := &Daemon{
 		configuration:    configuration,
+		logger:           logger,
 		database:         database,
 		repositories:     repositories,
 		authentication:   authentication,
@@ -198,9 +227,13 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		automaticBatch:   automaticBatch,
 		firewallPlan:     firewallPlan,
 		firewallOn:       configuration.NFTables.Enabled,
+		updateService:    updateService,
 		sources:          initialSourceHealth(configuration.Sources),
 		sourceCounters:   initialSourceCounters(configuration.Sources),
 		metricCounters:   initialMetricCounters(),
+	}
+	if err := daemon.updateService.Recover(ctx); err != nil {
+		logger.Debug("update_recovery_failed", slog.String("error", err.Error()))
 	}
 	if configuration.ThreatIntel.Enabled {
 		_ = daemon.threatIntel.Reload()
@@ -211,11 +244,22 @@ func New(ctx context.Context, configuration config.Config) (*Daemon, error) {
 		daemon.disabler = adapter
 		if err := daemon.mitigation.Recover(ctx, mitigation.Actor{ID: "daemon"}); err != nil {
 			daemon.setRecoveryError(err)
+			logger.Debug("firewall_recovery_failed", slog.String("error", err.Error()))
 		}
 	}
 	if _, err := daemon.Reconcile(ctx); err != nil {
 		daemon.setRecoveryError(err)
+		logger.Debug("firewall_reconcile_initial_failed", slog.String("error", err.Error()))
 	}
+	logger.Debug("daemon_initialized",
+		slog.String("mode", configuration.Runtime.Mode),
+		slog.String("database", configuration.Runtime.Database),
+		slog.String("socket", configuration.Runtime.Socket),
+		slog.Bool("nftables_enabled", configuration.NFTables.Enabled),
+		slog.Int("configured_sources", len(configuration.Sources)),
+		slog.String("policy_id", document.ID),
+		slog.Int("policy_version", document.Version),
+	)
 	return daemon, nil
 }
 
@@ -277,6 +321,11 @@ func (daemon *Daemon) SetMode(ctx context.Context, requested string, actor mitig
 	daemon.modeMu.Lock()
 	daemon.configuration.Runtime.Mode = requested
 	daemon.modeMu.Unlock()
+	daemon.logger.Debug("operating_mode_changed",
+		slog.String("previous_mode", previous),
+		slog.String("requested_mode", requested),
+		slog.String("actor", actor.ID),
+	)
 	return preview, nil
 }
 
@@ -297,6 +346,31 @@ func (daemon *Daemon) Audit(ctx context.Context, filter AuditFilter) ([]AuditRec
 		result = append(result, AuditRecord{ID: record.ID, OccurredAt: record.OccurredAt, Actor: record.Actor, ActorUID: record.ActorUID, ActorUserID: record.ActorUserID, Operation: record.Operation, TargetType: record.TargetType, TargetID: record.TargetID, Reason: record.Reason, RequestID: record.RequestID})
 	}
 	return result, nil
+}
+
+// UpdateStatus returns the durable update lifecycle state without filesystem paths.
+func (daemon *Daemon) UpdateStatus(ctx context.Context) (UpdateStatus, error) {
+	return daemon.updateService.UpdateStatus(ctx)
+}
+
+// CheckUpdate runs the bounded manifest check and records its audit entry.
+func (daemon *Daemon) CheckUpdate(ctx context.Context, actor mitigation.Actor, requestID string) (UpdateAvailability, error) {
+	return daemon.updateService.CheckUpdate(ctx, actor, requestID)
+}
+
+// DownloadUpdate verifies and stages a bundle and records its audit entry.
+func (daemon *Daemon) DownloadUpdate(ctx context.Context, actor mitigation.Actor, requestID string, bundle io.Reader) (UpdateDownloadResult, error) {
+	return daemon.updateService.DownloadUpdate(ctx, actor, requestID, bundle)
+}
+
+// ApplyUpdate re-verifies the staged bundle and writes the authorization marker.
+func (daemon *Daemon) ApplyUpdate(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateApplyResult, error) {
+	return daemon.updateService.ApplyUpdate(ctx, actor, requestID, confirm)
+}
+
+// RollbackUpdate re-verifies the applied bundle and writes the rollback authorization marker.
+func (daemon *Daemon) RollbackUpdate(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateRollbackResult, error) {
+	return daemon.updateService.RollbackUpdate(ctx, actor, requestID, confirm)
 }
 
 // EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.
@@ -390,6 +464,7 @@ func (daemon *Daemon) Start(parent context.Context) error {
 	daemon.started = true
 	daemon.cancel = cancel
 	daemon.mu.Unlock()
+	daemon.logger.Debug("daemon_starting", slog.Int("configured_sources", len(daemon.configuration.Sources)))
 
 	parsers := make(map[string]*nginxsource.Parser, len(daemon.configuration.Sources))
 	for _, configuredSource := range daemon.configuration.Sources {
@@ -434,6 +509,11 @@ func (daemon *Daemon) Start(parent context.Context) error {
 			return fmt.Errorf("create tailer for source %q: %w", configuredSource.ID, err)
 		}
 		daemon.workers.Add(1)
+		daemon.logger.Debug("source_tailer_started",
+			slog.String("source_id", configuredSource.ID),
+			slog.String("path", configuredSource.Path),
+			slog.String("topology", configuredSource.Topology),
+		)
 		go func(tailer *nginxsource.Tailer) {
 			defer daemon.workers.Done()
 			_ = tailer.Run(context, daemon.queue.Offer, daemon.updateSourceHealth)
@@ -449,6 +529,7 @@ func (daemon *Daemon) Close() error {
 	daemon.cancel = nil
 	daemon.started = false
 	daemon.mu.Unlock()
+	daemon.logger.Debug("daemon_closing")
 	if cancel != nil {
 		cancel()
 		daemon.workers.Wait()
@@ -684,8 +765,10 @@ func (daemon *Daemon) Reconcile(ctx context.Context) (ReconciliationStatus, erro
 		daemon.mu.Lock()
 		daemon.metricCounters.firewallReconcileErrors++
 		daemon.mu.Unlock()
+		daemon.logger.Debug("firewall_reconcile_inspect_failed", slog.String("error", err.Error()))
 		return daemon.saveReconciliation(ctx, ReconciliationStatus{State: "unavailable", Detail: "owned firewall inspection could not complete"})
 	}
+	daemon.logFirewallStatus("firewall_reconcile_inspect", status)
 	daemon.recordFirewallOperation("reconcile", status.State)
 	desired, desiredErr := daemon.repositories.Bans.ListDesiredActive(ctx, time.Now().UTC())
 	if desiredErr != nil {
@@ -708,6 +791,14 @@ func (daemon *Daemon) Reconcile(ctx context.Context) (ReconciliationStatus, erro
 		result.State = "drift"
 		result.Detail = "owned firewall element count differs from durable desired state"
 	}
+	daemon.logger.Debug("firewall_reconcile_result",
+		slog.String("state", result.State),
+		slog.String("detail", result.Detail),
+		slog.Int("desired_elements", result.DesiredElements),
+		slog.Int("observed_elements", result.ObservedElements),
+		slog.Int("missing_elements", result.MissingElements),
+		slog.Int("unknown_elements", result.UnknownElements),
+	)
 	return daemon.saveReconciliation(ctx, result)
 }
 
@@ -769,6 +860,7 @@ func (daemon *Daemon) FirewallStatus(ctx context.Context) firewall.Status {
 	}
 	status, err := daemon.firewall.Inspect(ctx, daemon.firewallPlan)
 	if err != nil {
+		daemon.logger.Debug("firewall_inspect_failed", slog.String("error", err.Error()))
 		return firewall.UnavailableStatus()
 	}
 	return status
@@ -936,6 +1028,7 @@ func threatMatchSummaries(matches []policy.ThreatMatch) []ThreatMatch {
 // Diagnostics reports current foundation checks without changing firewall state.
 func (daemon *Daemon) Diagnostics(ctx context.Context) (Diagnostics, error) {
 	firewallStatus := daemon.FirewallStatus(ctx)
+	daemon.logFirewallStatus("firewall_diagnostics", firewallStatus)
 	checks := []Check{
 		{Name: "configuration", State: "pass", Detail: "configuration was strictly validated before startup"},
 		{Name: "operating_mode", State: "pass", Detail: "daemon is running in " + daemon.currentMode() + " mode"},
@@ -977,12 +1070,20 @@ func (daemon *Daemon) consume(runContext context.Context, parsers map[string]*ng
 			parsed, err := parser.Parse(record)
 			if err != nil {
 				daemon.recordInvalid(record.SourceID, nginxsource.ErrorCode(err))
+				daemon.logger.Debug("record_parse_failed",
+					slog.String("source_id", record.SourceID),
+					slog.String("error_code", nginxsource.ErrorCode(err)),
+				)
 				continue
 			}
 			daemon.events.Add(parsed)
 			daemon.recordEvent(parsed.SourceID, parsed.ReceivedAt)
 			decision, decisionErr := daemon.evaluator.Evaluate(parsed)
 			if decisionErr != nil {
+				daemon.logger.Debug("policy_evaluation_failed",
+					slog.String("source_id", parsed.SourceID),
+					slog.String("error", decisionErr.Error()),
+				)
 				continue
 			}
 			for _, match := range daemon.threatIntel.Match(parsed.ClientIP, time.Now().UTC()) {
@@ -993,12 +1094,29 @@ func (daemon *Daemon) consume(runContext context.Context, parsers map[string]*ng
 			daemon.decisions.Add(decision)
 			daemon.recordDecision(parsed.SourceID, decision.Action)
 			daemon.recordDecisionMetrics(decision)
+			daemon.logger.Debug("decision_evaluated",
+				slog.String("source_id", parsed.SourceID),
+				slog.String("client_ip", parsed.ClientIP.String()),
+				slog.String("vhost", parsed.VHost),
+				slog.String("action", decision.Action),
+				slog.Int("score", decision.Score),
+				slog.String("reason_code", decision.ReasonCode),
+				slog.Int("signals", len(decision.Signals)),
+			)
 			if daemon.currentMode() == config.ModeEnforce && decision.Action == policy.ActionRecommendBlock {
 				select {
 				case daemon.automaticQueue <- automaticWork{Decision: decision}:
+					daemon.logger.Debug("automatic_enqueued",
+						slog.String("decision_id", decision.ID),
+						slog.String("client_ip", decision.ClientIP),
+					)
 				default:
 					daemon.persistDecision(decision)
 					daemon.recordAutomaticOutcome("queue_full")
+					daemon.logger.Debug("automatic_queue_full",
+						slog.String("decision_id", decision.ID),
+						slog.String("client_ip", decision.ClientIP),
+					)
 					_ = daemon.repositories.Decisions.UpdateEnforcement(context.Background(), decision.ID, "skipped", "degraded", "automatic enforcement queue is full", "", 0)
 				}
 			} else {
@@ -1006,6 +1124,10 @@ func (daemon *Daemon) consume(runContext context.Context, parsers map[string]*ng
 				case daemon.decisionWrites <- decision:
 				default:
 					daemon.recordDecisionPersistenceDrop(parsed.SourceID)
+					daemon.logger.Debug("decision_persistence_dropped",
+						slog.String("source_id", parsed.SourceID),
+						slog.String("decision_id", decision.ID),
+					)
 				}
 			}
 		}
@@ -1514,6 +1636,73 @@ func buildFirewallPlan(configuration config.Config) (firewall.Plan, error) {
 	})
 }
 
+// firewallPlanLogArgs renders the expected typed plan as bounded debug fields.
+func firewallPlanLogArgs(plan firewall.Plan) []any {
+	sets := make([]map[string]any, 0, len(plan.Sets))
+	for _, set := range plan.Sets {
+		sets = append(sets, map[string]any{
+			"name":               set.Name,
+			"family":             string(set.AddressFamily),
+			"default_timeout_ms": set.DefaultTimeoutMS,
+			"max_elements":       set.MaximumElements,
+		})
+	}
+	priority := 0
+	if plan.Integration.Priority != nil {
+		priority = *plan.Integration.Priority
+	}
+	return []any{
+		slog.String("table", plan.Table.Name),
+		slog.String("family", string(plan.Table.Family)),
+		slog.String("chain", plan.Integration.Chain),
+		slog.String("integration", string(plan.Integration.Mode)),
+		slog.String("hook", string(plan.Integration.Hook)),
+		slog.Int("priority", priority),
+		slog.Any("sets", sets),
+		slog.Int("eligible_direct_sources", plan.EligibleDirectSources),
+	}
+}
+
+// logFirewallStatus emits the observed owned-resource structure for diagnostics.
+func (daemon *Daemon) logFirewallStatus(operation string, status firewall.Status) {
+	if daemon.logger == nil {
+		return
+	}
+	sets := make([]map[string]any, 0, len(status.Table.Sets))
+	for _, set := range status.Table.Sets {
+		sets = append(sets, map[string]any{
+			"name":               set.Name,
+			"family":             string(set.AddressFamily),
+			"has_timeout":        set.HasTimeout,
+			"default_timeout_ms": set.DefaultTimeoutMS,
+			"elements":           set.ElementCount,
+		})
+	}
+	chains := make([]map[string]any, 0, len(status.Table.Chains))
+	for _, chain := range status.Table.Chains {
+		priority := 0
+		if chain.Priority != nil {
+			priority = *chain.Priority
+		}
+		chains = append(chains, map[string]any{
+			"name":     chain.Name,
+			"base":     chain.Base,
+			"hook":     string(chain.Hook),
+			"priority": priority,
+			"type":     chain.Type,
+			"rules":    len(chain.Rules),
+		})
+	}
+	daemon.logger.Debug(operation,
+		slog.String("state", status.State),
+		slog.String("ownership", status.Table.Ownership),
+		slog.String("detail", status.Table.Detail),
+		slog.Bool("table_exists", status.Table.Exists),
+		slog.Any("sets", sets),
+		slog.Any("chains", chains),
+	)
+}
+
 func persistPolicySnapshot(ctx context.Context, repository store.PolicyRepository, document policy.Document) (store.PolicySnapshot, error) {
 	encoded, err := json.Marshal(document)
 	if err != nil {
@@ -1605,6 +1794,11 @@ func (daemon *Daemon) persistDecision(decision policy.Decision) {
 	}
 	client, err := netip.ParseAddr(decision.ClientIP)
 	if err != nil {
+		daemon.logger.Debug("decision_persist_skipped",
+			slog.String("decision_id", decision.ID),
+			slog.String("client_ip", decision.ClientIP),
+			slog.String("error", err.Error()),
+		)
 		return
 	}
 	explanation, err := json.Marshal(struct {
@@ -1613,6 +1807,10 @@ func (daemon *Daemon) persistDecision(decision policy.Decision) {
 		ThreatMatches []policy.ThreatMatch `json:"threat_matches,omitempty"`
 	}{Explanation: decision.Explanation, Signals: decision.Signals, ThreatMatches: decision.ThreatMatches})
 	if err != nil {
+		daemon.logger.Debug("decision_persist_skipped",
+			slog.String("decision_id", decision.ID),
+			slog.String("error", err.Error()),
+		)
 		return
 	}
 	peer := ""
@@ -1621,7 +1819,7 @@ func (daemon *Daemon) persistDecision(decision policy.Decision) {
 			peer = parsed.Unmap().String()
 		}
 	}
-	_ = daemon.repositories.Decisions.Create(context.Background(), store.DecisionEvent{
+	if err := daemon.repositories.Decisions.Create(context.Background(), store.DecisionEvent{
 		ID:                decision.ID,
 		OccurredAt:        decision.OccurredAt,
 		Mode:              decision.Mode,
@@ -1636,7 +1834,18 @@ func (daemon *Daemon) persistDecision(decision policy.Decision) {
 		ExplanationJSON:   string(explanation),
 		PolicyVersionID:   daemon.policySnapshotID,
 		EnforcementResult: "not_attempted",
-	})
+	}); err != nil {
+		daemon.logger.Debug("decision_persist_failed",
+			slog.String("decision_id", decision.ID),
+			slog.String("error", err.Error()),
+		)
+		return
+	}
+	daemon.logger.Debug("decision_persisted",
+		slog.String("decision_id", decision.ID),
+		slog.String("action", decision.Action),
+		slog.String("reason_code", decision.ReasonCode),
+	)
 }
 
 func (daemon *Daemon) processAutomatic(runContext context.Context) {
@@ -1693,6 +1902,14 @@ func (daemon *Daemon) processAutomatic(runContext context.Context) {
 				}
 				_ = daemon.repositories.Decisions.UpdateEnforcement(runContext, requests[index].DecisionID, enforcement, result.Eligibility, reason, banID, requests[index].Duration)
 				daemon.recordAutomaticOutcome(enforcement)
+				daemon.logger.Debug("automatic_result",
+					slog.String("decision_id", requests[index].DecisionID),
+					slog.String("target", requests[index].Target),
+					slog.String("enforcement", enforcement),
+					slog.String("eligibility", result.Eligibility),
+					slog.String("ban_id", banID),
+					slog.String("reason", reason),
+				)
 			}
 		}
 	}

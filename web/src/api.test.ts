@@ -178,6 +178,132 @@ describe("API client", () => {
     );
   });
 
+  it("requests the update lifecycle and forwards a binary bundle for staging", async () => {
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            update: {
+              enabled: true,
+              state: "staged",
+              current_version: "v1.0.0",
+              staged_version: "v1.1.0",
+              channel: "stable",
+              updated_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            availability: {
+              status: "available",
+              reason: "newer_available",
+              current_version: "v1.0.0",
+              manifest_version: "v1.1.0",
+              channel: "stable",
+              checked_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            download: {
+              state: "staged",
+              version: "v1.1.0",
+              manifest_hash: "abc",
+              staged_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            apply: {
+              state: "applying",
+              version: "v1.1.0",
+              manifest_hash: "abc",
+              issued_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            rollback: {
+              state: "applying",
+              version: "v1.0.0",
+              manifest_hash: "def",
+              issued_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.updateStatus()).resolves.toMatchObject({
+      update: { state: "staged", staged_version: "v1.1.0" },
+    });
+    await expect(api.checkUpdate()).resolves.toMatchObject({
+      availability: { status: "available" },
+    });
+    const bundle = new Blob(["bundle-bytes"], { type: "application/gzip" });
+    await expect(api.downloadUpdate(bundle)).resolves.toMatchObject({
+      download: { version: "v1.1.0" },
+    });
+    await expect(api.applyUpdate()).resolves.toMatchObject({
+      apply: { state: "applying" },
+    });
+    await expect(api.rollbackUpdate()).resolves.toMatchObject({
+      rollback: { version: "v1.0.0" },
+    });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/v1/update",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/v1/update/check",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/v1/update/download",
+      expect.objectContaining({
+        method: "POST",
+        body: bundle,
+        headers: expect.objectContaining({
+          "Content-Type": "application/octet-stream",
+          "X-Nginx-Guard-CSRF": "test-csrf",
+        }),
+      }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      "/api/v1/update/apply",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      5,
+      "/api/v1/update/rollback",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
   it("sends the CSRF cookie value only on state-changing typed requests", async () => {
     document.cookie = "nginx_guard_csrf=test-csrf; path=/";
     const fetchMock = vi

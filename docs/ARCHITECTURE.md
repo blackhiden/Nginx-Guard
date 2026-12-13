@@ -470,3 +470,79 @@ Avoid labels containing IP addresses, full URIs, user-agent strings, or other un
 - [Go nftables package](https://pkg.go.dev/github.com/google/nftables)
 - [Rust nftables JSON API crate](https://docs.rs/nftables/latest/nftables/)
 - [Rust rustables crate](https://docs.rs/crate/rustables/latest)
+
+## 15. Self-update and release lifecycle
+
+The self-update feature is a bounded domain (`internal/update`, `cmd/nginx-guard-update`, `deploy/update/`, migration `0005_update_state`) that lets an authorized administrator check for, download, verify, stage, apply, and roll back a complete signed release without manually reinstalling. It preserves the daemon-only privilege model and the safe-defaults rule (`update.enabled: false`).
+
+### Trust boundary
+
+- The daemon performs check, download, verification, and staging because it owns `/var/lib/nginx-guard` and the audit trail. It gains an outbound HTTPS client only for the configured manifest URL; this is a new, explicitly configured trust boundary.
+- File replacement and service restart require root and run in a separate `nginx-guard-update` helper invoked by a root-owned systemd oneshot unit. The daemon authorizes the apply and writes a bounded authorization marker; the helper re-verifies the marker and bundle before acting.
+- The WebUI process never gains root or `CAP_NET_ADMIN`. The CLI and WebUI request an apply through the daemon; the daemon never executes the apply itself and never accepts arbitrary shell commands or filesystem paths.
+
+### Authorization marker
+
+The daemon writes a bounded JSON marker to the staging directory after an admin-confirmed apply request. The marker contains the bundle hash, target version, a random nonce, a timestamp, and the actor. The marker is the only input the root helper trusts; the helper re-verifies the marker, the manifest signature, and every artifact checksum immediately before swapping.
+
+### systemd units
+
+- `nginx-guard-update.path` watches the daemon-written authorization marker.
+- `nginx-guard-update.service` is `Type=oneshot`, `User=root`, `ProtectSystem=strict`, with `ReadWritePaths` limited to the install and staging directories. It runs the helper with fixed arguments only.
+
+### Versioned install layout
+
+Each release installs under `/usr/libexec/nginx-guard/versions/<version>/` and `/usr/share/nginx-guard/web/versions/<version>/`, with a `current` symlink that the helper flips atomically. The systemd units point at `current`. A crash mid-swap leaves the previous `current` pointer intact, and rollback is a single symlink flip plus a restart.
+
+### Rejected alternatives
+
+- In-process updater in the daemon: rejected because it would require the daemon to hold root or replace its own running binary.
+- WebUI-triggered `systemctl`/shell: rejected because it would give the browser-facing process a privileged execution path.
+- Checksum-only verification: rejected because a checksum fetched from the same untrusted source does not prove authenticity.
+- Flat install layout with snapshot/restore: rejected in favor of the versioned layout for atomic apply/rollback.
+
+### Implementation status
+
+UPD-030 implements the helper verification gate and the systemd units. `cmd/nginx-guard-update` accepts only `--staging-dir` and `--marker`, reads the pinned release public key from the fixed root-owned `/etc/nginx-guard/update-public-key`, and never invokes a shell. `internal/update.Executor` strictly parses the bounded authorization marker, rejects stale or future-dated markers, binds the marker to the staged `staged.json` marker and canonical manifest hash, verifies the detached manifest signature with the pinned key, re-verifies every artifact checksum, and validates the staged directory. `deploy/update/nginx-guard-update.path` watches the marker; `deploy/update/nginx-guard-update.service` is `Type=oneshot`, `User=root`, `ProtectSystem=strict`, with `ReadWritePaths` limited to the install, staging, backup, and systemd unit directories. UPD-031 adds `internal/update.Applier`: after verification it stops the WebUI then the daemon, backs up the SQLite database and its sidecars into `/var/backups/nginx-guard/<timestamp>/`, installs the verified bundle into `versions/<version>`, atomically flips the `current` symlinks, installs changed units, runs `systemctl daemon-reload`, starts the daemon, polls `/readyz` with a bounded timeout, then starts the WebUI. A failed readiness check restores the previous `current` target, restarts both services, and writes a bounded `result.json`; applying the already-current version is a no-op. The helper never opens SQLite, never invokes a shell, and never touches nftables. UPD-032 adds the daemon apply authorization route and marker writer: `POST /v1/update/apply` requires `admin`, CSRF for browser peers, and an explicit `confirm: true` body; the daemon re-verifies the staged bundle, writes the bounded `authorization.json` marker atomically, records `update.apply` audit and history, and moves the durable state to `applying`. UPD-033 adds `UpdateService.Recover`, which reads the helper's bounded `result.json` on daemon start and records the outcome atomically in `update_history`, `audit_log`, and `update_state`. UPD-034 adds admin rollback and bounded retention: `POST /v1/update/rollback` requires `admin`, CSRF for browser peers, and `confirm: true`; the daemon requires durable state `applied`, re-verifies the staged bundle for the currently installed version, writes a bounded `operation: rollback` marker, records `update.rollback` audit and history, and moves the durable state to `applying`. `Applier.Rollback` restores the immediately previous versioned install with a readiness gate, and `Applier.pruneVersions` retains the current and one previous version under the binary, asset, and staging roots. UPD-023 adds `GET /v1/update`, `POST /v1/update/check`, and `POST /v1/update/download`; UPD-024 adds `nginx-guard update status|check|download`; UPD-040 adds `nginx-guard update apply --yes`; UPD-041 adds the WebUI update view and API client; and UPD-042 adds the WebUI progress, error, and degraded states. UPD-050 adds the remaining security-critical tests, UPD-051 records the security review above, and UPD-052 proves the lifecycle end to end in a disposable namespace.
+
+### Preserved security invariants
+
+- The daemon remains the only privileged application process.
+- The WebUI never gains root or `CAP_NET_ADMIN`.
+- The helper never accepts arbitrary shell commands or filesystem paths.
+- Apply requires the `admin` role, CSRF, and explicit confirmation, and is audited.
+- Migrations are forward-only; rollback is binary-only.
+
+### Security review (UPD-051)
+
+The self-update trust boundaries were reviewed before release against the checklist below. The review covered the daemon-side check/download/stage path, the root helper verification gate, the apply/rollback procedure, the systemd units, and the release pipeline. Findings and fixes are recorded here; this section is the authoritative record for UPD-051.
+
+#### Review checklist
+
+| Area | Result | Evidence |
+|---|---|---|
+| Signature verification | Pass | `Manifest.VerifySignature` verifies a detached Ed25519 signature over canonical bytes (fixed field order, name-sorted artifacts, HTML escaping disabled). `ParseManifest` rejects unknown fields and trailing content. The checker, the daemon re-verification, and the helper all call `VerifyManifest`; checksum-only verification is never accepted. |
+| Key custody | Pass (hardened) | The private key is supplied only through `NGINX_GUARD_SIGNING_KEY_FILE` in CI and never enters the repository. The daemon pins the public key in `update.public_key`; the helper reads the fixed root-owned `/etc/nginx-guard/update-public-key`. `update.ReadPublicKeyFile` rejects a non-regular, group/world-writable, or (when running as root) non-root-owned key file. |
+| HTTPS / redirect policy | Pass | `validateSource` accepts only `https://` or an absolute local path. The checker's redirect policy rejects non-HTTPS redirects, redirects to a different host, and an over-long redirect chain. Responses are bounded by `update.max_manifest_bytes` and a request timeout. |
+| Path traversal | Pass | Manifest artifact names reject absolute paths, `..`, backslashes, and control characters. Archive validation and extraction reject absolute paths, `..`, links, devices, and unexpected entries, and re-check that the resolved path stays inside the root. |
+| Symlink / TOCTOU | Pass (fixed) | Extraction and directory validation reject symlinks; `readBoundedFile` uses `Lstat` and rejects symlinks/non-regular files. The helper re-verifies the installed binaries, assets, and units against the signed manifest after the copy and before the symlink flip and `daemon-reload`, closing the window where a compromised daemon could swap a staged file after verification. |
+| Disk exhaustion | Pass (bounded) | Staging enforces `update.max_bundle_bytes`, a per-file cap, and a free-space check before streaming. Retention keeps the current and one previous version, bounded to 16 removals per root. |
+| Marker forgery | Pass | The marker is written atomically with mode `0600`, strictly parsed (unknown fields rejected), and validated for schema, operation, version, hash, nonce, actor, and RFC3339 timestamp. The helper rejects stale and future-dated markers and binds the marker to `staged.json`, the signed `release.json`, the canonical manifest hash, and every artifact checksum. A forged marker cannot install an unsigned bundle. |
+| Root helper input surface | Pass (fixed) | The helper accepts only `--staging-dir` and `--marker` (both absolute), reads the fixed public-key path, and never invokes a shell. The unit is `Type=oneshot`, `User=root`, `ProtectSystem=strict`, with `ReadWritePaths` limited to the install, staging, backup, and unit directories. `RestrictAddressFamilies` allows `AF_UNIX AF_INET AF_INET6` so the loopback readiness gate can connect; the helper makes no outbound connection. |
+| Audit completeness | Pass with residual gap | Check, download, apply, rollback, and helper results are audited and recorded in append-only history. Failed verification attempts (for example a tampered bundle rejected during download) are returned to the caller but are not written to the audit log; this is recorded as a residual gap below. |
+| No arbitrary shell / paths | Pass | The daemon never executes the apply; the helper runs `systemctl` with fixed arguments and never accepts operator-supplied commands or paths. The daemon never returns the manifest URL, staging path, or artifact bytes. |
+
+#### Findings and fixes
+
+1. **TOCTOU between helper verification and install (high, fixed).** The helper verified the staged bundle, then `Applier.Apply` copied from the daemon-writable staging directory without re-verifying the copied files. A compromised daemon could swap a staged file after verification and before the copy. `Applier.verifyInstalledBundle` now re-verifies the installed binaries, WebUI assets, and systemd units against the signed manifest after the copy and before the symlink flip and `daemon-reload`. Covered by `TestApplierRejectsTamperedInstalledBundle`.
+2. **Readiness gate blocked by the helper sandbox (high, fixed).** `RestrictAddressFamilies=AF_UNIX` blocked the loopback TCP readiness request to `http://127.0.0.1:9817/readyz`, so every apply would have failed the readiness gate and rolled back. The unit now allows `AF_UNIX AF_INET AF_INET6`; the helper still makes no outbound connection.
+3. **Public-key file ownership not enforced (medium, fixed).** The helper trusted `/etc/nginx-guard/update-public-key` without checking its ownership or mode. `update.ReadPublicKeyFile` now rejects a non-regular, group/world-writable, or (when running as root) non-root-owned key file. Covered by `internal/update/keyfile_test.go`.
+4. **Symlinked staged metadata (low, fixed).** The helper read `staged.json`, `release.json`, and `release.json.sig` with `os.Stat`, which follows symlinks. `readBoundedFile` now uses `Lstat` and rejects symlinks and non-regular files.
+
+#### Residual risks and recommendations
+
+- **Failed verification is not audited (medium).** A rejected tampered bundle is returned to the caller but not written to the audit log. Recommend recording an `update.download.failed`/`update.apply.failed` audit entry on verification failure in a follow-up task.
+- **Release pipeline and installer do not package the helper (medium).** `deploy/release/build.sh` does not build `nginx-guard-update` or copy `deploy/update/*` into `dist/`, and `deploy/debian/install.sh` does not install the helper, the update units, or the public-key file. The feature cannot be deployed end-to-end from a release until this is addressed. This is a packaging/completeness gap, not a trust-boundary defect; it is tracked for the documentation and runbook tasks (UPD-053/UPD-054).
+- **The applier does not install tmpfiles or configuration templates (low).** `Applier.install` copies only `bin/` and `web/`, and `installUnits` copies only the two units. A bundle that changes `nginx-guard.tmpfiles` or a configuration template does not apply those changes. Recommend documenting this or extending the applier.
+- **Database backups are not pruned (low).** Each apply writes a timestamped backup under `/var/backups/nginx-guard/`; repeated updates accumulate backups. Recommend a bounded backup retention policy.
+- **The authorization marker is not removed after processing (low).** The helper does not delete the marker, so a later apply relies on the atomic rename to re-trigger the `.path` unit. The freshness check bounds replay. Recommend removing the marker after processing.
