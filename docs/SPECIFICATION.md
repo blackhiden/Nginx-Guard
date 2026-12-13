@@ -575,9 +575,10 @@ update:
   pinned_version: ""
   staging_dir: /var/lib/nginx-guard/updates
   max_bundle_bytes: 268435456
+  max_manifest_bytes: 1048576
   check_interval: 6h
   public_key: "" # base64 Ed25519 release public key
   allow_prerelease: false
 ```
 
-Validation rejects `enabled: true` without an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key, a non-absolute staging directory, a non-positive or oversized bundle bound, a check interval outside `1m..24h`, and an unsupported channel. The durable `update_state` row and append-only `update_history` table are defined in `docs/SCHEMA.md`.
+Validation rejects `enabled: true` without an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key, a non-absolute staging directory, a non-positive or oversized bundle bound, a non-positive or oversized manifest response bound, a check interval outside `1m..24h`, and an unsupported channel. The durable `update_state` row and append-only `update_history` table are defined in `docs/SCHEMA.md`.

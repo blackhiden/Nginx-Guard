@@ -488,6 +488,24 @@ nftables:
 
 `enabled: true` enables the daemon-owned M4 adapter. Inspection and `firewall plan` remain dry-run-only; mutation still requires a reviewed plan fingerprint, explicit authorization, configured peer credentials, and a fresh verified ownership signature. When disabled, all firewall mutation routes refuse requests. M3 requires `family: inet`, `table: nginx_guard`, distinct nonempty IPv4/IPv6 set names, a priority from `-1000` through `1000`, and positive policy defaults for timeout and active-element cap. `managed_base_chain` is constrained to `hook: input`; `manual_jump` omits hook/priority behavior from the typed plan. This configuration stores no raw nftables syntax.
 
+### M8 update configuration record
+
+```yaml
+update:
+  enabled: false
+  manifest_url: https://releases.example.test/nginx-guard/release.json
+  channel: stable
+  pinned_version: ""
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  max_manifest_bytes: 1048576
+  check_interval: 6h
+  public_key: ""
+  allow_prerelease: false
+```
+
+`enabled` defaults to `false`. When enabled, `manifest_url` must be an HTTPS URL or an absolute local path, `public_key` must be a base64 Ed25519 key, `staging_dir` must be absolute, `max_bundle_bytes` must be positive and at most 1 GiB, `max_manifest_bytes` must be positive and at most 16 MiB (default 1 MiB), and `check_interval` must be within `1m..24h`. `channel` is `stable` or `prerelease`; `pinned_version` is an optional semantic version. The manifest URL, staging path, and raw artifact bytes are never persisted.
+
 ## 6. Nginx normalized event schema
 
 The preferred input format is one JSON object per line. The canonical internal event can be represented as:

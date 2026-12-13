@@ -29,6 +29,7 @@ const (
 	maxThreatIndicators      = 100_000
 	maxThreatRecordBytes     = 1 << 20
 	maxUpdateBundleBytes     = 1 << 30
+	maxUpdateManifestBytes   = 16 << 20
 )
 
 // Validate checks semantic and safety constraints after YAML decoding.
@@ -322,6 +323,9 @@ func validateUpdate(update UpdateConfig) error {
 	}
 	if update.MaxBundleBytes <= 0 || update.MaxBundleBytes > maxUpdateBundleBytes {
 		validationErrors = append(validationErrors, fmt.Errorf("update.max_bundle_bytes must be between 1 and %d", maxUpdateBundleBytes))
+	}
+	if update.MaxManifestBytes <= 0 || update.MaxManifestBytes > maxUpdateManifestBytes {
+		validationErrors = append(validationErrors, fmt.Errorf("update.max_manifest_bytes must be between 1 and %d", maxUpdateManifestBytes))
 	}
 	if update.CheckInterval < time.Minute || update.CheckInterval > 24*time.Hour {
 		validationErrors = append(validationErrors, errors.New("update.check_interval must be between 1m and 24h"))

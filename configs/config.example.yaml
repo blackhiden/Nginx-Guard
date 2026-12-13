@@ -84,6 +84,7 @@ update:
   pinned_version: ""
   staging_dir: /var/lib/nginx-guard/updates
   max_bundle_bytes: 268435456
+  max_manifest_bytes: 1048576
   check_interval: 6h
   public_key: ""
   allow_prerelease: false

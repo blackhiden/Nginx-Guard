@@ -108,4 +108,7 @@ func (configuration *Config) applyDefaults() {
 	if configuration.ThreatIntel.MaxRecordBytes == 0 {
 		configuration.ThreatIntel.MaxRecordBytes = 8 << 10
 	}
+	if configuration.Update.MaxManifestBytes == 0 {
+		configuration.Update.MaxManifestBytes = 1 << 20
+	}
 }

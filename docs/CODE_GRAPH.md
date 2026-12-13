@@ -37,6 +37,7 @@ nginx-guard/
 │   │   └── sqlite/                   # Driver, migrations, and SQLite adapters
 │   ├── auth/                         # Argon2id accounts, roles, sessions, CSRF validation
 │   ├── mitigation/                   # Manual and bounded automatic block validation/transitions/recovery
+│   ├── update/                       # Signed release manifest, verification, and update checker
 │   └── web/                          # Authenticated HTTP-to-daemon bridge and assets; configurable IP listener
 ├── web/                              # Vite TypeScript authenticated WebUI and typed HTTP API client
 ├── README.md
@@ -52,6 +53,8 @@ M2 implements a polling Nginx file tailer, strict parser, parser-only JSONL repl
 M4 adds domain repositories, `internal/auth`, and `internal/mitigation`. M5 adds durable mode/reconciliation schema, automatic decision batching, simulation, typed rollback, mode/audit/reconcile control contracts, bounded authenticated polling, and authenticated WebUI mode/audit/firewall-posture workflows. `internal/firewall/nftables` remains the sole nftables-library import site. Automatic requests still use only typed timeout-element batches and verified kernel results; the unprivileged WebUI forwards fixed contracts and never accesses SQLite/netlink.
 
 M7 adds `internal/threatintel`, a daemon-owned in-memory local JSONL feed adapter. It validates canonical addresses, source provenance, and expiry under configured cardinality/record bounds, atomically replaces snapshots, and returns at most eight matches per decision. It has no storage, network, firewall, policy-score, or authorization dependency.
+
+M8 adds `internal/update`, the self-update domain. It parses and verifies the signed release manifest, validates the bundle layout, and (UPD-020) checks a configured HTTPS or local manifest source for a newer compatible release. The checker injects an `*http.Client`, a clock, and the manifest source; it enforces HTTPS, a bounded response size, host-restricted redirects, and a request timeout, and returns a typed `Availability` result without mutating state or auto-applying. The package may import `internal/build` and `internal/config`; it must not import `internal/firewall`, `internal/policy`, `internal/detect`, `internal/cli`, or `internal/web`.
 
 ### Planned layout
 

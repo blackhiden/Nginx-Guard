@@ -348,14 +348,14 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-020: Implement the update checker
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Check the configured manifest source for a newer compatible release.
-- **Files affected:** `internal/update/checker.go` (new), `internal/update/checker_test.go` (new), `internal/config/config.go`, `internal/config/validate.go`.
-- **Implementation details:** Inject an `*http.Client` with timeouts, a clock, and a manifest source (HTTPS URL or local file). Enforce HTTPS, a bounded response size, a redirect policy that stays on the configured host, and a request timeout. Compare the manifest version with `build.Version` and the configured channel/pin. Return a typed `Availability` result. Never auto-apply.
+- **Files affected:** `internal/update/checker.go` (new), `internal/update/checker_test.go` (new), `internal/config/config.go`, `internal/config/validate.go`, `internal/config/load.go`, `configs/config.example.yaml`.
+- **Implementation details:** Inject an `*http.Client` with timeouts, a clock, and a manifest source (HTTPS URL or local file). Enforce HTTPS, a bounded response size, a redirect policy that stays on the configured host, and a request timeout. Compare the manifest version with `build.Version` and the configured channel/pin. Return a typed `Availability` result. Never auto-apply. The checker reuses `ParseManifest`, `VerifyManifest`, `CheckCompatibility`, and `ParseVersion`; it adds `update.max_manifest_bytes` (default 1 MiB, bounded to 16 MiB) for the manifest response bound.
 - **Dependencies:** UPD-010, UPD-011, UPD-003.
 - **Acceptance criteria:** The checker reports `up_to_date`, `available`, `pinned`, `incompatible`, or `error` with stable reason codes; it never mutates state.
 - **Tests:** Table-driven tests with a fake HTTP server and a fake clock; timeout and oversized-response tests.
-- **Verification:** `go test ./internal/update/...`.
+- **Verification:** `go test ./internal/update/... ./internal/config/...`; `go vet ./...`; `go build ./...`.
 - **Risks:** SSRF via a misconfigured URL; validate the scheme/host and document the trust boundary.
 
 #### UPD-021: Implement bounded download and staging

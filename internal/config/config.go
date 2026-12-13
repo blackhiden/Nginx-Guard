@@ -117,13 +117,14 @@ type ThreatIntelligenceConfig struct {
 
 // UpdateConfig describes the optional signed self-update lifecycle.
 type UpdateConfig struct {
-	Enabled         bool          `yaml:"enabled"`
-	ManifestURL     string        `yaml:"manifest_url"`
-	Channel         string        `yaml:"channel"`
-	PinnedVersion   string        `yaml:"pinned_version"`
-	StagingDir      string        `yaml:"staging_dir"`
-	MaxBundleBytes  int64         `yaml:"max_bundle_bytes"`
-	CheckInterval   time.Duration `yaml:"check_interval"`
-	PublicKey       string        `yaml:"public_key"`
-	AllowPrerelease bool          `yaml:"allow_prerelease"`
+	Enabled          bool          `yaml:"enabled"`
+	ManifestURL      string        `yaml:"manifest_url"`
+	Channel          string        `yaml:"channel"`
+	PinnedVersion    string        `yaml:"pinned_version"`
+	StagingDir       string        `yaml:"staging_dir"`
+	MaxBundleBytes   int64         `yaml:"max_bundle_bytes"`
+	MaxManifestBytes int64         `yaml:"max_manifest_bytes"`
+	CheckInterval    time.Duration `yaml:"check_interval"`
+	PublicKey        string        `yaml:"public_key"`
+	AllowPrerelease  bool          `yaml:"allow_prerelease"`
 }
