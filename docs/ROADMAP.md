@@ -576,7 +576,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-054: Define rollout, feature flag, and rollback runbook
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Make the feature safe to enable in production.
 - **Files affected:** `docs/OPERATIONS.md`, `docs/ROADMAP.md`.
 - **Implementation details:** Document `update.enabled: false` by default, the enablement checklist, the signing-key setup, the apply/rollback runbook, and the emergency stop (disable the `.path` unit). Add the update release gate to section 5.
@@ -585,6 +585,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Runbook review.
 - **Verification:** Documentation review.
 - **Risks:** Enabling without a verified key; require the checklist.
+- **Completion note:** `docs/OPERATIONS.md` gains a "Self-update runbook (opt-in)" section covering the default-disabled state and safety model, the enablement checklist (validated host, signed release, helper/units/key installation, staging and backup directories, admin account, database backup, maintenance window, canary), the signing-key setup (CI-only private key, matching `update.public_key` and `/etc/nginx-guard/update-public-key`, release verification, rotation window), the lifecycle command/role table, the apply runbook (staged-state confirmation, automatic helper backup, readiness gate, next-start result recording, marker cleanup), the rollback runbook (applied-state requirement, retention, forward-only schema caveat, reviewed manual restore), and the emergency stop (disable the `.path` unit, let an in-flight helper finish, disable `update.enabled`, remove the marker, review before re-enabling). The runbook records that checks are operator-triggered because no background scheduler is implemented, and that the release bundle and installer do not yet package the helper, units, or key file. Section 5's update release gate gains the enablement, key-match, emergency-stop, and runbook-review criteria. Verification: documentation review and `git diff -- docs/OPERATIONS.md docs/ROADMAP.md`.
 
 ## 4. Priority matrix
 
@@ -643,6 +644,10 @@ Do not promote from one milestone to the next merely because the code compiles.
 - [ ] A failed readiness check after apply rolls back to the previous version automatically.
 - [ ] The WebUI process never gains root or `CAP_NET_ADMIN`; the daemon never accepts arbitrary shell commands or filesystem paths.
 - [ ] A database backup and forward-only migration preflight are part of the apply procedure.
+- [ ] `update.enabled` is `false` in the shipped example configuration and on a fresh install; enabling it requires the documented checklist.
+- [ ] The daemon's `update.public_key` and the helper's `/etc/nginx-guard/update-public-key` match the release signing key, and a release verifies with `--require-signature`.
+- [ ] The operator can disable the feature and stop the `nginx-guard-update.path` unit without leaving a privileged apply path active.
+- [ ] The apply, rollback, and emergency-stop runbook in `docs/OPERATIONS.md` has been reviewed and the database restore path tested.
 
 ## 6. Deferred ideas
 
