@@ -7,6 +7,7 @@ All notable changes to this project are recorded in this file.
 ### Changed
 
 - WebUI defaults to listening on `0.0.0.0:8080` and accepts valid IP addresses or `localhost`; Debian installation output warns that the default listener is plaintext HTTP and must be network-restricted.
+- M8 update documentation synchronization (UPD-053): the project contract now matches the implemented self-update lifecycle. `README.md` gains a self-update workflow section and an M8 summary; `docs/OPERATIONS.md`, `docs/RELEASE.md`, `docs/SPECIFICATION.md`, `docs/ARCHITECTURE.md`, `docs/SCHEMA.md`, `docs/CODE_GRAPH.md`, and `docs/MERGE-PRESERVATION.md` are synchronized with the helper, apply/rollback, staging, schema, package boundaries, and merge-preservation behavior. Duplicated implementation-status paragraphs were collapsed, and `docs/SCHEMA.md` now states that the daemon-owned `update_state` row persists the staging path while the control API never returns it. The release bundle/installer packaging gap for the helper, units, and public-key file is documented as a known limitation.
 
 ### Fixed
 

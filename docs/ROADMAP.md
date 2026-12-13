@@ -563,7 +563,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-053: Update documentation
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Keep the project contract synchronized.
 - **Files affected:** `README.md`, `CHANGELOG.md`, `docs/OPERATIONS.md`, `docs/RELEASE.md`, `docs/SPECIFICATION.md`, `docs/ARCHITECTURE.md`, `docs/SCHEMA.md`, `docs/CODE_GRAPH.md`, `docs/MERGE-PRESERVATION.md`, `session.md`.
 - **Implementation details:** Document the update workflow, configuration, security model, schema, package boundaries, runbook, and merge-preservation rules.
@@ -572,6 +572,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Documentation review.
 - **Verification:** `git diff -- docs README.md CHANGELOG.md`.
 - **Risks:** Documentation drift; update in the same change as the code.
+- **Completion note:** The project contract is synchronized with the implemented self-update lifecycle. `README.md` gains an M8 summary and a self-update workflow section covering the opt-in configuration, signed manifest, daemon/helper split, versioned layout, readiness-gated apply, and forward-only migrations. `docs/OPERATIONS.md` documents the helper units, key-file boundary, apply/rollback behavior, and the current packaging gap; `docs/RELEASE.md` records that the bundle does not yet include the helper, units, or public-key file; `docs/SPECIFICATION.md` §15/§16 and `docs/ARCHITECTURE.md` §15 describe the manifest, state machine, authorization marker, and security review; `docs/SCHEMA.md` corrects the persistence statement for `update_state.staged_path`; `docs/CODE_GRAPH.md` records the M8 package boundaries and the actual docs layout; and `docs/MERGE-PRESERVATION.md` records the full implemented task set and the packaging risk. Duplicated implementation-status paragraphs in `docs/ARCHITECTURE.md`, `docs/SPECIFICATION.md`, `docs/OPERATIONS.md`, `docs/CODE_GRAPH.md`, and `docs/MERGE-PRESERVATION.md` were collapsed. `session.md` records the task state. Verification: documentation review and `git diff -- docs README.md CHANGELOG.md`. The rollout/feature-flag/rollback runbook remains UPD-054.
 
 #### UPD-054: Define rollout, feature flag, and rollback runbook
 

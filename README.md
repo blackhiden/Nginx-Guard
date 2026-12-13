@@ -1,6 +1,6 @@
 # nginx-guard
 
-`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane, the first M5 automatic-mitigation workflow, the M6 production-hardening slice, and the first M7 informational threat-intelligence enrichment slice while preserving a durable observe-only default. The repository includes three separately runnable binaries:
+`nginx-guard` is a Linux host-level Nginx traffic observation and nftables mitigation system. It includes the M4 authenticated control plane, the first M5 automatic-mitigation workflow, the M6 production-hardening slice, the first M7 informational threat-intelligence enrichment slice, and the M8 signed self-update lifecycle while preserving a durable observe-only default. The repository includes three separately runnable binaries:
 
 - `nginx-guardd`: daemon that owns application state and will be the only process permitted to control nftables.
 - `nginx-guard`: CLI client for the daemon's local Unix-socket API.
@@ -11,6 +11,8 @@ M5 adds durable `observe`, `manual`, and `enforce` mode state, administrator-onl
 M6 adds loopback-only daemon liveness/readiness/metrics endpoints, bounded low-cardinality Prometheus metrics, strict daemon configuration permission checks, SQLite permission reassertion, systemd/tmpfiles deployment artifacts, separate daemon/CLI/WebUI identities, reproducible release scripts, an optional Debian systemd installer, an Nginx structured-log example, and the production runbook in `docs/OPERATIONS.md`. Builds and tests do not install or activate services; explicitly running the installer enables and starts the daemon and WebUI without modifying nftables or Nginx configuration. The WebUI listens on all IPv4 interfaces by default; it serves plaintext HTTP, so restrict port 8080 to trusted networks or use a TLS-terminating reverse proxy with direct backend access blocked.
 
 M7 adds an optional local JSONL threat-intelligence feed. Validated IP/CIDR indicators carry a bounded provenance string and expiry time, are held only in memory, and are attached to recent decision explanations for operator review. Feed matches never change policy scores or actions, never make a source eligible, never create or extend a block, and never write nftables. An enabled feed with no valid snapshot is reported as degraded while the last valid snapshot remains available; readiness and enforcement gates remain independent of this informational signal.
+
+M8 adds an opt-in signed self-update lifecycle. The daemon checks a signed release manifest, verifies and stages a bundle, and an administrator can apply or roll back the staged release from the CLI or WebUI. The daemon never executes the apply itself: it writes a bounded authorization marker, and a root-owned `nginx-guard-update` helper invoked by a systemd `.path`/`.service` pair performs the file replacement and service restart. The feature is disabled by default (`update.enabled: false`), the WebUI never gains root or `CAP_NET_ADMIN`, and the helper accepts only a staging directory and a marker path.
 
 ## Quick start
 
@@ -164,6 +166,26 @@ Set `threat_intelligence.enabled: true` and point `threat_intelligence.path` at 
 ```
 
 The daemon validates addresses with `net/netip`, canonicalizes host addresses to `/32` or `/128`, ignores already expired records, collapses duplicates by source and indicator, and enforces the configured indicator and record-size limits. Reloads are whole-file replacements. A malformed, unreadable, oversized, or expired-only file never replaces the last valid snapshot. Feed state is in-memory and is not recovered from SQLite. Use the decisions view, `decisions list`, `status`, and `doctor` to inspect enrichment and feed health. The feed is advisory only and is never an automatic standalone ban criterion.
+
+## Self-update workflow
+
+The self-update feature is opt-in and disabled by default (`update.enabled: false`). When enabled, the daemon checks a signed release manifest, verifies and stages a bundle, and an administrator can apply or roll back the staged release from the CLI or WebUI. The daemon never executes the apply itself: it writes a bounded authorization marker, and a root-owned `nginx-guard-update` helper invoked by a systemd `.path`/`.service` pair performs the file replacement and service restart. The WebUI process never gains root or `CAP_NET_ADMIN`, and the helper accepts only a staging directory and a marker path, never a shell command or arbitrary filesystem path.
+
+```yaml
+update:
+  enabled: false
+  manifest_url: https://releases.example.test/nginx-guard/release.json
+  channel: stable
+  pinned_version: ""
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  max_manifest_bytes: 1048576
+  check_interval: 6h
+  public_key: "" # base64 Ed25519 release public key
+  allow_prerelease: false
+```
+
+Enabling the feature requires an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key. The daemon pins the public key in `update.public_key`; the helper reads the matching key from the fixed root-owned `/etc/nginx-guard/update-public-key`. Releases are described by a signed `release.json` and a detached `release.json.sig`; checksum-only verification is never accepted. The apply procedure backs up the database, installs into a versioned layout, flips the `current` symlinks, restarts the daemon, waits for `/readyz`, then starts the WebUI; a failed readiness check rolls back automatically. Migrations are forward-only and rollback restores binaries only. The release bundle and Debian installer do not yet package the helper, its units, or the public-key file, so install them separately until packaging is added. See `docs/OPERATIONS.md`, `docs/RELEASE.md`, `docs/SPECIFICATION.md` §15/§16, and `docs/MERGE-PRESERVATION.md`.
 
 ## M4 manual mitigation workflow
 

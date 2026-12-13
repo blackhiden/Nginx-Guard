@@ -2,10 +2,7 @@
 
 **Purpose:** Preserve the nginx-guard self-update feature when this repository merges changes from `upstream`.
 **Feature domain:** `update`
-**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the daemon update routes (UPD-023), the CLI update commands (UPD-024), the privileged helper verification gate (UPD-030), the apply procedure (UPD-031), the daemon apply route and marker (UPD-032), durable update result recovery (UPD-033), and admin rollback with bounded retention (UPD-034) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
-**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), the apply procedure (UPD-031), the daemon apply route and marker (UPD-032), durable update result recovery (UPD-033), and admin rollback with bounded retention (UPD-034) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
-**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), the daemon apply authorization route and marker (UPD-032), the apply procedure (UPD-031), durable update result recovery (UPD-033), admin rollback with bounded retention (UPD-034), and the CLI apply command (UPD-040) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
-**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), the daemon apply authorization route and marker (UPD-032), the apply procedure (UPD-031), durable update result recovery (UPD-033), admin rollback with bounded retention (UPD-034), the WebUI update view and API client (UPD-041), and the WebUI progress, error, and degraded states (UPD-042) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
+**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the daemon update routes (UPD-023), the CLI update commands (UPD-024), the privileged helper verification gate (UPD-030), the apply procedure (UPD-031), the daemon apply route and marker (UPD-032), durable update result recovery (UPD-033), admin rollback with bounded retention (UPD-034), the CLI apply command (UPD-040), the WebUI update view and API client (UPD-041), the WebUI progress, error, and degraded states (UPD-042), the update test suites (UPD-050), the security review (UPD-051), the end-to-end lifecycle test (UPD-052), and the documentation synchronization (UPD-053) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 
 ## 1. Why this document exists
 
@@ -135,6 +132,7 @@ Feature-specific checks:
 - Upstream may change the release workflow; re-apply the manifest generation, signing, and publish steps.
 - Upstream may change the schema; renumber the feature migration if needed and re-run the migration tests.
 - Upstream may change the readiness contract; re-apply the apply-time readiness gate.
+- The release pipeline and Debian installer do not yet package the `nginx-guard-update` helper, its units, or the public-key file; re-apply the packaging changes when they are added.
 
 ## 7. Ownership
 

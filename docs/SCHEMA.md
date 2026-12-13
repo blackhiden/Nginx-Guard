@@ -506,7 +506,7 @@ update:
   allow_prerelease: false
 ```
 
-`enabled` defaults to `false`. When enabled, `manifest_url` must be an HTTPS URL or an absolute local path, `public_key` must be a base64 Ed25519 key, `staging_dir` must be absolute, `max_bundle_bytes` must be positive and at most 1 GiB, `max_manifest_bytes` must be positive and at most 16 MiB (default 1 MiB), and `check_interval` must be within `1m..24h`. `channel` is `stable` or `prerelease`; `pinned_version` is an optional semantic version. The manifest URL, staging path, and raw artifact bytes are never persisted.
+`enabled` defaults to `false`. When enabled, `manifest_url` must be an HTTPS URL or an absolute local path, `public_key` must be a base64 Ed25519 key, `staging_dir` must be absolute, `max_bundle_bytes` must be positive and at most 1 GiB, `max_manifest_bytes` must be positive and at most 16 MiB (default 1 MiB), and `check_interval` must be within `1m..24h`. `channel` is `stable` or `prerelease`; `pinned_version` is an optional semantic version. The manifest URL and raw artifact bytes are never persisted. The daemon-owned `update_state` row stores the staged version, staging path, and staged SHA-256 so the daemon can re-verify the staged bundle before an apply or rollback; the control API never returns the manifest URL, staging path, or artifact bytes.
 
 ## 6. Nginx normalized event schema
 

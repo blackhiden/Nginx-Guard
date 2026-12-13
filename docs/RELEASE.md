@@ -78,6 +78,8 @@ dist/
 └── release.json.sig
 ```
 
+The bundle does not yet include the `nginx-guard-update` helper, the `deploy/update/*` systemd units, or the release public-key file. The self-update helper must be installed separately through the deployment's approved configuration-management process until the release pipeline and installer package it; see `docs/ARCHITECTURE.md` §15 residual risks.
+
 The Debian installer creates locked `nginx-guard` daemon, `nginx-guard-cli`, and `nginx-guard-web` identities; installs the binaries, assets, safe first-run configuration, systemd units, and tmpfiles entry; and enables both units, starting or restarting both services unless `--no-start` is supplied (which leaves already-running services untouched). It preserves existing database state and refuses existing configuration whose socket/database/peer UID values do not match the packaged service layout. The initial configuration uses `observe_only` sources and keeps nftables disabled. The CLI is not granted a capability. The WebUI is not granted `CAP_NET_ADMIN` and never receives SQLite access. The daemon unit alone is allowed the nftables netlink family. The WebUI systemd unit listens on `0.0.0.0:8080` by default and serves plaintext HTTP; restrict the port to trusted networks or change the unit to bind to loopback behind a TLS-terminating reverse proxy. The installer warns that it does not configure the host firewall or TLS.
 
 ## Verification checklist
