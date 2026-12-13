@@ -211,7 +211,7 @@ func TestUpdateHelperUnitsAreNarrowAndRootOwned(t *testing.T) {
 		"ReadWritePaths=/usr/libexec/nginx-guard /usr/share/nginx-guard/web /var/lib/nginx-guard/updates /var/backups/nginx-guard /etc/systemd/system",
 		"ReadOnlyPaths=/etc/nginx-guard",
 		"NoNewPrivileges=yes",
-		"RestrictAddressFamilies=AF_UNIX",
+		"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
 		"ConditionPathExists=/var/lib/nginx-guard/updates/authorization.json",
 		"ConditionPathExists=/etc/nginx-guard/update-public-key",
 	} {

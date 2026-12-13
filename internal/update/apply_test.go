@@ -522,6 +522,7 @@ func verifiedBundleFor(t *testing.T) VerifiedBundle {
 		Manifest:     manifest,
 		ManifestHash: manifestHashForTest(t, manifest),
 		Artifacts:    manifest.Artifacts,
+		MaxFileBytes: defaultLimits().MaxFileBytes,
 	}
 }
 
@@ -616,6 +617,28 @@ func TestApplierAppliesVerifiedBundle(t *testing.T) {
 	}
 	if _, err := os.Stat(layout.resultPath); err != nil {
 		t.Fatalf("result file missing: %v", err)
+	}
+}
+
+// TestApplierRejectsTamperedInstalledBundle proves the post-install
+// re-verification closes the TOCTOU window: a file swapped after the helper's
+// initial verification is caught before the symlink flip.
+func TestApplierRejectsTamperedInstalledBundle(t *testing.T) {
+	t.Parallel()
+
+	bundle := verifiedBundleFor(t)
+	layout := newApplyLayout(t, "v1.0.0")
+	applier := newTestApplier(t, layout, &fakeServiceManager{}, &fakeReadiness{results: []bool{true}})
+
+	if err := applier.install(bundle); err != nil {
+		t.Fatalf("install() returned an error: %v", err)
+	}
+	installed := filepath.Join(layout.binDir, versionsDirName, bundle.Version, "nginx-guardd")
+	if err := os.WriteFile(installed, []byte("tampered binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := applier.verifyInstalledBundle(bundle); err == nil {
+		t.Fatal("verifyInstalledBundle() accepted a tampered installed binary")
 	}
 }
 

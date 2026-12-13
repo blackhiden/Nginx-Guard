@@ -766,6 +766,7 @@ func (service *UpdateService) verifyStagedBundle(state store.UpdateState) (updat
 		Manifest:     manifest,
 		ManifestHash: manifestHash,
 		Artifacts:    manifest.Artifacts,
+		MaxFileBytes: limits.MaxFileBytes,
 	}, nil
 }
 

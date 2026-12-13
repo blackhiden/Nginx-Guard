@@ -8,7 +8,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"flag"
 	"fmt"
@@ -46,7 +45,7 @@ func run(args []string, stdout, stderr io.Writer, publicKeyPath string) error {
 	if !filepath.IsAbs(*stagingDir) || !filepath.IsAbs(*markerPath) {
 		return errors.New("--staging-dir and --marker must be absolute paths")
 	}
-	publicKey, err := readPublicKey(publicKeyPath)
+	publicKey, err := update.ReadPublicKeyFile(publicKeyPath)
 	if err != nil {
 		return err
 	}
@@ -82,13 +81,4 @@ func run(args []string, stdout, stderr io.Writer, publicKeyPath string) error {
 	}
 	fmt.Fprintf(stdout, "completed update operation for %s\n", verified.Version)
 	return nil
-}
-
-// readPublicKey reads the pinned base64 Ed25519 release public key.
-func readPublicKey(path string) (ed25519.PublicKey, error) {
-	contents, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read release public key: %w", err)
-	}
-	return update.ParsePublicKey(string(contents))
 }

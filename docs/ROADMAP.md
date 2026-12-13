@@ -537,7 +537,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-051: Security review of the update path
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Review the new trust boundaries before release.
 - **Files affected:** `docs/OPERATIONS.md`, `docs/SPECIFICATION.md`, `docs/ARCHITECTURE.md`.
 - **Implementation details:** Review signature verification, key custody, HTTPS/redirect policy, path traversal, symlink/TOCTOU, disk exhaustion, marker forgery, root helper input surface, audit completeness, and the absence of arbitrary shell/paths. Record findings and fixes.
@@ -546,6 +546,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Manual review plus targeted tests.
 - **Verification:** Documented review checklist.
 - **Risks:** A missed TOCTOU; re-verify in the helper immediately before swap.
+- **Completion note:** The review checklist and findings are recorded in `docs/ARCHITECTURE.md` §15 "Security review (UPD-051)". Two high-severity findings were fixed: (1) a TOCTOU where the helper verified the staged bundle but `Applier.Apply` copied from the daemon-writable staging directory without re-verifying the copied files — `Applier.verifyInstalledBundle` now re-verifies the installed binaries, WebUI assets, and systemd units against the signed manifest after the copy and before the symlink flip and `daemon-reload`; and (2) the helper unit's `RestrictAddressFamilies=AF_UNIX` blocked the loopback TCP readiness gate, so every apply would have rolled back — the unit now allows `AF_UNIX AF_INET AF_INET6`. Two lower-severity findings were also fixed: `update.ReadPublicKeyFile` rejects a non-regular, group/world-writable, or (when running as root) non-root-owned key file, and `readBoundedFile` now uses `Lstat` and rejects symlinks. Residual medium/low risks (failed verification not audited, release pipeline/installer not packaging the helper, applier not installing tmpfiles/config templates, unpruned database backups, marker not removed after processing) are documented with recommendations and do not block the review. Verification: `go test ./...`, `go test -race ./internal/update/...`, `go vet ./...`, `gofmt -l ./cmd ./internal ./deploy` (clean), and `systemd-analyze verify deploy/update/nginx-guard-update.service` (passes with the expected missing-executable warning on the development host).
 
 #### UPD-052: End-to-end disposable VM/namespace test
 

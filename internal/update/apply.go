@@ -252,13 +252,22 @@ func (applier *Applier) Apply(ctx context.Context, bundle VerifiedBundle) (Apply
 		applier.restore(backup)
 		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("install bundle: %w", err))
 	}
-	if err := applier.flip(bundle.Version); err != nil {
-		applier.restore(backup)
-		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("swap version: %w", err))
-	}
 	if err := applier.installUnits(bundle); err != nil {
 		applier.restore(backup)
 		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("install units: %w", err))
+	}
+	// Re-verify the installed files against the signed manifest before the
+	// symlink flip and daemon-reload. The staging directory is writable by the
+	// daemon, so a compromised daemon could swap a staged file after the
+	// helper's initial verification. The installed files live in root-owned
+	// directories, so verifying them here closes that TOCTOU window.
+	if err := applier.verifyInstalledBundle(bundle); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("verify installed bundle: %w", err))
+	}
+	if err := applier.flip(bundle.Version); err != nil {
+		applier.restore(backup)
+		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("swap version: %w", err))
 	}
 	if err := applier.services.DaemonReload(ctx); err != nil {
 		applier.restore(backup)
@@ -705,6 +714,43 @@ func (applier *Applier) installUnits(bundle VerifiedBundle) error {
 	return nil
 }
 
+// verifyInstalledBundle re-verifies the installed binaries, WebUI assets, and
+// systemd units against the signed manifest.
+//
+// The helper verifies the staged bundle before the apply procedure runs, but the
+// staging directory is writable by the daemon. A compromised daemon could swap a
+// staged file after that verification and before the copy. The installed files
+// live in root-owned directories, so verifying them after the copy and before
+// the symlink flip and daemon-reload proves the running version matches the
+// signed manifest and closes that TOCTOU window.
+func (applier *Applier) verifyInstalledBundle(bundle VerifiedBundle) error {
+	maxBytes := bundle.MaxFileBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxFileBytes
+	}
+	binVersionDir := filepath.Join(applier.binDir, versionsDirName, bundle.Version)
+	assetVersionDir := filepath.Join(applier.assetDir, versionsDirName, bundle.Version)
+	for _, artifact := range bundle.Manifest.Artifacts {
+		var installed string
+		switch {
+		case strings.HasPrefix(artifact.Name, "bin/"):
+			installed = filepath.Join(binVersionDir, filepath.FromSlash(strings.TrimPrefix(artifact.Name, "bin/")))
+		case strings.HasPrefix(artifact.Name, "web/"):
+			installed = filepath.Join(assetVersionDir, filepath.FromSlash(strings.TrimPrefix(artifact.Name, "web/")))
+		case artifact.Name == DaemonUnit || artifact.Name == WebUnit:
+			installed = filepath.Join(applier.unitDir, artifact.Name)
+		default:
+			// The applier does not install configuration templates, tmpfiles,
+			// or release metadata into the versioned layout.
+			continue
+		}
+		if err := VerifyArtifactFile(installed, artifact, maxBytes); err != nil {
+			return fmt.Errorf("verify installed %q: %w", artifact.Name, err)
+		}
+	}
+	return nil
+}
+
 // copyTree copies a directory tree, refusing symlinks and preserving modes.
 func copyTree(src, dst string, mode os.FileMode) error {
 	info, err := os.Lstat(src)
@@ -922,6 +968,9 @@ type VerifiedBundle struct {
 	Manifest     Manifest
 	ManifestHash string
 	Artifacts    []Artifact
+	// MaxFileBytes bounds a single installed file when re-verifying the
+	// installed layout. Zero uses DefaultMaxFileBytes.
+	MaxFileBytes int64
 }
 
 // ExecutorOptions configures an Executor.
@@ -1113,6 +1162,7 @@ func (executor *Executor) Verify(ctx context.Context) (AuthorizationMarker, Veri
 		Manifest:     manifest,
 		ManifestHash: computedHash,
 		Artifacts:    manifest.Artifacts,
+		MaxFileBytes: executor.limits.MaxFileBytes,
 	}, nil
 }
 
@@ -1165,17 +1215,22 @@ func verifyDetachedSignature(manifest Manifest, stagedDir string, maxBytes int64
 	}
 }
 
-// readBoundedFile reads a file and rejects it when it exceeds maxBytes.
+// readBoundedFile reads a regular file and rejects it when it exceeds maxBytes.
 //
 // It checks the on-disk size before reading so an oversized file is not loaded
-// into memory, then re-checks the bytes actually read to close the race.
+// into memory, then re-checks the bytes actually read to close the race. It
+// rejects symlinks and non-regular files so a swapped path cannot redirect the
+// read outside the staged bundle.
 func readBoundedFile(path string, maxBytes int64, readFile func(string) ([]byte, error)) ([]byte, error) {
 	if maxBytes <= 0 {
 		return nil, errors.New("file size bound must be positive")
 	}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("file %q is not a regular file", path)
 	}
 	if info.Size() > maxBytes {
 		return nil, fmt.Errorf("file %q exceeds the size bound", path)
