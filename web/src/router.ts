@@ -1,4 +1,10 @@
-export type Route = "overview" | "decisions" | "blocks" | "allows" | "system";
+export type Route =
+  | "overview"
+  | "decisions"
+  | "blocks"
+  | "allows"
+  | "system"
+  | "update";
 
 const fallbackRoute: Route = "overview";
 
@@ -8,7 +14,8 @@ export function routeFromHash(hash: string): Route {
     path === "decisions" ||
     path === "blocks" ||
     path === "allows" ||
-    path === "system"
+    path === "system" ||
+    path === "update"
   ) {
     return path;
   }

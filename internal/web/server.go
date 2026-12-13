@@ -172,7 +172,13 @@ func apiHandler(client *control.Client) http.Handler {
 				writeAPIError(writer, http.StatusForbidden, "origin_invalid", "the request origin is not allowed")
 				return
 			}
-			if mediaType := request.Header.Get("Content-Type"); !strings.HasPrefix(mediaType, "application/json") {
+			mediaType := request.Header.Get("Content-Type")
+			if path == "/v1/update/download" {
+				if !strings.HasPrefix(mediaType, "application/octet-stream") {
+					writeAPIError(writer, http.StatusUnsupportedMediaType, "invalid_request", "the request content type is not supported")
+					return
+				}
+			} else if !strings.HasPrefix(mediaType, "application/json") {
 				writeAPIError(writer, http.StatusUnsupportedMediaType, "invalid_request", "the request content type is not supported")
 				return
 			}
@@ -196,6 +202,35 @@ func apiHandler(client *control.Client) http.Handler {
 				_, _ = writer.Write(response.Body)
 				return
 			}
+		}
+		if path == "/v1/update/download" {
+			session, _ := request.Cookie(sessionCookieName)
+			csrf, _ := request.Cookie(csrfCookieName)
+			sessionToken := ""
+			csrfToken := ""
+			if session != nil {
+				sessionToken = session.Value
+			}
+			if csrf != nil {
+				csrfToken = csrf.Value
+			}
+			forwarded, err := client.ForwardStream(request.Context(), control.ForwardRequest{
+				Method:    request.Method,
+				Path:      path,
+				Session:   sessionToken,
+				CSRF:      csrfToken,
+				UserAgent: request.UserAgent(),
+				RequestID: uuid.NewString(),
+			}, request.Body)
+			if err != nil {
+				writeAPIError(writer, http.StatusServiceUnavailable, "daemon_unavailable", "the daemon is not available")
+				return
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			writer.Header().Set("Cache-Control", "no-store")
+			writer.WriteHeader(forwarded.Status)
+			_, _ = writer.Write(forwarded.Body)
+			return
 		}
 		body, err := readRequestBody(request)
 		if err != nil {

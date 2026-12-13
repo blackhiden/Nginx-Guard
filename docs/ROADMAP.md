@@ -1,7 +1,7 @@
 # nginx-guard Roadmap
 
 **Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, and daemon update routes, and the U3 privileged helper and apply procedure are implemented.
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, the daemon apply authorization route and marker (UPD-032), durable update result recovery (UPD-033), and admin rollback with bounded retention (UPD-034) are implemented.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, the daemon apply authorization route and marker (UPD-032), durable update result recovery (UPD-033), admin rollback with bounded retention (UPD-034), and the WebUI update view and API client (UPD-041) are implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -494,15 +494,16 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-041: Add the WebUI update view and API client
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Let an admin check, stage, apply, and roll back from the WebUI.
-- **Files affected:** `web/src/api.ts`, `web/src/contracts.ts`, `web/src/main.ts`, `web/src/router.ts`, `web/src/main.test.ts`, `internal/web/server.go`.
+- **Files affected:** `web/src/api.ts`, `web/src/contracts.ts`, `web/src/main.ts`, `web/src/router.ts`, `web/src/main.test.ts`, `internal/web/server.go`, `internal/control/client.go`.
 - **Implementation details:** Add update contracts (`UpdateStatus`, `UpdateAvailability`, `UpdateHistory`), API methods, a `system`-route update section (or a new `update` route), and admin-only controls with explicit confirmation. Show current version, available version, channel, staged state, last result, and rollback. Hide controls for non-admins but enforce server-side authorization. Add the new routes to `webAPIPath`.
 - **Dependencies:** UPD-023, UPD-032, UPD-034.
 - **Acceptance criteria:** The WebUI shows update state and admin controls; non-admins see read-only status; errors and degraded states are clear.
 - **Tests:** Frontend tests for the update view and API client; web server route tests.
 - **Verification:** `pnpm --dir web test`; `pnpm --dir web build`.
 - **Risks:** UI-only authorization; the daemon remains authoritative.
+- **Completion note:** The WebUI adds a dedicated `update` route with typed `UpdateStatus`, `UpdateAvailability`, and `UpdateHistory` contracts and `updateStatus`, `checkUpdate`, `downloadUpdate`, `applyUpdate`, and `rollbackUpdate` API methods. The view shows the current version, staged version, channel, last check, last result, availability detail, and bounded durable history. Administrators get check, bundle staging, apply, and rollback controls with explicit confirmation; non-admins see a read-only status and a permission note. The daemon remains authoritative for `admin` authorization, CSRF, and confirmation. `internal/web/server.go` already listed the update routes in `webAPIPath`; it now accepts `application/octet-stream` for `/v1/update/download` and streams the bundle to the daemon through the new `control.Client.ForwardStream`, preserving the session and CSRF headers without buffering the bundle in the WebUI process. Tests cover the router, API client (including the binary staging request), admin controls, viewer read-only presentation, and the web server status/download forwarding path.
 
 #### UPD-042: Add progress, error, and degraded states
 
