@@ -550,7 +550,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-052: End-to-end disposable VM/namespace test
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Prove the full update lifecycle on a disposable host.
 - **Files affected:** `tests/update/` (new), `docs/VALIDATION.md`.
 - **Implementation details:** In a disposable VM or namespace, install the current version, publish a signed newer bundle, check, download, stage, apply, verify readiness, and roll back. Confirm the database is preserved and migrations are forward-only. Never run against a developer or production host.
@@ -559,6 +559,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** The end-to-end test itself.
 - **Verification:** Documented command and result in `docs/VALIDATION.md`.
 - **Risks:** Host contamination; use a disposable environment only.
+- **Completion note:** `tests/update/e2e_test.go` re-executes itself under `unshare --user --map-root-user --mount --propagation private` and mounts disposable tmpfs filesystems over `/var`, `/usr/libexec`, `/usr/share`, and `/etc`. Inside that namespace it installs `v1.0.0`, seeds the production SQLite schema and durable state, publishes a signed `v1.1.0` bundle, runs the production `Checker` and `Stager`, then runs the real `nginx-guard-update` helper with a bounded authorization marker, a fixed-argument fake `systemctl`, and a real loopback `/readyz` endpoint. It asserts the applied result, the new `current` version, the installed unit, retention, the database backup, and the unchanged live database, then runs the helper again with a rollback marker and asserts the restored `v1.0.0` version and `rolled_back` result. It reopens the database through the production migration runner and asserts the schema version and migration count are unchanged and the seeded rows survive, confirming database preservation and forward-only migrations. The test skips when `unshare`, `go`, or the readiness port is unavailable and never falls back to the developer or production host paths. Verification: `go test ./tests/update/... -run TestUpdateLifecycleEndToEnd -v` passed; `go test ./...`, `go vet ./...`, and `gofmt -l ./cmd ./internal ./tests` passed. The evidence and limitations are recorded in `docs/VALIDATION.md`.
 
 #### UPD-053: Update documentation
 
