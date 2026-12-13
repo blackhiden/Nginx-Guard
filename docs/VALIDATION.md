@@ -187,3 +187,36 @@ The signed release pipeline was validated on the development host without instal
 - `go test ./...` and `go vet ./...` passed.
 
 The CI workflow was not executed from this repository. The workflow now requires the `NGINX_GUARD_SIGNING_KEY` secret, writes it to `$RUNNER_TEMP` with `umask 077`, signs the manifest, verifies the signature and checksums, runs the two tamper checks, and publishes `release.json` and `release.json.sig` with the tarball and checksum. The private key is never committed or uploaded. The release workflow has not yet published a release from this repository.
+
+## M8 Phase U5 end-to-end update lifecycle validation (UPD-052)
+
+The full update lifecycle was validated on the development host inside a disposable private user and mount namespace. The test never installed a system service, changed Nginx, changed the host firewall, or granted a new host capability.
+
+Command:
+
+```bash
+go test ./tests/update/... -run TestUpdateLifecycleEndToEnd -v
+```
+
+Result: `PASS` (`ok github.com/nginx-guard/nginx-guard/tests/update`). The verbose child output showed the production helper completing both operations:
+
+```text
+privileged helper: completed update operation for v1.1.0
+privileged helper: completed update operation for v1.1.0
+```
+
+The test re-executes itself under `unshare --user --map-root-user --mount --propagation private` and mounts disposable tmpfs filesystems over `/var`, `/usr/libexec`, `/usr/share`, and `/etc`. Inside that namespace it:
+
+1. Installs the current `v1.0.0` versioned layout (`versions/v1.0.0` plus `current` symlinks) and its systemd units.
+2. Creates the SQLite database through the production migration runner, seeds a durable `update_state` row and an audit sentinel, checkpoints the WAL, and records the schema version and migration count.
+3. Publishes a signed `v1.1.0` bundle with a throwaway Ed25519 key, writes the pinned public key to `/etc/nginx-guard/update-public-key`, and writes the signed manifest source.
+4. Runs the production `update.Checker` and asserts `available` for the newer compatible release.
+5. Runs the production `update.Stager` and asserts the bundle is verified and staged atomically.
+6. Runs the real `nginx-guard-update` helper binary with a bounded authorization marker. The helper re-verifies the marker, manifest signature, and every artifact checksum, backs up the database, installs `versions/v1.1.0`, flips the `current` symlinks, installs the changed units, runs `systemctl daemon-reload`, starts the daemon, polls the real loopback `/readyz` endpoint, then starts the WebUI.
+7. Asserts the applied result, the new `current` version, the installed unit, the retained versions, the database backup, and the unchanged live database.
+8. Runs the helper again with a rollback marker and asserts the restored `v1.0.0` version, the `rolled_back` result, the database backup, and the unchanged live database.
+9. Reopens the database through the production migration runner and asserts the schema version and migration count are unchanged, the audit sentinel survives, and the seeded `update_state` row is intact. This confirms the database is preserved and migrations are forward-only.
+
+The test uses a fixed-argument fake `systemctl` because systemd is not run inside the user namespace, and a local HTTP readiness endpoint on `127.0.0.1:9817` because the helper polls the documented fixed readiness URL. The helper binary is built with `CGO_ENABLED=0` so it runs after `/etc` is hidden. The test skips when `unshare`, `go`, or the readiness port is unavailable; it never falls back to the developer or production host paths.
+
+Limitations: this is a disposable namespace test, not a full VM or a real systemd boot. It does not exercise a real service manager, a real daemon process, or a real WebUI process. The existing `internal/update` tests cover the failure, tamper, and readiness-failure paths; this test covers the successful end-to-end lifecycle and the database/migration invariants.
