@@ -5,6 +5,7 @@
 **Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the daemon update routes (UPD-023), the CLI update commands (UPD-024), the privileged helper verification gate (UPD-030), the apply procedure (UPD-031), the daemon apply route and marker (UPD-032), durable update result recovery (UPD-033), and admin rollback with bounded retention (UPD-034) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 **Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), the apply procedure (UPD-031), the daemon apply route and marker (UPD-032), durable update result recovery (UPD-033), and admin rollback with bounded retention (UPD-034) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 **Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), the daemon apply authorization route and marker (UPD-032), the apply procedure (UPD-031), durable update result recovery (UPD-033), admin rollback with bounded retention (UPD-034), and the CLI apply command (UPD-040) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
+**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), the daemon apply authorization route and marker (UPD-032), the apply procedure (UPD-031), durable update result recovery (UPD-033), admin rollback with bounded retention (UPD-034), and the WebUI update view and API client (UPD-041) are implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 
 ## 1. Why this document exists
 
@@ -23,7 +24,7 @@ The feature is partially implemented. The paths below are the feature domain; up
 | `cmd/nginx-guard-update/` | Privileged apply/rollback helper |
 | `deploy/update/` | systemd `.path`/`.service` units for the helper |
 | `internal/store/sqlite/migrations/0005_update_state.sql` | Durable update state and history |
-| `web/src/update.ts` (or the update view module) | WebUI update view |
+| `web/src/update.ts` (not created; the update view lives in the shared `web/src/main.ts` and `web/src/router.ts`) | WebUI update view |
 | `tests/update/` | End-to-end update tests |
 | `docs/MERGE-PRESERVATION.md` | This document |
 
@@ -35,7 +36,7 @@ The feature is partially implemented. The paths below are the feature domain; up
 | `internal/config/validate.go` | Add update validation | Re-apply the update validation block; keep upstream validation |
 | `internal/control/dto.go` | Add update route constants and DTOs | Re-apply the update constants/DTOs; keep upstream routes |
 | `internal/control/server.go` | Add update routes and authorization | Re-apply the update handlers; keep upstream handlers |
-| `internal/control/client.go` | Add update client methods and forward paths | Re-apply the update methods and `allowedForwardPath` entries |
+| `internal/control/client.go` | Add update client methods, `ForwardStream`, and forward paths | Re-apply the update methods, `ForwardStream`, and `allowedForwardPath` entries |
 | `internal/cli/root.go` | Add the `update` command group and usage | Re-apply the `update` case and usage lines |
 | `internal/web/server.go` | Add update routes to `webAPIPath` | Re-apply the update route entries |
 | `internal/app/daemon.go` | Wire the update service | Re-apply the update wiring; keep upstream wiring |

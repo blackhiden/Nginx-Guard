@@ -376,4 +376,160 @@ describe("authenticated WebUI", () => {
       "do not change score, action, eligibility, or firewall state",
     );
   });
+
+  it("shows update state and admin controls, and checks for updates", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    let updateState = "staged";
+    const fetchMock = vi.fn((input: string) => {
+      if (input === "/api/v1/auth/session")
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "admin",
+              username: "admin",
+              role: "admin",
+              session_id: "session",
+            },
+          }),
+        );
+      if (input === "/api/v1/update/check")
+        return Promise.resolve(
+          response({
+            availability: {
+              status: "available",
+              reason: "newer_available",
+              current_version: "v1.0.0",
+              manifest_version: "v1.1.0",
+              channel: "stable",
+              checked_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+        );
+      if (input === "/api/v1/update/apply") {
+        updateState = "applying";
+        return Promise.resolve(
+          response({
+            apply: {
+              state: "applying",
+              version: "v1.1.0",
+              manifest_hash: "abc",
+              issued_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+        );
+      }
+      if (input === "/api/v1/update")
+        return Promise.resolve(
+          response({
+            update: {
+              enabled: true,
+              state: updateState,
+              current_version: "v1.0.0",
+              staged_version: "v1.1.0",
+              channel: "stable",
+              updated_at: "2026-12-13T00:00:00Z",
+              history: [
+                {
+                  id: "history-1",
+                  from_version: "v1.0.0",
+                  to_version: "v1.1.0",
+                  state: "staged",
+                  actor: "admin",
+                  occurred_at: "2026-12-13T00:00:00Z",
+                  detail: "staged verified bundle",
+                },
+              ],
+            },
+          }),
+        );
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("admin · admin"),
+    );
+    window.location.hash = "#/update";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("v1.1.0"),
+    );
+    expect(document.body.textContent).toContain("Authorized release actions");
+    expect(document.body.textContent).toContain("staged verified bundle");
+
+    const checkButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='check-update']",
+    );
+    if (!checkButton) throw new Error("check update button missing");
+    checkButton.click();
+    await vi.waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/update/check",
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+
+    const applyButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='apply-update']",
+    );
+    if (!applyButton) throw new Error("apply update button missing");
+    applyButton.click();
+    await vi.waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/update/apply",
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+  });
+
+  it("keeps update controls out of the viewer presentation", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input === "/api/v1/auth/session")
+          return Promise.resolve(
+            response({
+              principal: {
+                user_id: "viewer",
+                username: "viewer",
+                role: "viewer",
+                session_id: "session",
+              },
+            }),
+          );
+        if (input === "/api/v1/update")
+          return Promise.resolve(
+            response({
+              update: {
+                enabled: true,
+                state: "idle",
+                current_version: "v1.0.0",
+                channel: "stable",
+                updated_at: "2026-12-13T00:00:00Z",
+              },
+            }),
+          );
+        return Promise.resolve(response(dashboardResponses[input]));
+      }),
+    );
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("viewer · viewer"),
+    );
+    window.location.hash = "#/update";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("v1.0.0"),
+    );
+    expect(document.body.textContent).toContain("READ-ONLY ROLE");
+    expect(document.body.textContent).not.toContain(
+      "Authorized release actions",
+    );
+    expect(document.body.textContent).not.toContain("Check for updates");
+  });
 });

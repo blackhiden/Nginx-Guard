@@ -361,6 +361,47 @@ func (client *Client) Forward(ctx context.Context, forward ForwardRequest) (Forw
 	return ForwardResponse{Status: response.StatusCode, Body: json.RawMessage(contents)}, nil
 }
 
+// ForwardStream calls a fixed, versioned daemon API contract with a streaming
+// binary body on behalf of the unprivileged WebUI process. It preserves the
+// same session, CSRF, and request-id headers as Forward.
+func (client *Client) ForwardStream(ctx context.Context, forward ForwardRequest, body io.Reader) (ForwardResponse, error) {
+	parsedPath, err := url.Parse(forward.Path)
+	if err != nil || !allowedForwardPath(parsedPath.Path) {
+		return ForwardResponse{}, fmt.Errorf("invalid forwarded control path")
+	}
+	requestURL := (&url.URL{Scheme: "http", Host: "unix", Path: parsedPath.Path, RawQuery: parsedPath.RawQuery}).String()
+	request, err := http.NewRequestWithContext(ctx, forward.Method, requestURL, body)
+	if err != nil {
+		return ForwardResponse{}, fmt.Errorf("create forwarded control request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/octet-stream")
+	if forward.Session != "" {
+		request.Header.Set(SessionHeader, forward.Session)
+	}
+	if forward.CSRF != "" {
+		request.Header.Set(CSRFHeader, forward.CSRF)
+	}
+	if forward.UserAgent != "" {
+		request.Header.Set("User-Agent", forward.UserAgent)
+	}
+	if forward.RequestID != "" {
+		request.Header.Set(RequestIDHeader, forward.RequestID)
+	}
+	response, err := client.httpClient.Do(request)
+	if err != nil {
+		return ForwardResponse{}, fmt.Errorf("forward control request: %w", err)
+	}
+	defer response.Body.Close()
+	contents, err := io.ReadAll(io.LimitReader(response.Body, 1<<20+1))
+	if err != nil {
+		return ForwardResponse{}, fmt.Errorf("read forwarded control response: %w", err)
+	}
+	if len(contents) > 1<<20 {
+		return ForwardResponse{}, fmt.Errorf("forwarded control response exceeds limit")
+	}
+	return ForwardResponse{Status: response.StatusCode, Body: json.RawMessage(contents)}, nil
+}
+
 func allowedForwardPath(path string) bool {
 	switch path {
 	case statusPath, sourcesPath, eventsPath, policyPath, decisionsPath, doctorPath,
