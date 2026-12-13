@@ -1,7 +1,7 @@
 # nginx-guard Roadmap
 
 **Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, and daemon update routes, and the U3 privileged helper and apply procedure are implemented.
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, the daemon apply authorization route and marker (UPD-032), durable update result recovery (UPD-033), and admin rollback with bounded retention (UPD-034) are implemented.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, the daemon apply authorization route and marker (UPD-032), durable update result recovery (UPD-033), admin rollback with bounded retention (UPD-034), and the CLI apply command (UPD-040) are implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -482,7 +482,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-040: Add CLI `update apply` command
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Complete the CLI update workflow.
 - **Files affected:** `internal/cli/root.go`, `internal/cli/root_test.go`, `README.md`.
 - **Implementation details:** Add `nginx-guard update apply --yes` with `--output text|json`. Require `--yes` for non-interactive use. Print the staged version, confirmation, and result. Update the usage text. The rollback command is delivered by UPD-034.
@@ -491,6 +491,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** CLI tests.
 - **Verification:** `go test ./internal/cli/...`.
 - **Risks:** Accidental apply; require `--yes` and a typed confirmation.
+- **Completion note:** `runUpdate` now dispatches `apply` to `applyUpdate`, which reuses the existing `control.Client.ApplyUpdate` method added by UPD-032 and sends `control.UpdateApplyRequest{Confirm: true}`. The command requires `--yes` and returns the same usage error as the other confirmed mutations when it is absent. Text output prints `CONFIRMED true`, the resulting `STATE`, the `STAGED VERSION`, the `MANIFEST HASH`, and the `ISSUED` time; JSON output reuses the `control.UpdateApplyResponse` envelope. The command never executes the apply itself, never bypasses the daemon, and never prints the manifest URL or staging path. The `update` usage strings and `printUsage` now list `apply` alongside `status|check|download|rollback`. Tests start a fake Unix-socket control server and cover the missing-`--yes` usage error, text output, stable JSON, the `confirm: true` body, the disabled-feature error, and rejection of an unknown subcommand.
 
 #### UPD-041: Add the WebUI update view and API client
 

@@ -383,16 +383,73 @@ func TestUpdateCheckReportsDisabledFeature(t *testing.T) {
 
 func TestUpdateRejectsUnknownSubcommand(t *testing.T) {
 	t.Parallel()
-	err := Run(context.Background(), []string{"update", "apply"}, &bytes.Buffer{}, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "usage: nginx-guard update status|check|download|rollback") {
-		t.Fatalf("update apply error = %v, want usage error", err)
+	err := Run(context.Background(), []string{"update", "bogus"}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "usage: nginx-guard update status|check|download|apply|rollback") {
+		t.Fatalf("update bogus error = %v, want usage error", err)
+	}
+}
+
+func TestUpdateApplyRequiresConfirmation(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{})
+	err := Run(context.Background(), []string{"update", "apply", "--socket", socketPath}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "usage: nginx-guard update apply --yes") {
+		t.Fatalf("update apply without --yes error = %v, want usage error", err)
+	}
+}
+
+func TestUpdateApplyUsesLocalControlAPI(t *testing.T) {
+	t.Parallel()
+	server := &fakeUpdateServer{}
+	socketPath := startFakeUpdateServer(t, server)
+	var stdout bytes.Buffer
+	if err := Run(context.Background(), []string{"update", "apply", "--yes", "--socket", socketPath}, &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("Run() returned %v", err)
+	}
+	output := stdout.String()
+	for _, want := range []string{"CONFIRMED", "true", "STATE", "applying", "STAGED VERSION", "v1.1.0", "MANIFEST HASH", "abc123"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("update apply output = %q, want %q", output, want)
+		}
+	}
+	if strings.Contains(output, "/var/lib/nginx-guard") || strings.Contains(output, "https://") {
+		t.Fatalf("update apply output leaked a path or URL: %q", output)
+	}
+	if !server.applyConfirmed() {
+		t.Fatal("update apply did not send confirm: true to the daemon")
+	}
+}
+
+func TestUpdateApplyReportsDisabledFeature(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{disabled: true})
+	err := Run(context.Background(), []string{"update", "apply", "--yes", "--socket", socketPath}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "update_disabled") {
+		t.Fatalf("update apply error = %v, want update_disabled", err)
+	}
+}
+
+func TestUpdateApplyJSONOutputIsStable(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{})
+	var stdout bytes.Buffer
+	if err := Run(context.Background(), []string{"update", "apply", "--yes", "--socket", socketPath, "--output", "json"}, &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("Run() returned %v", err)
+	}
+	var response control.UpdateApplyResponse
+	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
+		t.Fatalf("decode update apply JSON: %v", err)
+	}
+	if response.Apply.State != "applying" || response.Apply.Version != "v1.1.0" || response.Apply.ManifestHash != "abc123" {
+		t.Fatalf("update apply JSON = %#v", response.Apply)
 	}
 }
 
 type fakeUpdateServer struct {
-	disabled   bool
-	mu         sync.Mutex
-	lastBundle []byte
+	disabled     bool
+	mu           sync.Mutex
+	lastBundle   []byte
+	applyConfirm bool
 }
 
 func (server *fakeUpdateServer) handler() http.Handler {
@@ -454,6 +511,30 @@ func (server *fakeUpdateServer) handler() http.Handler {
 			StagedAt:     time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
 		}})
 	})
+	mux.HandleFunc("/v1/update/apply", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeFakeControlError(writer, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		if server.disabled {
+			writeFakeControlError(writer, http.StatusConflict, "update_disabled")
+			return
+		}
+		var body control.UpdateApplyRequest
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			writeFakeControlError(writer, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		server.mu.Lock()
+		server.applyConfirm = body.Confirm
+		server.mu.Unlock()
+		writeFakeControlJSON(writer, control.UpdateApplyResponse{Apply: app.UpdateApplyResult{
+			State:        "applying",
+			Version:      "v1.1.0",
+			ManifestHash: "abc123",
+			IssuedAt:     time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+		}})
+	})
 	mux.HandleFunc("/v1/update/rollback", func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodPost {
 			writeFakeControlError(writer, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -477,6 +558,12 @@ func (server *fakeUpdateServer) bundle() []byte {
 	server.mu.Lock()
 	defer server.mu.Unlock()
 	return append([]byte(nil), server.lastBundle...)
+}
+
+func (server *fakeUpdateServer) applyConfirmed() bool {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	return server.applyConfirm
 }
 
 func startFakeUpdateServer(t *testing.T, server *fakeUpdateServer) string {
