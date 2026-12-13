@@ -1,5 +1,7 @@
 bin/
 coverage/
+dist/
+/nginx-guard-release
 *.db
 *.db-shm
 *.db-wal

@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; implementation has not started.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline) is implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -298,7 +298,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-010: Implement manifest parsing, validation, and semantic version comparison
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Parse and validate the signed manifest and compare versions safely.
 - **Files affected:** `internal/update/manifest.go` (new), `internal/update/manifest_test.go` (new).
 - **Implementation details:** Strict JSON decoding with unknown-field rejection; validate required fields, artifact names, sizes, SHA-256 format, architecture, and channel. Implement semantic-version parsing and comparison without a new dependency (or justify a pinned dependency). Reject downgrades unless `update.pinned_version` explicitly requests one.
@@ -310,7 +310,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-011: Implement Ed25519 signature and SHA-256 verification
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Verify the manifest signature and every artifact checksum before staging.
 - **Files affected:** `internal/update/verify.go` (new), `internal/update/verify_test.go` (new).
 - **Implementation details:** Use `crypto/ed25519` and `crypto/sha256` from the standard library. Verify the detached signature over canonical manifest bytes with the configured public key. Verify each artifact's SHA-256 and size while streaming to the staging file. Reject unsigned, tampered, truncated, or oversized artifacts.
@@ -322,7 +322,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-012: Implement bundle layout validation and bounded size checks
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Validate that the staged bundle contains exactly the expected files and no unsafe paths.
 - **Files affected:** `internal/update/bundle.go` (new), `internal/update/bundle_test.go` (new).
 - **Implementation details:** Reject absolute paths, `..` traversal, symlinks, hardlinks, device files, and unexpected entries. Require `bin/nginx-guard`, `bin/nginx-guardd`, `bin/nginx-guard-web`, `web/index.html`, the systemd units, the tmpfiles file, and the configuration templates. Enforce `update.max_bundle_bytes` and a per-file cap. Check available disk space before staging.
@@ -334,13 +334,13 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-013: Generate and publish the signed manifest in the release pipeline
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Make every release produce a signed manifest and checksums, and verify them in CI.
-- **Files affected:** `deploy/release/build.sh`, `deploy/release/verify.sh`, `.github/workflows/release.yml`, `docs/RELEASE.md`.
-- **Implementation details:** After building `dist/`, generate `release.json` with artifact checksums and sizes, sign it with the CI-held Ed25519 key, and write `release.json.sig`. Extend `verify.sh` to verify the signature and checksums. Publish `release.json`, `release.json.sig`, the tarball, and the checksum file. Keep the existing tarball/checksum contract for backward compatibility.
+- **Files affected:** `cmd/nginx-guard-release/main.go` (new), `cmd/nginx-guard-release/main_test.go` (new), `deploy/release/build.sh`, `deploy/release/verify.sh`, `.github/workflows/release.yml`, `docs/RELEASE.md`.
+- **Implementation details:** After building `dist/`, generate `release.json` with artifact checksums and sizes, sign it with the CI-held Ed25519 key, and write `release.json.sig`. Extend `verify.sh` to verify the signature and checksums. Publish `release.json`, `release.json.sig`, the tarball, and the checksum file. Keep the existing tarball/checksum contract for backward compatibility. The `cmd/nginx-guard-release` build tool reuses the `internal/update` schema and signing contract; it is not part of the installed bundle.
 - **Dependencies:** UPD-010, UPD-011.
 - **Acceptance criteria:** A clean release build produces a verifiable manifest; CI fails on a bad signature or checksum mismatch.
-- **Tests:** Shell syntax checks; a local build/verify run; a tamper test in CI.
+- **Tests:** Shell syntax checks; a local build/verify run; a tamper test in CI; `go test ./cmd/nginx-guard-release/...`.
 - **Verification:** `./deploy/release/build.sh && ./deploy/release/verify.sh dist`.
 - **Risks:** Key leakage; store the private key only in CI secrets and never in the repository.
 

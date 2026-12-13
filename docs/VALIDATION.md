@@ -171,3 +171,19 @@ The selected M7 slice was validated without host firewall, Nginx, service, or ca
 - daemon decision enrichment while preserving the existing `allow` action and zero score.
 
 The feed is local-file only in this slice. No outbound request, credential, retry, external action, or new dependency exists. Feed state is in memory and no SQLite migration was added. An enabled feed without a valid snapshot marks status/diagnostics degraded, but does not alter readiness's firewall safety gates or authorize any mutation. The M7 slice is complete for its selected exit criteria; the remaining M7 candidates and the open M5/M6/M2 gates are not claimed complete.
+
+## M8 Phase U1 signed release pipeline validation (UPD-013)
+
+The signed release pipeline was validated on the development host without installing a service, changing Nginx, changing the host firewall, or granting a new host capability:
+
+- `sh -n deploy/release/build.sh deploy/release/verify.sh` passed.
+- `./deploy/release/build.sh` built all three binaries and the WebUI and wrote `dist/release.json` with the SHA-256 and size of every bundle artifact. Without a signing key it wrote an unsigned manifest and printed a warning.
+- `./deploy/release/verify.sh dist` passed and verified every artifact checksum and the allowlisted bundle layout.
+- A throwaway Ed25519 key signed the bundle and `NGINX_GUARD_PUBLIC_KEY=... ./deploy/release/verify.sh dist` verified the signature and checksums.
+- Appending bytes to a copied binary was rejected with an artifact size mismatch.
+- Replacing `release.json.sig` with an invalid signature was rejected.
+- Verifying with a different public key was rejected with a signature verification failure.
+- `go test ./cmd/nginx-guard-release/... ./deploy/ ./internal/update/` passed, including sign/verify, tampered artifact, tampered signature, mismatched signature, and unsigned-manifest tests.
+- `go test ./...` and `go vet ./...` passed.
+
+The CI workflow was not executed from this repository. The workflow now requires the `NGINX_GUARD_SIGNING_KEY` secret, writes it to `$RUNNER_TEMP` with `umask 077`, signs the manifest, verifies the signature and checksums, runs the two tamper checks, and publishes `release.json` and `release.json.sig` with the tarball and checksum. The private key is never committed or uploaded. The release workflow has not yet published a release from this repository.

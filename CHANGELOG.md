@@ -15,6 +15,7 @@ All notable changes to this project are recorded in this file.
 ### Added
 
 - M8 update checker (UPD-020): a typed `internal/update.Checker` that fetches a signed manifest from an HTTPS URL or local file, enforces HTTPS, a bounded response size, host-restricted redirects, and a request timeout, verifies the manifest, and reports `up_to_date`, `available`, `pinned`, `incompatible`, or `error` with stable reason codes. It reuses the existing manifest/verification primitives, never mutates state, and never auto-applies. Adds the `update.max_manifest_bytes` configuration bound (default 1 MiB, at most 16 MiB).
+- Signed release manifest pipeline (UPD-013): `deploy/release/build.sh` now writes `release.json` with every bundle artifact's SHA-256 and size and, when `NGINX_GUARD_SIGNING_KEY_FILE` is set, signs it with Ed25519 and writes `release.json.sig`. `deploy/release/verify.sh` verifies the signature and checksums, and the release workflow fails on a missing key, a bad signature, or a checksum mismatch, runs tamper checks, and publishes `release.json` and `release.json.sig` alongside the tarball and checksum. The new `cmd/nginx-guard-release` build tool reuses the `internal/update` manifest schema and signing contract.
 
 - Tag-triggered GitHub Actions release workflow: validates and builds the Linux amd64 release bundle, verifies its embedded version, and publishes a tarball plus SHA-256 checksum with generated release notes using a separate least-privilege publish job.
 

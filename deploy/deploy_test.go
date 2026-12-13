@@ -147,3 +147,51 @@ func TestGitHubReleaseWorkflowScopesWritePermissionToPublishJob(t *testing.T) {
 		}
 	}
 }
+
+func TestReleasePipelineGeneratesAndVerifiesSignedManifest(t *testing.T) {
+	buildScript, err := os.ReadFile("release/build.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"go run ./cmd/nginx-guard-release sign",
+		"--key-file \"$NGINX_GUARD_SIGNING_KEY_FILE\"",
+		"--min-schema \"$min_schema\"",
+		"--max-schema \"$max_schema\"",
+	} {
+		if !strings.Contains(string(buildScript), expected) {
+			t.Errorf("release build script missing %q", expected)
+		}
+	}
+
+	verifyScript, err := os.ReadFile("release/verify.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"go run ./cmd/nginx-guard-release verify",
+		"--require-signature",
+		"NGINX_GUARD_PUBLIC_KEY",
+	} {
+		if !strings.Contains(string(verifyScript), expected) {
+			t.Errorf("release verify script missing %q", expected)
+		}
+	}
+
+	workflow, err := os.ReadFile("../.github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"secrets.NGINX_GUARD_SIGNING_KEY",
+		"NGINX_GUARD_SIGNING_KEY_FILE",
+		"release.json",
+		"release.json.sig",
+		"Verify release bundle rejects tampering",
+		"Verify release bundle rejects a bad signature",
+	} {
+		if !strings.Contains(string(workflow), expected) {
+			t.Errorf("release workflow missing %q", expected)
+		}
+	}
+}

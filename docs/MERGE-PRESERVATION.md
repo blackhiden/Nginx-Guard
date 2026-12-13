@@ -17,6 +17,7 @@ The feature is planned, not implemented. The paths below are the intended domain
 | Path | Purpose |
 |---|---|
 | `internal/update/` | Update domain: manifest, verification, staging, apply, rollback, state |
+| `cmd/nginx-guard-release/` | Release manifest signing and verification build tool |
 | `cmd/nginx-guard-update/` | Privileged apply/rollback helper |
 | `deploy/update/` | systemd `.path`/`.service` units for the helper |
 | `internal/store/sqlite/migrations/0005_update_state.sql` | Durable update state and history |
