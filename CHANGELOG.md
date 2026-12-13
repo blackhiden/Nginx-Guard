@@ -14,6 +14,8 @@ All notable changes to this project are recorded in this file.
 
 ### Added
 
+- Signed release manifest pipeline (UPD-013): `deploy/release/build.sh` now writes `release.json` with every bundle artifact's SHA-256 and size and, when `NGINX_GUARD_SIGNING_KEY_FILE` is set, signs it with Ed25519 and writes `release.json.sig`. `deploy/release/verify.sh` verifies the signature and checksums, and the release workflow fails on a missing key, a bad signature, or a checksum mismatch, runs tamper checks, and publishes `release.json` and `release.json.sig` alongside the tarball and checksum. The new `cmd/nginx-guard-release` build tool reuses the `internal/update` manifest schema and signing contract.
+
 - Tag-triggered GitHub Actions release workflow: validates and builds the Linux amd64 release bundle, verifies its embedded version, and publishes a tarball plus SHA-256 checksum with generated release notes using a separate least-privilege publish job.
 
 - Debian-based installer for built release bundles. It creates separate locked daemon, CLI, and WebUI accounts; installs the existing hardened systemd units and tmpfiles configuration; initializes an observe-only/`nftables.enabled: false` config with distinct peer UIDs; and enables both units, starting or restarting them when explicitly invoked. Existing configuration and database state are preserved, and mismatched existing config paths/UIDs fail closed.

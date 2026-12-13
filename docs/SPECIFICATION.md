@@ -543,6 +543,8 @@ A release is described by a signed JSON manifest (`release.json`) and a detached
 - `artifacts[]` lists every file in the bundle with its SHA-256 and size. Names are safe relative paths; absolute paths, `..`, and duplicates are rejected.
 - `signature` is a base64 Ed25519 signature over the canonical manifest bytes (the manifest with `signature` omitted). Artifacts are sorted by name before encoding so the canonical bytes are deterministic.
 
+`release.json` includes the `signature` field and `release.json.sig` holds the same detached signature. A verifier rejects a bundle when the two signatures differ, when the signature does not verify against the pinned public key, when an artifact checksum or size does not match, or when the bundle layout is not the expected allowlisted set. The manifest and signature are excluded from the artifact list so the manifest never describes itself.
+
 The daemon pins the release public key in `update.public_key`. Key rotation uses a transition window: publish a manifest signed by the new key, distribute the new public key, then retire the old key. The private key never enters the repository; it is held only in CI secrets.
 ## 16. Update state machine and configuration
 

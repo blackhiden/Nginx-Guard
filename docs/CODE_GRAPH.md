@@ -14,6 +14,7 @@ nginx-guard/
 ├── cmd/
 │   ├── nginx-guard/                 # Unix-socket CLI client
 │   ├── nginx-guardd/                # Daemon with durable observe/manual/enforce modes
+│   ├── nginx-guard-release/         # Release manifest signing/verification build tool
 │   └── nginx-guard-web/             # Static-asset server; defaults to 0.0.0.0:8080
 ├── configs/config.example.yaml       # Safe observe-only example
 ├── internal/
@@ -63,6 +64,8 @@ nginx-guard/
 │   │   └── main.go                 # CLI entry point
 │   ├── nginx-guardd/
 │   │   └── main.go                 # Privileged daemon entry point
+│   ├── nginx-guard-release/
+│   │   └── main.go                 # Release manifest signing/verification build tool
 │   └── nginx-guard-web/
 │       └── main.go                 # Unprivileged WebUI / HTTP entry point
 ├── internal/
