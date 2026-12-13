@@ -136,7 +136,10 @@ func TestAuthorizeEnforcesFixedRoles(t *testing.T) {
 		{name: "operator blocks", principal: Principal{UserID: "operator", Role: store.RoleOperator}, permission: PermissionManageBlocks},
 		{name: "operator allows", principal: Principal{UserID: "operator", Role: store.RoleOperator}, permission: PermissionManageAllowlists},
 		{name: "operator cannot manage users", principal: Principal{UserID: "operator", Role: store.RoleOperator}, permission: PermissionManageUsers, want: ErrForbidden},
+		{name: "operator cannot manage updates", principal: Principal{UserID: "operator", Role: store.RoleOperator}, permission: PermissionManageUpdates, want: ErrForbidden},
+		{name: "viewer cannot manage updates", principal: Principal{UserID: "viewer", Role: store.RoleViewer}, permission: PermissionManageUpdates, want: ErrForbidden},
 		{name: "admin manages users", principal: Principal{UserID: "admin", Role: store.RoleAdmin}, permission: PermissionManageUsers},
+		{name: "admin manages updates", principal: Principal{UserID: "admin", Role: store.RoleAdmin}, permission: PermissionManageUpdates},
 		{name: "admin authorizes plan", principal: Principal{UserID: "admin", Role: store.RoleAdmin}, permission: PermissionAuthorizeFirewall},
 		{name: "missing principal", permission: PermissionRead, want: ErrUnauthenticated},
 	}

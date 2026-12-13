@@ -236,6 +236,16 @@ type UpdateDownloadResponse struct {
 	Download app.UpdateDownloadResult `json:"download"`
 }
 
+// UpdateApplyRequest requests an explicit administrator-confirmed apply.
+type UpdateApplyRequest struct {
+	Confirm bool `json:"confirm"`
+}
+
+// UpdateApplyResponse returns the bounded result of an authorized apply request.
+type UpdateApplyResponse struct {
+	Apply app.UpdateApplyResult `json:"apply"`
+}
+
 func principalResponse(principal auth.Principal) PrincipalResponse {
 	return PrincipalResponse{UserID: principal.UserID, Username: principal.Username, Role: principal.Role, SessionID: principal.SessionID}
 }

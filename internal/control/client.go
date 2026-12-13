@@ -304,6 +304,12 @@ func (client *Client) DownloadUpdate(ctx context.Context, bundle io.Reader) (Upd
 	return response, client.requestStream(ctx, http.MethodPost, updatePath+"/download", bundle, &response)
 }
 
+// ApplyUpdate requests an explicit administrator-confirmed apply of the staged bundle.
+func (client *Client) ApplyUpdate(ctx context.Context, request UpdateApplyRequest) (UpdateApplyResponse, error) {
+	var response UpdateApplyResponse
+	return response, client.request(ctx, http.MethodPost, updatePath+"/apply", request, &response)
+}
+
 // Forward calls a fixed, versioned daemon API contract on behalf of the unprivileged WebUI process.
 func (client *Client) Forward(ctx context.Context, forward ForwardRequest) (ForwardResponse, error) {
 	parsedPath, err := url.Parse(forward.Path)
@@ -357,7 +363,7 @@ func allowedForwardPath(path string) bool {
 		automaticPath, reconcilePath, automaticPath + "/rollback",
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
-		updatePath, updatePath + "/check", updatePath + "/download",
+		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply",
 		authPath + "/login", authPath + "/session", authPath + "/logout":
 		return true
 	default:

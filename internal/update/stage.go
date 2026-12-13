@@ -357,6 +357,21 @@ func writeExtractedFile(target string, reader io.Reader, size int64) error {
 	return nil
 }
 
+// StagedMarkerSchemaVersion is the supported staged marker schema version.
+//
+// It is exported so the daemon can re-verify a staged bundle before writing an
+// authorization marker without duplicating the staging contract.
+const StagedMarkerSchemaVersion = stagedMarkerSchemaVersion
+
+// ManifestHash returns the SHA-256 of the canonical manifest bytes.
+//
+// It is the same hash the Stager records in staged.json and the authorization
+// marker binds to, so callers can re-verify a staged bundle without duplicating
+// the canonicalization contract.
+func ManifestHash(manifest Manifest) (string, error) {
+	return manifestHash(manifest)
+}
+
 // manifestHash returns the SHA-256 of the canonical manifest bytes.
 func manifestHash(manifest Manifest) (string, error) {
 	payload, err := manifest.CanonicalBytes()

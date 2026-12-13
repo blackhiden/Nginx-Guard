@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline) and the U2 update checker, bounded atomic staging, and daemon update routes are implemented.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, and the daemon apply authorization route and marker (UPD-032) are implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -438,15 +438,16 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-032: Add the daemon apply authorization route and marker
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Let an authorized admin request an apply, with explicit confirmation and a signed marker.
-- **Files affected:** `internal/app/update.go`, `internal/control/dto.go`, `internal/control/server.go`, `internal/control/client.go`, `internal/auth/auth.go`.
+- **Files affected:** `internal/app/update.go`, `internal/app/daemon.go`, `internal/control/dto.go`, `internal/control/server.go`, `internal/control/client.go`, `internal/auth/auth.go`, `internal/update/stage.go`, `internal/web/server.go`.
 - **Implementation details:** Add `POST /v1/update/apply` requiring `admin`, CSRF, and an explicit `confirm: true` body. The daemon re-verifies the staged bundle, writes an authorization marker (bundle hash, version, nonce, timestamp, actor) to the staging directory, and records an audit entry. The marker is the only input the root helper trusts. Add `PermissionManageUpdates` to `auth.Authorize` for `admin` only.
 - **Dependencies:** UPD-023, UPD-030.
 - **Acceptance criteria:** Only an admin can request an apply; the marker is bounded and signed; the daemon never executes the apply itself.
 - **Tests:** Auth/CSRF/confirmation tests; marker format test.
-- **Verification:** `go test ./internal/control/... ./internal/auth/...`.
+- **Verification:** `go test ./internal/control/... ./internal/auth/... ./internal/app/...`; `go vet ./...`; `go build ./...`.
 - **Risks:** A forged marker; sign it and re-verify in the helper.
+- **Completion note:** `UpdateService.ApplyUpdate` requires the opt-in feature, an authenticated actor, and `confirm: true`; it reads the durable `staged` state, re-verifies the staged directory against `staged.json`, the signed `release.json`, the detached `release.json.sig`, the canonical manifest hash, and every artifact checksum, then writes a bounded `authorization.json` marker atomically with mode `0600`. The marker contains `schema_version`, `operation: apply`, the target version, the canonical manifest hash, a random nonce, an RFC3339 timestamp, and the actor. The daemon records `update.apply` audit and append-only history, moves the durable state to `applying`, and never executes the apply procedure. `POST /v1/update/apply` requires `admin` through `PermissionManageUpdates` and CSRF for browser peers, rejects unknown JSON fields, and returns stable `confirmation_required`/`update_not_staged`/`update_disabled` errors. The route is added to `allowedForwardPath` and `webAPIPath`. `internal/update` exports `ManifestHash` and `StagedMarkerSchemaVersion` so the daemon reuses the staging contract instead of duplicating it. Tests cover admin/CSRF/confirmation enforcement, unknown-field rejection, disabled and not-staged states, marker format and permissions, tampered bundles, and staged paths outside the versioned staging directory.
 
 #### UPD-033: Record durable update state and audit
 

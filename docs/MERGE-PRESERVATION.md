@@ -2,7 +2,7 @@
 
 **Purpose:** Preserve the nginx-guard self-update feature when this repository merges changes from `upstream`.
 **Feature domain:** `update`
-**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, and the privileged helper verification gate (UPD-030) are implemented; the apply and rollback procedures (UPD-031/UPD-034) and the daemon apply route (UPD-032) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
+**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, the privileged helper verification gate (UPD-030), and the daemon apply authorization route and marker (UPD-032) are implemented; the apply and rollback procedures (UPD-031/UPD-034) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 
 ## 1. Why this document exists
 
@@ -37,6 +37,7 @@ The feature is partially implemented. The paths below are the feature domain; up
 | `internal/cli/root.go` | Add the `update` command group and usage | Re-apply the `update` case and usage lines |
 | `internal/web/server.go` | Add update routes to `webAPIPath` | Re-apply the update route entries |
 | `internal/app/daemon.go` | Wire the update service | Re-apply the update wiring; keep upstream wiring |
+| `internal/app/update.go` | Add the update service, apply authorization, and marker writer | Re-apply the update service and apply authorization; keep upstream services |
 | `internal/store/store.go` | Add update repository interfaces | Re-apply the interfaces |
 | `internal/store/sqlite/repositories.go` | Add update repositories | Re-apply the repositories |
 | `internal/auth/auth.go` | Add `PermissionManageUpdates` | Re-apply the permission and role mapping |

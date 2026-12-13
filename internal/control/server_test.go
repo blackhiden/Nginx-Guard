@@ -507,6 +507,16 @@ func (service updateStubService) DownloadUpdate(context.Context, mitigation.Acto
 	return app.UpdateDownloadResult{State: "staged", Version: "v1.1.0", ManifestHash: "hash"}, nil
 }
 
+func (service updateStubService) ApplyUpdate(_ context.Context, _ mitigation.Actor, _ string, confirm bool) (app.UpdateApplyResult, error) {
+	if service.disabled {
+		return app.UpdateApplyResult{}, app.ErrUpdateDisabled
+	}
+	if !confirm {
+		return app.UpdateApplyResult{}, app.ErrUpdateConfirmationRequired
+	}
+	return app.UpdateApplyResult{State: "applying", Version: "v1.1.0", ManifestHash: strings.Repeat("a", 64), IssuedAt: time.Now().UTC()}, nil
+}
+
 func TestUpdateRoutesRequireAuthenticationAndAdmin(t *testing.T) {
 	t.Parallel()
 
@@ -588,6 +598,75 @@ func TestUpdateRoutesReportDisabled(t *testing.T) {
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, check)
 	assertRecorderErrorCode(t, response, http.StatusConflict, "update_disabled")
+
+	apply := httptest.NewRequest(http.MethodPost, updatePath+"/apply", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	apply.Header.Set("Content-Type", "application/json")
+	apply.Header.Set(SessionHeader, "admin")
+	apply.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, apply)
+	assertRecorderErrorCode(t, response, http.StatusConflict, "update_disabled")
+}
+
+func TestUpdateApplyRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {
+	t.Parallel()
+
+	service := updateStubService{mutationStubService: &mutationStubService{}}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	apply := httptest.NewRequest(http.MethodPost, updatePath+"/apply", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	apply.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, apply)
+	assertRecorderErrorCode(t, response, http.StatusUnauthorized, "unauthenticated")
+
+	apply = httptest.NewRequest(http.MethodPost, updatePath+"/apply", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	apply.Header.Set("Content-Type", "application/json")
+	apply.Header.Set(SessionHeader, "operator")
+	apply.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, apply)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	apply = httptest.NewRequest(http.MethodPost, updatePath+"/apply", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	apply.Header.Set("Content-Type", "application/json")
+	apply.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, apply)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "csrf_invalid")
+
+	apply = httptest.NewRequest(http.MethodPost, updatePath+"/apply", strings.NewReader(`{"confirm":false}`)).WithContext(browserContext)
+	apply.Header.Set("Content-Type", "application/json")
+	apply.Header.Set(SessionHeader, "admin")
+	apply.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, apply)
+	assertRecorderErrorCode(t, response, http.StatusBadRequest, "confirmation_required")
+
+	apply = httptest.NewRequest(http.MethodPost, updatePath+"/apply", strings.NewReader(`{"confirm":true,"path":"/etc/passwd"}`)).WithContext(browserContext)
+	apply.Header.Set("Content-Type", "application/json")
+	apply.Header.Set(SessionHeader, "admin")
+	apply.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, apply)
+	assertRecorderErrorCode(t, response, http.StatusBadRequest, "invalid_request")
+
+	apply = httptest.NewRequest(http.MethodPost, updatePath+"/apply", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	apply.Header.Set("Content-Type", "application/json")
+	apply.Header.Set(SessionHeader, "admin")
+	apply.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, apply)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin update apply = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	apply = httptest.NewRequest(http.MethodGet, updatePath+"/apply", nil).WithContext(browserContext)
+	apply.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, apply)
+	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
 }
 
 func timePointer(value time.Time) *time.Time { return &value }
