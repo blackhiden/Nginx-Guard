@@ -2,10 +2,16 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +24,12 @@ import (
 
 // ErrUpdateDisabled indicates the opt-in update feature is not enabled.
 var ErrUpdateDisabled = errors.New("the update feature is disabled")
+
+// ErrUpdateNotStaged indicates no verified bundle is staged for apply.
+var ErrUpdateNotStaged = errors.New("no verified update bundle is staged")
+
+// ErrUpdateConfirmationRequired indicates the apply request lacked explicit confirmation.
+var ErrUpdateConfirmationRequired = errors.New("explicit apply confirmation is required")
 
 // UpdateStatus is the transport-safe update lifecycle view. It never exposes
 // the manifest URL, the staging path, or raw artifact bytes.
@@ -50,6 +62,15 @@ type UpdateDownloadResult struct {
 	Version      string    `json:"version"`
 	ManifestHash string    `json:"manifest_hash"`
 	StagedAt     time.Time `json:"staged_at"`
+}
+
+// UpdateApplyResult is the transport-safe result of an authorized apply request.
+// It never exposes the staging path or the authorization marker contents.
+type UpdateApplyResult struct {
+	State        string    `json:"state"`
+	Version      string    `json:"version"`
+	ManifestHash string    `json:"manifest_hash"`
+	IssuedAt     time.Time `json:"issued_at"`
 }
 
 // UpdateService exposes the bounded update lifecycle through the control API.
@@ -177,6 +198,273 @@ func (service *UpdateService) DownloadUpdate(ctx context.Context, actor mitigati
 		ManifestHash: staged.ManifestHash,
 		StagedAt:     staged.StagedAt,
 	}, nil
+}
+
+// ApplyUpdate re-verifies the staged bundle, writes the bounded authorization
+// marker the root helper trusts, and records the authorization.
+//
+// It requires an explicit confirmation, never executes the apply procedure, and
+// never returns the staging path or the marker contents. The marker is written
+// only after the durable state and audit entry are recorded.
+func (service *UpdateService) ApplyUpdate(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateApplyResult, error) {
+	if !service.configuration.Enabled || service.checker == nil || service.stager == nil {
+		return UpdateApplyResult{}, ErrUpdateDisabled
+	}
+	if err := validateUpdateActor(actor); err != nil {
+		return UpdateApplyResult{}, err
+	}
+	if !confirm {
+		return UpdateApplyResult{}, ErrUpdateConfirmationRequired
+	}
+	state, err := service.repository.GetState(ctx)
+	if err != nil {
+		return UpdateApplyResult{}, fmt.Errorf("read update state: %w", err)
+	}
+	if state.State != store.UpdateStateStaged || state.StagedVersion == "" || state.StagedPath == "" {
+		return UpdateApplyResult{}, ErrUpdateNotStaged
+	}
+	verified, err := service.verifyStagedBundle(state)
+	if err != nil {
+		return UpdateApplyResult{}, fmt.Errorf("re-verify staged bundle: %w", err)
+	}
+	now := service.now().UTC()
+	nonce, err := newMarkerNonce()
+	if err != nil {
+		return UpdateApplyResult{}, err
+	}
+	marker := update.AuthorizationMarker{
+		SchemaVersion: update.AuthorizationMarkerSchemaVersion,
+		Operation:     update.OperationApply,
+		Version:       verified.Version,
+		ManifestHash:  verified.ManifestHash,
+		Nonce:         nonce,
+		IssuedAt:      now.Format(time.RFC3339),
+		Actor:         actor.ID,
+	}
+	if err := marker.Validate(); err != nil {
+		return UpdateApplyResult{}, fmt.Errorf("validate authorization marker: %w", err)
+	}
+
+	applying := state
+	applying.State = store.UpdateStateApplying
+	applying.LastError = ""
+	applying.UpdatedAt = now
+	if err := service.repository.SetState(ctx, applying); err != nil {
+		return UpdateApplyResult{}, fmt.Errorf("persist applying update: %w", err)
+	}
+	revert := func() {
+		state.UpdatedAt = service.now().UTC()
+		_ = service.repository.SetState(ctx, state)
+	}
+	if err := service.recordHistory(ctx, state.CurrentVersion, verified.Version, store.UpdateStateApplying, actor, now, "authorized apply of verified staged bundle"); err != nil {
+		revert()
+		return UpdateApplyResult{}, err
+	}
+	if err := service.recordAudit(ctx, actor, now, "update.apply", verified.Version, "authorized apply of verified staged bundle", requestID); err != nil {
+		revert()
+		return UpdateApplyResult{}, err
+	}
+	if err := writeAuthorizationMarker(service.configuration.StagingDir, marker); err != nil {
+		revert()
+		_ = service.recordAudit(ctx, actor, service.now().UTC(), "update.apply.failed", verified.Version, "authorization marker could not be written", requestID)
+		return UpdateApplyResult{}, err
+	}
+	return UpdateApplyResult{
+		State:        store.UpdateStateApplying,
+		Version:      verified.Version,
+		ManifestHash: verified.ManifestHash,
+		IssuedAt:     now,
+	}, nil
+}
+
+// verifyStagedBundle re-verifies the durable staged bundle before authorization.
+//
+// It binds the durable state to the staged.json marker, the signed release
+// manifest, and every artifact checksum. It never mutates the staging directory.
+func (service *UpdateService) verifyStagedBundle(state store.UpdateState) (update.VerifiedBundle, error) {
+	stagingRoot := filepath.Clean(service.configuration.StagingDir)
+	stagedPath := filepath.Clean(state.StagedPath)
+	if !filepath.IsAbs(stagedPath) {
+		return update.VerifiedBundle{}, errors.New("staged bundle path is not absolute")
+	}
+	versionsRoot := filepath.Join(stagingRoot, "versions")
+	if !strings.HasPrefix(stagedPath, versionsRoot+string(os.PathSeparator)) {
+		return update.VerifiedBundle{}, errors.New("staged bundle path is outside the versioned staging directory")
+	}
+	if state.StagedVersion == "" || filepath.Base(state.StagedVersion) != state.StagedVersion || strings.ContainsAny(state.StagedVersion, "/\\") {
+		return update.VerifiedBundle{}, errors.New("staged version is not a safe path segment")
+	}
+	if filepath.Base(stagedPath) != state.StagedVersion {
+		return update.VerifiedBundle{}, errors.New("staged bundle path does not match the staged version")
+	}
+	info, err := os.Lstat(stagedPath)
+	if err != nil {
+		return update.VerifiedBundle{}, fmt.Errorf("inspect staged bundle: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return update.VerifiedBundle{}, errors.New("staged bundle is not a regular directory")
+	}
+	maxManifestBytes := service.configuration.MaxManifestBytes
+	if maxManifestBytes <= 0 {
+		maxManifestBytes = update.DefaultMaxManifestBytes
+	}
+	stagedMarkerContents, err := readBoundedUpdateFile(filepath.Join(stagedPath, update.StagedMarkerName), maxManifestBytes)
+	if err != nil {
+		return update.VerifiedBundle{}, fmt.Errorf("read staged marker: %w", err)
+	}
+	var stagedMarker update.StagedMarker
+	if err := json.Unmarshal(stagedMarkerContents, &stagedMarker); err != nil {
+		return update.VerifiedBundle{}, fmt.Errorf("decode staged marker: %w", err)
+	}
+	if stagedMarker.SchemaVersion != update.StagedMarkerSchemaVersion {
+		return update.VerifiedBundle{}, errors.New("staged marker schema version is unsupported")
+	}
+	if stagedMarker.Version != state.StagedVersion {
+		return update.VerifiedBundle{}, errors.New("staged marker version does not match durable state")
+	}
+	manifestContents, err := readBoundedUpdateFile(filepath.Join(stagedPath, "release.json"), maxManifestBytes)
+	if err != nil {
+		return update.VerifiedBundle{}, fmt.Errorf("read release manifest: %w", err)
+	}
+	manifest, err := update.ParseManifest(manifestContents)
+	if err != nil {
+		return update.VerifiedBundle{}, err
+	}
+	if manifest.Version != state.StagedVersion {
+		return update.VerifiedBundle{}, errors.New("manifest version does not match durable state")
+	}
+	publicKey, err := update.ParsePublicKey(service.configuration.PublicKey)
+	if err != nil {
+		return update.VerifiedBundle{}, fmt.Errorf("parse update public key: %w", err)
+	}
+	if err := update.VerifyManifest(manifest, publicKey); err != nil {
+		return update.VerifiedBundle{}, fmt.Errorf("verify manifest: %w", err)
+	}
+	if err := verifyDetachedUpdateSignature(manifest, stagedPath, maxManifestBytes); err != nil {
+		return update.VerifiedBundle{}, err
+	}
+	manifestHash, err := update.ManifestHash(manifest)
+	if err != nil {
+		return update.VerifiedBundle{}, err
+	}
+	if manifestHash != stagedMarker.ManifestHash {
+		return update.VerifiedBundle{}, errors.New("manifest hash does not match the staged marker")
+	}
+	limits := update.BundleLimits{MaxBundleBytes: service.configuration.MaxBundleBytes, MaxFileBytes: service.configuration.MaxBundleBytes}
+	if limits.MaxBundleBytes <= 0 || limits.MaxFileBytes <= 0 {
+		limits = update.BundleLimits{MaxBundleBytes: update.DefaultMaxBundleBytes, MaxFileBytes: update.DefaultMaxFileBytes}
+	}
+	if err := update.VerifyBundle(manifest, stagedPath, limits.MaxFileBytes); err != nil {
+		return update.VerifiedBundle{}, fmt.Errorf("verify bundle: %w", err)
+	}
+	if err := update.ValidateStagedBundleDirectory(stagedPath, limits); err != nil {
+		return update.VerifiedBundle{}, fmt.Errorf("validate staged bundle: %w", err)
+	}
+	return update.VerifiedBundle{
+		Version:      manifest.Version,
+		Path:         stagedPath,
+		Manifest:     manifest,
+		ManifestHash: manifestHash,
+		Artifacts:    manifest.Artifacts,
+	}, nil
+}
+
+// verifyDetachedUpdateSignature checks that release.json.sig, when present,
+// matches the signature embedded in release.json.
+func verifyDetachedUpdateSignature(manifest update.Manifest, stagedPath string, maxBytes int64) error {
+	contents, err := readBoundedUpdateFile(filepath.Join(stagedPath, "release.json.sig"), maxBytes)
+	switch {
+	case err == nil:
+		if strings.TrimSpace(string(contents)) != manifest.Signature {
+			return errors.New("release.json and release.json.sig signatures differ")
+		}
+		return nil
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	default:
+		return fmt.Errorf("read detached signature: %w", err)
+	}
+}
+
+// writeAuthorizationMarker atomically writes the bounded marker the root helper watches.
+func writeAuthorizationMarker(stagingDir string, marker update.AuthorizationMarker) error {
+	if stagingDir == "" || !filepath.IsAbs(stagingDir) {
+		return errors.New("staging directory must be an absolute path")
+	}
+	contents, err := json.MarshalIndent(marker, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode authorization marker: %w", err)
+	}
+	contents = append(contents, '\n')
+	if int64(len(contents)) > update.DefaultMaxMarkerBytes {
+		return errors.New("authorization marker exceeds the size bound")
+	}
+	if err := os.MkdirAll(stagingDir, 0o750); err != nil {
+		return fmt.Errorf("create staging directory: %w", err)
+	}
+	temp, err := os.CreateTemp(stagingDir, ".authorization-*")
+	if err != nil {
+		return fmt.Errorf("create authorization marker: %w", err)
+	}
+	tempPath := temp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			temp.Close()
+			os.Remove(tempPath)
+		}
+	}()
+	if err := temp.Chmod(0o600); err != nil {
+		return fmt.Errorf("secure authorization marker: %w", err)
+	}
+	if _, err := temp.Write(contents); err != nil {
+		return fmt.Errorf("write authorization marker: %w", err)
+	}
+	if err := temp.Sync(); err != nil {
+		return fmt.Errorf("sync authorization marker: %w", err)
+	}
+	if err := temp.Close(); err != nil {
+		return fmt.Errorf("close authorization marker: %w", err)
+	}
+	if err := os.Rename(tempPath, filepath.Join(stagingDir, update.AuthorizationMarkerName)); err != nil {
+		return fmt.Errorf("commit authorization marker: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// readBoundedUpdateFile reads a regular file and rejects it when it exceeds maxBytes.
+func readBoundedUpdateFile(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, errors.New("file size bound must be positive")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("file is not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, errors.New("file exceeds the size bound")
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(contents)) > maxBytes {
+		return nil, errors.New("file exceeds the size bound")
+	}
+	return contents, nil
+}
+
+// newMarkerNonce returns a bounded opaque nonce for the authorization marker.
+func newMarkerNonce() (string, error) {
+	value := make([]byte, 32)
+	if _, err := rand.Read(value); err != nil {
+		return "", fmt.Errorf("generate authorization nonce: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(value), nil
 }
 
 func (service *UpdateService) recordHistory(ctx context.Context, fromVersion, toVersion, state string, actor mitigation.Actor, now time.Time, detail string) error {

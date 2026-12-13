@@ -360,6 +360,11 @@ func (daemon *Daemon) DownloadUpdate(ctx context.Context, actor mitigation.Actor
 	return daemon.updateService.DownloadUpdate(ctx, actor, requestID, bundle)
 }
 
+// ApplyUpdate re-verifies the staged bundle and writes the authorization marker.
+func (daemon *Daemon) ApplyUpdate(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateApplyResult, error) {
+	return daemon.updateService.ApplyUpdate(ctx, actor, requestID, confirm)
+}
+
 // EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.
 func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitigation.Actor, requestID string) error {
 	if !daemon.firewallOn || daemon.disabler == nil {

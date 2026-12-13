@@ -201,6 +201,9 @@ func TestUpdateServiceDisabledByDefault(t *testing.T) {
 	if _, err := daemon.DownloadUpdate(context.Background(), mitigation.Actor{ID: "local:1000"}, "download", strings.NewReader("bundle")); !errors.Is(err, ErrUpdateDisabled) {
 		t.Fatalf("DownloadUpdate() error = %v, want ErrUpdateDisabled", err)
 	}
+	if _, err := daemon.ApplyUpdate(context.Background(), mitigation.Actor{ID: "local:1000"}, "apply", true); !errors.Is(err, ErrUpdateDisabled) {
+		t.Fatalf("ApplyUpdate() error = %v, want ErrUpdateDisabled", err)
+	}
 }
 
 func TestUpdateStatusReturnsDurableStateWithoutPaths(t *testing.T) {
