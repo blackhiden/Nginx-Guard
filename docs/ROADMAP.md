@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline) and the U2 update checker, bounded atomic staging, and daemon update routes are implemented.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, and daemon update routes, and the U3 privileged helper and apply procedure are implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -427,7 +427,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-031: Implement the apply procedure
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Apply a staged bundle safely with backup, swap, restart, and health gating.
 - **Files affected:** `internal/update/apply.go`, `internal/update/apply_test.go`, `deploy/systemd/nginx-guardd.service`, `deploy/systemd/nginx-guard-web.service`, `deploy/debian/install.sh`.
 - **Implementation details:** Steps: re-verify; back up the database (using the documented SQLite backup procedure) and the current binaries/assets; stop `nginx-guard-web` then `nginx-guardd`; swap the versioned layout (or snapshot/restore for the flat layout); `systemctl daemon-reload` if units changed; start `nginx-guardd`; poll `/readyz` with a bounded timeout; start `nginx-guard-web`; write a result file. On any failure, restore the previous version and restart. The helper must be idempotent and must not flush firewall state.
@@ -436,6 +436,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Apply/rollback tests with fake service commands; migration preflight test; idempotency test.
 - **Verification:** `go test ./internal/update/...`; a disposable VM end-to-end test in UPD-052.
 - **Risks:** A crash mid-swap; the versioned layout and snapshot make recovery deterministic.
+- **Completion note:** `internal/update.Applier` re-verifies through the existing `Executor`, stops the WebUI then the daemon, copies the SQLite database and its `-wal`/`-shm` sidecars into `/var/backups/nginx-guard/<timestamp>/` (the documented stop-then-backup procedure), installs the verified bundle into `versions/<version>` under the binary and asset roots, atomically flips the `current` symlinks, installs changed systemd units, runs `systemctl daemon-reload`, starts the daemon, polls `/readyz` with a bounded timeout, then starts the WebUI. On any failure it restores the previous `current` target (or the flat-layout snapshot), restarts both services, and writes a bounded `result.json`. Applying the already-current version is a no-op success. The helper never opens SQLite, never invokes a shell, and never touches nftables. The systemd units and Debian installer now use the versioned `current` layout; the update helper unit gains write access to `/etc/systemd/system` and `/var/backups/nginx-guard`. Tests cover successful apply, readiness-failure rollback, idempotency, database backup, and option validation with fake service commands.
 
 #### UPD-032: Add the daemon apply authorization route and marker
 
