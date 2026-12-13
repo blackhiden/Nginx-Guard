@@ -246,6 +246,16 @@ type UpdateApplyResponse struct {
 	Apply app.UpdateApplyResult `json:"apply"`
 }
 
+// UpdateRollbackRequest requests an explicit administrator-confirmed rollback.
+type UpdateRollbackRequest struct {
+	Confirm bool `json:"confirm"`
+}
+
+// UpdateRollbackResponse returns the bounded result of an authorized rollback request.
+type UpdateRollbackResponse struct {
+	Rollback app.UpdateRollbackResult `json:"rollback"`
+}
+
 func principalResponse(principal auth.Principal) PrincipalResponse {
 	return PrincipalResponse{UserID: principal.UserID, Username: principal.Username, Role: principal.Role, SessionID: principal.SessionID}
 }

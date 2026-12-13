@@ -80,7 +80,7 @@ func run(args []string, stdout, stderr io.Writer, publicKeyPath string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "applied %s\n", verified.Version)
+	fmt.Fprintf(stdout, "completed update operation for %s\n", verified.Version)
 	return nil
 }
 

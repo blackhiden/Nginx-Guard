@@ -427,7 +427,7 @@ func readPasswordStdin() (string, error) {
 
 func runUpdate(ctx context.Context, arguments []string, stdout io.Writer) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: nginx-guard update status|check|download [--socket PATH] [--output text|json]")
+		return errors.New("usage: nginx-guard update status|check|download|rollback [--socket PATH] [--output text|json]")
 	}
 	switch arguments[0] {
 	case "status":
@@ -436,8 +436,10 @@ func runUpdate(ctx context.Context, arguments []string, stdout io.Writer) error 
 		return checkUpdate(ctx, arguments[1:], stdout)
 	case "download":
 		return downloadUpdate(ctx, arguments[1:], stdout)
+	case "rollback":
+		return rollbackUpdate(ctx, arguments[1:], stdout)
 	default:
-		return errors.New("usage: nginx-guard update status|check|download [--socket PATH] [--output text|json]")
+		return errors.New("usage: nginx-guard update status|check|download|rollback [--socket PATH] [--output text|json]")
 	}
 }
 
@@ -508,6 +510,42 @@ func downloadUpdateFrom(ctx context.Context, arguments []string, stdout io.Write
 	return writeOutput(stdout, *output, response, func(writer io.Writer) {
 		printUpdateDownloadText(writer, response.Download)
 	})
+}
+
+// rollbackUpdate requests an explicit administrator-confirmed rollback to the
+// previous version. It requires --yes and never executes the rollback itself.
+func rollbackUpdate(ctx context.Context, arguments []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("update rollback", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	socketPath := flags.String("socket", defaultSocketPath, "daemon Unix socket")
+	yes := flags.Bool("yes", false, "confirm rollback to the previous version")
+	output := flags.String("output", "text", "text or json")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if !*yes {
+		return errors.New("usage: nginx-guard update rollback --yes [--socket PATH] [--output text|json]")
+	}
+	client, err := control.NewClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	response, err := client.RollbackUpdate(ctx, control.UpdateRollbackRequest{Confirm: true})
+	if err != nil {
+		return err
+	}
+	return writeOutput(stdout, *output, response, func(writer io.Writer) {
+		printUpdateRollbackText(writer, response.Rollback)
+	})
+}
+
+func printUpdateRollbackText(writer io.Writer, rollback app.UpdateRollbackResult) {
+	output := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(output, "STATE\t%s\n", rollback.State)
+	fmt.Fprintf(output, "VERSION\t%s\n", rollback.Version)
+	fmt.Fprintf(output, "MANIFEST HASH\t%s\n", rollback.ManifestHash)
+	fmt.Fprintf(output, "ISSUED\t%s\n", rollback.IssuedAt.Format(time.RFC3339))
+	output.Flush()
 }
 
 func printUpdateStatusText(writer io.Writer, status app.UpdateStatus) {
@@ -1443,6 +1481,7 @@ func printUsage(writer io.Writer) {
   nginx-guard update status [--socket PATH] [--output text|json]
   nginx-guard update check [--socket PATH] [--output text|json]
   nginx-guard update download [--socket PATH] [--output text|json]  (reads the release bundle from standard input)
+  nginx-guard update rollback --yes [--socket PATH] [--output text|json]
 `)+"\n")
 }
 

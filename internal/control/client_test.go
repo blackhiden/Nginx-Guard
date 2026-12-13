@@ -12,7 +12,7 @@ import (
 func TestAllowedForwardPathIncludesUpdateRoutes(t *testing.T) {
 	t.Parallel()
 
-	for _, path := range []string{updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply"} {
+	for _, path := range []string{updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback"} {
 		if !allowedForwardPath(path) {
 			t.Fatalf("allowedForwardPath(%q) = false, want true", path)
 		}
@@ -55,6 +55,10 @@ func TestUnixClientCallsUpdateRoutes(t *testing.T) {
 	apply, err := client.ApplyUpdate(context.Background(), UpdateApplyRequest{Confirm: true})
 	if err != nil || apply.Apply.State != "applying" {
 		t.Fatalf("ApplyUpdate() = %#v, %v", apply, err)
+	}
+	rollback, err := client.RollbackUpdate(context.Background(), UpdateRollbackRequest{Confirm: true})
+	if err != nil || rollback.Rollback.State != "applying" {
+		t.Fatalf("RollbackUpdate() = %#v, %v", rollback, err)
 	}
 }
 

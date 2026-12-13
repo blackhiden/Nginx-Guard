@@ -310,6 +310,12 @@ func (client *Client) ApplyUpdate(ctx context.Context, request UpdateApplyReques
 	return response, client.request(ctx, http.MethodPost, updatePath+"/apply", request, &response)
 }
 
+// RollbackUpdate requests an explicit administrator-confirmed rollback of the installed version.
+func (client *Client) RollbackUpdate(ctx context.Context, request UpdateRollbackRequest) (UpdateRollbackResponse, error) {
+	var response UpdateRollbackResponse
+	return response, client.request(ctx, http.MethodPost, updatePath+"/rollback", request, &response)
+}
+
 // Forward calls a fixed, versioned daemon API contract on behalf of the unprivileged WebUI process.
 func (client *Client) Forward(ctx context.Context, forward ForwardRequest) (ForwardResponse, error) {
 	parsedPath, err := url.Parse(forward.Path)
@@ -363,7 +369,7 @@ func allowedForwardPath(path string) bool {
 		automaticPath, reconcilePath, automaticPath + "/rollback",
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
-		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply",
+		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback",
 		authPath + "/login", authPath + "/session", authPath + "/logout":
 		return true
 	default:

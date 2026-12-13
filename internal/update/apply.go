@@ -46,8 +46,10 @@ const (
 var (
 	// ErrApplyNotImplemented reports that no apply procedure is configured.
 	ErrApplyNotImplemented = errors.New("apply procedure is not implemented")
-	// ErrRollbackNotImplemented reports that the rollback procedure is owned by UPD-034.
+	// ErrRollbackNotImplemented reports that no rollback procedure is configured.
 	ErrRollbackNotImplemented = errors.New("rollback procedure is not implemented")
+	// ErrNoPreviousVersion reports that no previous version is available to restore.
+	ErrNoPreviousVersion = errors.New("no previous version is available to roll back to")
 )
 
 const (
@@ -63,6 +65,10 @@ const (
 	ApplyStateApplied = "applied"
 	// ApplyStateFailed reports a failed apply that was restored.
 	ApplyStateFailed = "failed"
+	// ApplyStateRolledBack reports a successful rollback to the previous version.
+	ApplyStateRolledBack = "rolled_back"
+	// maxPrunedVersions bounds how many version directories retention removes per root.
+	maxPrunedVersions = 16
 	// currentLinkName is the atomic version pointer inside the install layout.
 	currentLinkName = "current"
 	// versionsDirName holds the versioned install directories.
@@ -271,11 +277,231 @@ func (applier *Applier) Apply(ctx context.Context, bundle VerifiedBundle) (Apply
 		return applier.fail(ctx, bundle.Version, previous, fmt.Errorf("start WebUI: %w", err))
 	}
 
+	// Retention keeps the current and one previous version. It runs only after
+	// the new version is confirmed ready and the WebUI is running.
+	applier.pruneVersions(bundle.Version, previous)
 	result := applier.result(OperationApply, bundle.Version, previous, ApplyStateApplied, "")
 	if err := applier.writeResult(result); err != nil {
 		return result, err
 	}
 	return result, nil
+}
+
+// Rollback restores the immediately previous versioned install and restarts the
+// services. It is the inverse of Apply: it flips the current symlinks back to
+// the previous version, restarts the daemon, waits for readiness, then starts
+// the WebUI. On any failure it restores the version it rolled back from and
+// restarts the services. It never flushes firewall state and never opens SQLite.
+//
+// The verified bundle names the currently installed version (the version being
+// rolled back from). The helper determines the previous version from the
+// versioned install layout, so the daemon never supplies a filesystem path.
+func (applier *Applier) Rollback(ctx context.Context, bundle VerifiedBundle) (ApplyResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ApplyResult{}, err
+	}
+	if bundle.Version == "" {
+		return ApplyResult{}, errors.New("verified bundle is incomplete")
+	}
+	current, err := applier.currentVersion()
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if current == "" {
+		return ApplyResult{}, errors.New("no current version is installed")
+	}
+	if current != bundle.Version {
+		return ApplyResult{}, fmt.Errorf("current version %q does not match the authorized rollback version %q", current, bundle.Version)
+	}
+	previous, err := applier.previousVersion(current)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if err := applier.verifyInstalled(previous); err != nil {
+		return ApplyResult{}, err
+	}
+
+	// Stop the WebUI first, then the daemon, so the database is quiescent
+	// before the documented backup procedure runs.
+	if err := applier.services.Stop(ctx, WebUnit); err != nil {
+		return applier.failRollback(ctx, previous, current, fmt.Errorf("stop WebUI: %w", err))
+	}
+	if err := applier.services.Stop(ctx, DaemonUnit); err != nil {
+		return applier.failRollback(ctx, previous, current, fmt.Errorf("stop daemon: %w", err))
+	}
+	if _, err := applier.backup(current); err != nil {
+		return applier.failRollback(ctx, previous, current, fmt.Errorf("back up current state: %w", err))
+	}
+	if err := applier.flip(previous); err != nil {
+		return applier.failRollback(ctx, previous, current, fmt.Errorf("swap version: %w", err))
+	}
+	if err := applier.services.Start(ctx, DaemonUnit); err != nil {
+		return applier.failRollback(ctx, previous, current, fmt.Errorf("start daemon: %w", err))
+	}
+	if err := applier.waitReady(ctx); err != nil {
+		return applier.failRollback(ctx, previous, current, fmt.Errorf("readiness gate: %w", err))
+	}
+	if err := applier.services.Start(ctx, WebUnit); err != nil {
+		return applier.failRollback(ctx, previous, current, fmt.Errorf("start WebUI: %w", err))
+	}
+
+	// Retention keeps the restored version and the version it replaced.
+	applier.pruneVersions(previous, current)
+	result := applier.result(OperationRollback, previous, current, ApplyStateRolledBack, "")
+	if err := applier.writeResult(result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// failRollback restores the version the rollback started from, restarts the
+// services, and writes a failed result. It returns the result with the cause.
+func (applier *Applier) failRollback(ctx context.Context, restored, rolledBackFrom string, cause error) (ApplyResult, error) {
+	_ = applier.flip(rolledBackFrom)
+	applier.restoreServices(ctx)
+	result := applier.result(OperationRollback, restored, rolledBackFrom, ApplyStateFailed, cause.Error())
+	if err := applier.writeResult(result); err != nil {
+		return result, errors.Join(cause, err)
+	}
+	return result, cause
+}
+
+// previousVersion returns the highest installed version below current, or the
+// highest remaining version when no lower version exists. It never returns the
+// current version and never returns an unsafe path segment.
+func (applier *Applier) previousVersion(current string) (string, error) {
+	versions, err := applier.installedVersions()
+	if err != nil {
+		return "", err
+	}
+	currentParsed, err := ParseVersion(current)
+	if err != nil {
+		return "", fmt.Errorf("parse current version: %w", err)
+	}
+	var best string
+	var bestParsed Version
+	for _, candidate := range versions {
+		if candidate == current {
+			continue
+		}
+		parsed, parseErr := ParseVersion(candidate)
+		if parseErr != nil {
+			continue
+		}
+		if best == "" {
+			best, bestParsed = candidate, parsed
+			continue
+		}
+		candidateBelow := CompareVersions(parsed, currentParsed) < 0
+		bestBelow := CompareVersions(bestParsed, currentParsed) < 0
+		switch {
+		case candidateBelow && !bestBelow:
+			best, bestParsed = candidate, parsed
+		case candidateBelow == bestBelow && CompareVersions(parsed, bestParsed) > 0:
+			best, bestParsed = candidate, parsed
+		}
+	}
+	if best == "" {
+		return "", ErrNoPreviousVersion
+	}
+	return best, nil
+}
+
+// installedVersions lists the safe version directory names under the binary
+// install root. It ignores non-directories and unsafe names.
+func (applier *Applier) installedVersions() ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(applier.binDir, versionsDirName))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list installed versions: %w", err)
+	}
+	versions := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !validVersion(name) {
+			continue
+		}
+		versions = append(versions, name)
+	}
+	return versions, nil
+}
+
+// verifyInstalled checks that a version directory contains the required
+// binaries and that the matching asset directory contains the WebUI entry point.
+func (applier *Applier) verifyInstalled(version string) error {
+	if !validVersion(version) || filepath.Base(version) != version {
+		return errors.New("installed version is not a safe version segment")
+	}
+	binVersion := filepath.Join(applier.binDir, versionsDirName, version)
+	for _, name := range []string{"nginx-guard", "nginx-guardd", "nginx-guard-web"} {
+		info, err := os.Stat(filepath.Join(binVersion, name))
+		if err != nil {
+			return fmt.Errorf("installed version %q is missing %s: %w", version, name, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("installed version %q has a non-regular %s", version, name)
+		}
+	}
+	assetVersion := filepath.Join(applier.assetDir, versionsDirName, version)
+	info, err := os.Stat(filepath.Join(assetVersion, "index.html"))
+	if err != nil {
+		return fmt.Errorf("installed version %q is missing WebUI assets: %w", version, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("installed version %q has a non-regular WebUI entry point", version)
+	}
+	return nil
+}
+
+// pruneVersions removes version directories that are neither the current nor
+// the previous version. It only removes safe version directories under the
+// binary, asset, and staging roots and never follows symlinks. It is bounded
+// and ignores individual removal errors so a successful apply or rollback is
+// not reported as failed because retention could not remove an old directory.
+func (applier *Applier) pruneVersions(keep ...string) {
+	keepSet := make(map[string]struct{}, len(keep))
+	for _, version := range keep {
+		if validVersion(version) {
+			keepSet[version] = struct{}{}
+		}
+	}
+	stagingRoot := filepath.Dir(applier.resultPath)
+	for _, root := range []string{applier.binDir, applier.assetDir, stagingRoot} {
+		applier.pruneVersionRoot(root, keepSet)
+	}
+}
+
+// pruneVersionRoot removes unkept version directories under one root.
+func (applier *Applier) pruneVersionRoot(root string, keep map[string]struct{}) {
+	versionsRoot := filepath.Join(root, versionsDirName)
+	entries, err := os.ReadDir(versionsRoot)
+	if err != nil {
+		return
+	}
+	pruned := 0
+	for _, entry := range entries {
+		if pruned >= maxPrunedVersions {
+			return
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !validVersion(name) {
+			continue
+		}
+		if _, ok := keep[name]; ok {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(versionsRoot, name)); err == nil {
+			pruned++
+		}
+	}
 }
 
 // fail restores the previous version, restarts the services, and writes a
@@ -892,7 +1118,8 @@ func (executor *Executor) Verify(ctx context.Context) (AuthorizationMarker, Veri
 
 // Execute re-verifies the marker and bundle, then dispatches the requested
 // operation. An apply request runs the configured Applier; without one it
-// returns ErrApplyNotImplemented. The rollback procedure remains UPD-034.
+// returns ErrApplyNotImplemented. A rollback request runs the configured
+// Applier's rollback procedure; without one it returns ErrRollbackNotImplemented.
 func (executor *Executor) Execute(ctx context.Context) (VerifiedBundle, error) {
 	marker, verified, err := executor.Verify(ctx)
 	if err != nil {
@@ -908,7 +1135,13 @@ func (executor *Executor) Execute(ctx context.Context) (VerifiedBundle, error) {
 		}
 		return verified, nil
 	case OperationRollback:
-		return verified, ErrRollbackNotImplemented
+		if executor.applier == nil {
+			return verified, ErrRollbackNotImplemented
+		}
+		if _, err := executor.applier.Rollback(ctx, verified); err != nil {
+			return verified, err
+		}
+		return verified, nil
 	default:
 		return VerifiedBundle{}, fmt.Errorf("unsupported operation %q", marker.Operation)
 	}

@@ -368,6 +368,11 @@ func (daemon *Daemon) ApplyUpdate(ctx context.Context, actor mitigation.Actor, r
 	return daemon.updateService.ApplyUpdate(ctx, actor, requestID, confirm)
 }
 
+// RollbackUpdate re-verifies the applied bundle and writes the rollback authorization marker.
+func (daemon *Daemon) RollbackUpdate(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateRollbackResult, error) {
+	return daemon.updateService.RollbackUpdate(ctx, actor, requestID, confirm)
+}
+
 // EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.
 func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitigation.Actor, requestID string) error {
 	if !daemon.firewallOn || daemon.disabler == nil {

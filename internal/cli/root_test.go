@@ -320,6 +320,42 @@ func TestUpdateDownloadStagesBundleFromReader(t *testing.T) {
 	}
 }
 
+func TestUpdateRollbackRequiresConfirmation(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{})
+	err := Run(context.Background(), []string{"update", "rollback", "--socket", socketPath}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "usage: nginx-guard update rollback --yes") {
+		t.Fatalf("update rollback without --yes error = %v, want usage error", err)
+	}
+}
+
+func TestUpdateRollbackUsesLocalControlAPI(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{})
+	var stdout bytes.Buffer
+	if err := Run(context.Background(), []string{"update", "rollback", "--yes", "--socket", socketPath}, &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("Run() returned %v", err)
+	}
+	output := stdout.String()
+	for _, want := range []string{"STATE", "applying", "VERSION", "v1.1.0", "MANIFEST HASH", "abc123"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("update rollback output = %q, want %q", output, want)
+		}
+	}
+	if strings.Contains(output, "/var/lib/nginx-guard") || strings.Contains(output, "https://") {
+		t.Fatalf("update rollback output leaked a path or URL: %q", output)
+	}
+}
+
+func TestUpdateRollbackReportsDisabledFeature(t *testing.T) {
+	t.Parallel()
+	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{disabled: true})
+	err := Run(context.Background(), []string{"update", "rollback", "--yes", "--socket", socketPath}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "update_disabled") {
+		t.Fatalf("update rollback error = %v, want update_disabled", err)
+	}
+}
+
 func TestUpdateStatusJSONOutputIsStable(t *testing.T) {
 	t.Parallel()
 	socketPath := startFakeUpdateServer(t, &fakeUpdateServer{})
@@ -348,7 +384,7 @@ func TestUpdateCheckReportsDisabledFeature(t *testing.T) {
 func TestUpdateRejectsUnknownSubcommand(t *testing.T) {
 	t.Parallel()
 	err := Run(context.Background(), []string{"update", "apply"}, &bytes.Buffer{}, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "usage: nginx-guard update status|check|download") {
+	if err == nil || !strings.Contains(err.Error(), "usage: nginx-guard update status|check|download|rollback") {
 		t.Fatalf("update apply error = %v, want usage error", err)
 	}
 }
@@ -416,6 +452,22 @@ func (server *fakeUpdateServer) handler() http.Handler {
 			Version:      "v1.1.0",
 			ManifestHash: "abc123",
 			StagedAt:     time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+		}})
+	})
+	mux.HandleFunc("/v1/update/rollback", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeFakeControlError(writer, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		if server.disabled {
+			writeFakeControlError(writer, http.StatusConflict, "update_disabled")
+			return
+		}
+		writeFakeControlJSON(writer, control.UpdateRollbackResponse{Rollback: app.UpdateRollbackResult{
+			State:        "applying",
+			Version:      "v1.1.0",
+			ManifestHash: "abc123",
+			IssuedAt:     time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
 		}})
 	})
 	return mux

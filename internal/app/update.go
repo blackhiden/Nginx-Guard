@@ -43,6 +43,9 @@ var ErrUpdateDisabled = errors.New("the update feature is disabled")
 // ErrUpdateNotStaged indicates no verified bundle is staged for apply.
 var ErrUpdateNotStaged = errors.New("no verified update bundle is staged")
 
+// ErrUpdateNotApplied indicates no applied update is available to roll back.
+var ErrUpdateNotApplied = errors.New("no applied update is available to roll back")
+
 // ErrUpdateConfirmationRequired indicates the apply request lacked explicit confirmation.
 var ErrUpdateConfirmationRequired = errors.New("explicit apply confirmation is required")
 
@@ -95,6 +98,15 @@ type UpdateDownloadResult struct {
 // UpdateApplyResult is the transport-safe result of an authorized apply request.
 // It never exposes the staging path or the authorization marker contents.
 type UpdateApplyResult struct {
+	State        string    `json:"state"`
+	Version      string    `json:"version"`
+	ManifestHash string    `json:"manifest_hash"`
+	IssuedAt     time.Time `json:"issued_at"`
+}
+
+// UpdateRollbackResult is the transport-safe result of an authorized rollback
+// request. It never exposes the staging path or the authorization marker contents.
+type UpdateRollbackResult struct {
 	State        string    `json:"state"`
 	Version      string    `json:"version"`
 	ManifestHash string    `json:"manifest_hash"`
@@ -299,8 +311,12 @@ func updateResultCompletedAt(result update.ApplyResult, fallback time.Time) time
 }
 
 // currentVersionForResult returns the version running after the result.
+//
+// For a successful apply or rollback the result's Version is the version now
+// running. For a failed operation the previous version was restored, so the
+// result's PreviousVersion is the version now running.
 func currentVersionForResult(result update.ApplyResult) string {
-	if result.State == store.UpdateStateApplied {
+	if result.State == store.UpdateStateApplied || result.State == store.UpdateStateRolledBack {
 		return result.Version
 	}
 	if result.PreviousVersion != "" {
@@ -486,6 +502,95 @@ func (service *UpdateService) ApplyUpdate(ctx context.Context, actor mitigation.
 		return UpdateApplyResult{}, err
 	}
 	return UpdateApplyResult{
+		State:        store.UpdateStateApplying,
+		Version:      verified.Version,
+		ManifestHash: verified.ManifestHash,
+		IssuedAt:     now,
+	}, nil
+}
+
+// RollbackUpdate re-verifies the staged bundle for the currently installed
+// version, writes the bounded rollback authorization marker the root helper
+// trusts, and records the authorization.
+//
+// It requires an explicit confirmation, never executes the rollback procedure,
+// and never returns the staging path or the marker contents. The marker is
+// written only after the durable state and audit entry are recorded. The helper
+// determines the previous version from the versioned install layout, so the
+// daemon never supplies a filesystem path.
+func (service *UpdateService) RollbackUpdate(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateRollbackResult, error) {
+	if !service.configuration.Enabled || service.checker == nil || service.stager == nil {
+		return UpdateRollbackResult{}, ErrUpdateDisabled
+	}
+	if err := validateUpdateActor(actor); err != nil {
+		return UpdateRollbackResult{}, err
+	}
+	if !confirm {
+		return UpdateRollbackResult{}, ErrUpdateConfirmationRequired
+	}
+	state, err := service.repository.GetState(ctx)
+	if err != nil {
+		return UpdateRollbackResult{}, fmt.Errorf("read update state: %w", err)
+	}
+	if state.State != store.UpdateStateApplied || state.CurrentVersion == "" {
+		return UpdateRollbackResult{}, ErrUpdateNotApplied
+	}
+	// The staged bundle for the currently installed version is the bundle that
+	// was applied. Re-verify it so the rollback marker binds to the exact
+	// applied release.
+	staged := store.UpdateState{
+		CurrentVersion: state.CurrentVersion,
+		StagedVersion:  state.CurrentVersion,
+		StagedPath:     filepath.Join(service.configuration.StagingDir, "versions", state.CurrentVersion),
+		State:          store.UpdateStateStaged,
+	}
+	verified, err := service.verifyStagedBundle(staged)
+	if err != nil {
+		return UpdateRollbackResult{}, fmt.Errorf("re-verify applied bundle: %w", err)
+	}
+	now := service.now().UTC()
+	nonce, err := newMarkerNonce()
+	if err != nil {
+		return UpdateRollbackResult{}, err
+	}
+	marker := update.AuthorizationMarker{
+		SchemaVersion: update.AuthorizationMarkerSchemaVersion,
+		Operation:     update.OperationRollback,
+		Version:       verified.Version,
+		ManifestHash:  verified.ManifestHash,
+		Nonce:         nonce,
+		IssuedAt:      now.Format(time.RFC3339),
+		Actor:         actor.ID,
+	}
+	if err := marker.Validate(); err != nil {
+		return UpdateRollbackResult{}, fmt.Errorf("validate authorization marker: %w", err)
+	}
+
+	applying := state
+	applying.State = store.UpdateStateApplying
+	applying.LastError = ""
+	applying.UpdatedAt = now
+	if err := service.repository.SetState(ctx, applying); err != nil {
+		return UpdateRollbackResult{}, fmt.Errorf("persist applying rollback: %w", err)
+	}
+	revert := func() {
+		state.UpdatedAt = service.now().UTC()
+		_ = service.repository.SetState(ctx, state)
+	}
+	if err := service.recordHistory(ctx, state.CurrentVersion, "", store.UpdateStateApplying, actor, now, "authorized rollback of the installed version"); err != nil {
+		revert()
+		return UpdateRollbackResult{}, err
+	}
+	if err := service.recordAudit(ctx, actor, now, "update.rollback", verified.Version, "authorized rollback of the installed version", requestID); err != nil {
+		revert()
+		return UpdateRollbackResult{}, err
+	}
+	if err := writeAuthorizationMarker(service.configuration.StagingDir, marker); err != nil {
+		revert()
+		_ = service.recordAudit(ctx, actor, service.now().UTC(), "update.rollback.failed", verified.Version, "authorization marker could not be written", requestID)
+		return UpdateRollbackResult{}, err
+	}
+	return UpdateRollbackResult{
 		State:        store.UpdateStateApplying,
 		Version:      verified.Version,
 		ManifestHash: verified.ManifestHash,

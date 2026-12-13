@@ -517,6 +517,16 @@ func (service updateStubService) ApplyUpdate(_ context.Context, _ mitigation.Act
 	return app.UpdateApplyResult{State: "applying", Version: "v1.1.0", ManifestHash: strings.Repeat("a", 64), IssuedAt: time.Now().UTC()}, nil
 }
 
+func (service updateStubService) RollbackUpdate(_ context.Context, _ mitigation.Actor, _ string, confirm bool) (app.UpdateRollbackResult, error) {
+	if service.disabled {
+		return app.UpdateRollbackResult{}, app.ErrUpdateDisabled
+	}
+	if !confirm {
+		return app.UpdateRollbackResult{}, app.ErrUpdateConfirmationRequired
+	}
+	return app.UpdateRollbackResult{State: "applying", Version: "v1.1.0", ManifestHash: strings.Repeat("a", 64), IssuedAt: time.Now().UTC()}, nil
+}
+
 func TestUpdateRoutesRequireAuthenticationAndAdmin(t *testing.T) {
 	t.Parallel()
 
@@ -606,6 +616,14 @@ func TestUpdateRoutesReportDisabled(t *testing.T) {
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, apply)
 	assertRecorderErrorCode(t, response, http.StatusConflict, "update_disabled")
+
+	rollback := httptest.NewRequest(http.MethodPost, updatePath+"/rollback", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	rollback.Header.Set("Content-Type", "application/json")
+	rollback.Header.Set(SessionHeader, "admin")
+	rollback.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, rollback)
+	assertRecorderErrorCode(t, response, http.StatusConflict, "update_disabled")
 }
 
 func TestUpdateApplyRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {
@@ -666,6 +684,67 @@ func TestUpdateApplyRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {
 	apply.Header.Set(SessionHeader, "admin")
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, apply)
+	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+func TestUpdateRollbackRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {
+	t.Parallel()
+
+	service := updateStubService{mutationStubService: &mutationStubService{}}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	rollback := httptest.NewRequest(http.MethodPost, updatePath+"/rollback", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	rollback.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, rollback)
+	assertRecorderErrorCode(t, response, http.StatusUnauthorized, "unauthenticated")
+
+	rollback = httptest.NewRequest(http.MethodPost, updatePath+"/rollback", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	rollback.Header.Set("Content-Type", "application/json")
+	rollback.Header.Set(SessionHeader, "operator")
+	rollback.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, rollback)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	rollback = httptest.NewRequest(http.MethodPost, updatePath+"/rollback", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	rollback.Header.Set("Content-Type", "application/json")
+	rollback.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, rollback)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "csrf_invalid")
+
+	rollback = httptest.NewRequest(http.MethodPost, updatePath+"/rollback", strings.NewReader(`{"confirm":false}`)).WithContext(browserContext)
+	rollback.Header.Set("Content-Type", "application/json")
+	rollback.Header.Set(SessionHeader, "admin")
+	rollback.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, rollback)
+	assertRecorderErrorCode(t, response, http.StatusBadRequest, "confirmation_required")
+
+	rollback = httptest.NewRequest(http.MethodPost, updatePath+"/rollback", strings.NewReader(`{"confirm":true,"path":"/etc/passwd"}`)).WithContext(browserContext)
+	rollback.Header.Set("Content-Type", "application/json")
+	rollback.Header.Set(SessionHeader, "admin")
+	rollback.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, rollback)
+	assertRecorderErrorCode(t, response, http.StatusBadRequest, "invalid_request")
+
+	rollback = httptest.NewRequest(http.MethodPost, updatePath+"/rollback", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	rollback.Header.Set("Content-Type", "application/json")
+	rollback.Header.Set(SessionHeader, "admin")
+	rollback.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, rollback)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin update rollback = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	rollback = httptest.NewRequest(http.MethodGet, updatePath+"/rollback", nil).WithContext(browserContext)
+	rollback.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, rollback)
 	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
 }
 

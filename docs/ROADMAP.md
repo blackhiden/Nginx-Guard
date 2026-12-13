@@ -1,7 +1,7 @@
 # nginx-guard Roadmap
 
 **Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, and daemon update routes, and the U3 privileged helper and apply procedure are implemented.
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, the daemon apply authorization route and marker (UPD-032), and durable update result recovery (UPD-033) are implemented.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline), the U2 update checker, bounded atomic staging, daemon update routes, the daemon apply authorization route and marker (UPD-032), durable update result recovery (UPD-033), and admin rollback with bounded retention (UPD-034) are implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -467,7 +467,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-034: Implement rollback and retention
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Let an admin roll back to the previous version and bound retained versions.
 - **Files affected:** `internal/update/apply.go`, `internal/app/update.go`, `internal/control/server.go`, `internal/control/client.go`, `internal/cli/root.go`.
 - **Implementation details:** Add `POST /v1/update/rollback` (admin, CSRF, confirmation) and `nginx-guard update rollback --yes`. The helper restores the previous versioned layout and restarts. Retain the current and one previous version; delete older staged/rollback directories after a successful apply, bounded by disk-space checks.
@@ -476,17 +476,18 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Rollback test; retention test.
 - **Verification:** `go test ./internal/update/...`.
 - **Risks:** Rolling back binaries without rolling back the schema; document that migrations are forward-only and rollback is binary-only.
+- **Completion note:** `Applier.Rollback` restores the immediately previous versioned install: it confirms the `current` symlink matches the authorized version, selects the highest installed version below it (or the highest remaining version), verifies the previous version's binaries and WebUI assets, stops the WebUI then the daemon, backs up the database, flips the `current` symlinks, starts the daemon, waits for readiness, then starts the WebUI. A failed readiness check flips back to the version it rolled back from and restarts both services. `Applier.pruneVersions` runs after a successful apply or rollback and removes every safe version directory except the current and one previous version under the binary, asset, and staging roots; it is bounded to 16 removals per root and ignores individual removal errors. `UpdateService.RollbackUpdate` requires `admin`, CSRF for browser peers, and `confirm: true`; it requires durable state `applied`, re-verifies the staged bundle for the currently installed version, writes the bounded `authorization.json` marker with `operation: rollback`, records `update.rollback` audit and history, and moves the durable state to `applying`. The helper's `Executor.Execute` dispatches `rollback` to `Applier.Rollback` and writes a `rolled_back` result; `UpdateService.Recover` records it and sets the current version to the restored version. `POST /v1/update/rollback` and `nginx-guard update rollback --yes` reuse the existing UPD-032 authorization pattern and the typed control client. Migrations remain forward-only; rollback restores binaries only. Tests cover rollback success, missing previous version, readiness failure restore, retention pruning, executor dispatch, control-route authorization/CSRF/confirmation, CLI confirmation and output, and daemon marker/audit/state behavior.
 
 ### Phase U4: WebUI and CLI workflows
 
-#### UPD-040: Add CLI `update apply|rollback` commands
+#### UPD-040: Add CLI `update apply` command
 
 - **Status:** Pending
 - **Objective:** Complete the CLI update workflow.
 - **Files affected:** `internal/cli/root.go`, `internal/cli/root_test.go`, `README.md`.
-- **Implementation details:** Add `nginx-guard update apply --yes` and `nginx-guard update rollback --yes` with `--output text|json`. Require `--yes` for non-interactive use. Print the staged version, confirmation, and result. Update the usage text.
+- **Implementation details:** Add `nginx-guard update apply --yes` with `--output text|json`. Require `--yes` for non-interactive use. Print the staged version, confirmation, and result. Update the usage text. The rollback command is delivered by UPD-034.
 - **Dependencies:** UPD-032, UPD-034.
-- **Acceptance criteria:** The commands require explicit confirmation, return stable output, and never bypass the daemon.
+- **Acceptance criteria:** The command requires explicit confirmation, returns stable output, and never bypasses the daemon.
 - **Tests:** CLI tests.
 - **Verification:** `go test ./internal/cli/...`.
 - **Risks:** Accidental apply; require `--yes` and a typed confirmation.

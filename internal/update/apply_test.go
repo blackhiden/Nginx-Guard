@@ -698,6 +698,230 @@ func TestApplierBacksUpDatabaseBeforeInstall(t *testing.T) {
 	}
 }
 
+// addInstalledVersion creates a versioned install directory with the required
+// binaries and WebUI assets.
+func addInstalledVersion(t *testing.T, layout applyLayout, version string) {
+	t.Helper()
+	binVersion := filepath.Join(layout.binDir, versionsDirName, version)
+	assetVersion := filepath.Join(layout.assetDir, versionsDirName, version)
+	for _, directory := range []string{binVersion, assetVersion} {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"nginx-guard", "nginx-guardd", "nginx-guard-web"} {
+		if err := os.WriteFile(filepath.Join(binVersion, name), []byte(version+" "+name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(assetVersion, "index.html"), []byte(version+" index"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setCurrentVersion points the current symlinks at the given version.
+func setCurrentVersion(t *testing.T, layout applyLayout, version string) {
+	t.Helper()
+	for _, directory := range []string{layout.binDir, layout.assetDir} {
+		linkPath := filepath.Join(directory, currentLinkName)
+		if err := os.Remove(linkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(versionsDirName, version), linkPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// addStagedVersion creates a fake staged version directory under the staging root.
+func addStagedVersion(t *testing.T, layout applyLayout, version string) {
+	t.Helper()
+	directory := filepath.Join(filepath.Dir(layout.resultPath), versionsDirName, version)
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "staged.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// versionNames returns the sorted version directory names under a root.
+func versionNames(t *testing.T, root string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(root, versionsDirName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
+}
+
+func TestApplierRollbackRestoresPreviousVersion(t *testing.T) {
+	t.Parallel()
+
+	layout := newApplyLayout(t, "v1.0.0")
+	addInstalledVersion(t, layout, "v1.2.3")
+	setCurrentVersion(t, layout, "v1.2.3")
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	result, err := applier.Rollback(context.Background(), VerifiedBundle{Version: "v1.2.3"})
+	if err != nil {
+		t.Fatalf("Rollback() returned an error: %v", err)
+	}
+	if result.State != ApplyStateRolledBack {
+		t.Fatalf("result state = %q, want %q", result.State, ApplyStateRolledBack)
+	}
+	if result.Version != "v1.0.0" {
+		t.Fatalf("result version = %q, want v1.0.0", result.Version)
+	}
+	if result.PreviousVersion != "v1.2.3" {
+		t.Fatalf("result previous version = %q, want v1.2.3", result.PreviousVersion)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.0.0" {
+		t.Fatalf("binary current = %q, want v1.0.0", got)
+	}
+	if got := currentTarget(t, layout.assetDir); got != "v1.0.0" {
+		t.Fatalf("asset current = %q, want v1.0.0", got)
+	}
+	calls := services.snapshot()
+	want := []string{"stop " + WebUnit, "stop " + DaemonUnit, "start " + DaemonUnit, "start " + WebUnit}
+	if len(calls) != len(want) {
+		t.Fatalf("service calls = %v, want %v", calls, want)
+	}
+	for index := range want {
+		if calls[index] != want[index] {
+			t.Fatalf("service call %d = %q, want %q", index, calls[index], want[index])
+		}
+	}
+	if _, err := os.Stat(layout.resultPath); err != nil {
+		t.Fatalf("result file missing: %v", err)
+	}
+}
+
+func TestApplierRollbackRequiresPreviousVersion(t *testing.T) {
+	t.Parallel()
+
+	layout := newApplyLayout(t, "v1.0.0")
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	if _, err := applier.Rollback(context.Background(), VerifiedBundle{Version: "v1.0.0"}); !errors.Is(err, ErrNoPreviousVersion) {
+		t.Fatalf("Rollback() error = %v, want ErrNoPreviousVersion", err)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.0.0" {
+		t.Fatalf("binary current = %q, want v1.0.0", got)
+	}
+	if calls := services.snapshot(); len(calls) != 0 {
+		t.Fatalf("rollback without a previous version ran service commands: %v", calls)
+	}
+}
+
+func TestApplierRollbackRestoresOnReadinessFailure(t *testing.T) {
+	t.Parallel()
+
+	layout := newApplyLayout(t, "v1.0.0")
+	addInstalledVersion(t, layout, "v1.2.3")
+	setCurrentVersion(t, layout, "v1.2.3")
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{false}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	result, err := applier.Rollback(context.Background(), VerifiedBundle{Version: "v1.2.3"})
+	if err == nil {
+		t.Fatal("Rollback() accepted a daemon that never became ready")
+	}
+	if result.State != ApplyStateFailed {
+		t.Fatalf("result state = %q, want %q", result.State, ApplyStateFailed)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.2.3" {
+		t.Fatalf("binary current after failed rollback = %q, want v1.2.3", got)
+	}
+	if got := currentTarget(t, layout.assetDir); got != "v1.2.3" {
+		t.Fatalf("asset current after failed rollback = %q, want v1.2.3", got)
+	}
+	if _, err := os.Stat(layout.resultPath); err != nil {
+		t.Fatalf("result file missing: %v", err)
+	}
+}
+
+func TestApplierPrunesOldVersions(t *testing.T) {
+	t.Parallel()
+
+	bundle := verifiedBundleFor(t)
+	layout := newApplyLayout(t, "v1.0.0")
+	addInstalledVersion(t, layout, "v0.9.0")
+	addInstalledVersion(t, layout, "v1.1.0")
+	for _, version := range []string{"v0.9.0", "v1.0.0", "v1.1.0", bundle.Version} {
+		addStagedVersion(t, layout, version)
+	}
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+
+	if _, err := applier.Apply(context.Background(), bundle); err != nil {
+		t.Fatalf("Apply() returned an error: %v", err)
+	}
+	want := []string{"v1.0.0", bundle.Version}
+	for _, root := range []string{layout.binDir, layout.assetDir, filepath.Dir(layout.resultPath)} {
+		got := versionNames(t, root)
+		if len(got) != len(want) {
+			t.Fatalf("retained versions under %q = %v, want %v", root, got, want)
+		}
+		for index := range want {
+			if got[index] != want[index] {
+				t.Fatalf("retained versions under %q = %v, want %v", root, got, want)
+			}
+		}
+	}
+}
+
+func TestExecutorExecuteRunsRollback(t *testing.T) {
+	t.Parallel()
+
+	publicKey, privateKey := testKeyPair(t)
+	stagingDir, _, manifest := stageSignedBundle(t, privateKey)
+	hash := manifestHashForTest(t, manifest)
+	now := time.Now()
+	markerPath := writeMarker(t, stagingDir, OperationRollback, manifest.Version, hash, now)
+	layout := newApplyLayout(t, "v1.0.0")
+	addInstalledVersion(t, layout, manifest.Version)
+	setCurrentVersion(t, layout, manifest.Version)
+	services := &fakeServiceManager{}
+	readiness := &fakeReadiness{results: []bool{true}}
+	applier := newTestApplier(t, layout, services, readiness)
+	executor, err := NewExecutor(ExecutorOptions{
+		StagingDir: stagingDir,
+		MarkerPath: markerPath,
+		PublicKey:  publicKey,
+		Applier:    applier,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewExecutor() returned an error: %v", err)
+	}
+	verified, err := executor.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute() returned an error: %v", err)
+	}
+	if verified.Version != manifest.Version {
+		t.Fatalf("Execute() verified version = %q, want %q", verified.Version, manifest.Version)
+	}
+	if got := currentTarget(t, layout.binDir); got != "v1.0.0" {
+		t.Fatalf("binary current after rollback = %q, want v1.0.0", got)
+	}
+}
+
 func TestNewApplierValidatesOptions(t *testing.T) {
 	t.Parallel()
 

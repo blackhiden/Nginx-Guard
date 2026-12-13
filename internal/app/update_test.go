@@ -174,6 +174,99 @@ func setStagedState(t *testing.T, daemon *Daemon, version, stagedPath string) {
 	}
 }
 
+// setAppliedState records a successfully applied version in durable update state.
+func setAppliedState(t *testing.T, daemon *Daemon, version string) {
+	t.Helper()
+	if err := daemon.repositories.Update.SetState(context.Background(), store.UpdateState{
+		CurrentVersion: version,
+		State:          store.UpdateStateApplied,
+		LastCheckAt:    time.Now().UTC(),
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SetState() returned an error: %v", err)
+	}
+}
+
+func TestRollbackUpdateWritesRollbackMarker(t *testing.T) {
+	t.Parallel()
+
+	stagingDir := t.TempDir()
+	manifest, publicKey, _ := buildSignedStagedBundle(t, stagingDir)
+	daemon := newUpdateTestDaemon(t, stagingDir, publicKey)
+	setAppliedState(t, daemon, manifest.Version)
+
+	result, err := daemon.RollbackUpdate(context.Background(), mitigation.Actor{ID: "user:admin"}, "request-1", true)
+	if err != nil {
+		t.Fatalf("RollbackUpdate() returned an error: %v", err)
+	}
+	if result.State != store.UpdateStateApplying || result.Version != manifest.Version {
+		t.Fatalf("RollbackUpdate() = %#v, want applying %s", result, manifest.Version)
+	}
+
+	markerPath := filepath.Join(stagingDir, update.AuthorizationMarkerName)
+	contents, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("read authorization marker: %v", err)
+	}
+	marker, err := update.ParseAuthorizationMarker(contents)
+	if err != nil {
+		t.Fatalf("ParseAuthorizationMarker() returned an error: %v", err)
+	}
+	if err := marker.Validate(); err != nil {
+		t.Fatalf("marker.Validate() returned an error: %v", err)
+	}
+	if marker.Operation != update.OperationRollback {
+		t.Fatalf("marker operation = %q, want %q", marker.Operation, update.OperationRollback)
+	}
+	if marker.Version != manifest.Version {
+		t.Fatalf("marker version = %q, want %q", marker.Version, manifest.Version)
+	}
+	if marker.ManifestHash != result.ManifestHash {
+		t.Fatalf("marker manifest hash = %q, want %q", marker.ManifestHash, result.ManifestHash)
+	}
+
+	state, err := daemon.repositories.Update.GetState(context.Background())
+	if err != nil {
+		t.Fatalf("GetState() returned an error: %v", err)
+	}
+	if state.State != store.UpdateStateApplying {
+		t.Fatalf("durable state = %q, want %q", state.State, store.UpdateStateApplying)
+	}
+	var operation string
+	if err := daemon.database.QueryRow("SELECT operation FROM audit_log WHERE operation = 'update.rollback'").Scan(&operation); err != nil {
+		t.Fatalf("read update.rollback audit: %v", err)
+	}
+}
+
+func TestRollbackUpdateRequiresAppliedState(t *testing.T) {
+	t.Parallel()
+
+	stagingDir := t.TempDir()
+	manifest, publicKey, stagedPath := buildSignedStagedBundle(t, stagingDir)
+	daemon := newUpdateTestDaemon(t, stagingDir, publicKey)
+	setStagedState(t, daemon, manifest.Version, stagedPath)
+
+	if _, err := daemon.RollbackUpdate(context.Background(), mitigation.Actor{ID: "user:admin"}, "request", true); !errors.Is(err, ErrUpdateNotApplied) {
+		t.Fatalf("RollbackUpdate() error = %v, want ErrUpdateNotApplied", err)
+	}
+	if _, err := os.Stat(filepath.Join(stagingDir, update.AuthorizationMarkerName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("authorization marker exists without an applied update: %v", err)
+	}
+}
+
+func TestRollbackUpdateRequiresExplicitConfirmation(t *testing.T) {
+	t.Parallel()
+
+	stagingDir := t.TempDir()
+	manifest, publicKey, _ := buildSignedStagedBundle(t, stagingDir)
+	daemon := newUpdateTestDaemon(t, stagingDir, publicKey)
+	setAppliedState(t, daemon, manifest.Version)
+
+	if _, err := daemon.RollbackUpdate(context.Background(), mitigation.Actor{ID: "user:admin"}, "request", false); !errors.Is(err, ErrUpdateConfirmationRequired) {
+		t.Fatalf("RollbackUpdate() error = %v, want ErrUpdateConfirmationRequired", err)
+	}
+}
+
 func TestApplyUpdateWritesBoundedAuthorizationMarker(t *testing.T) {
 	t.Parallel()
 
@@ -380,6 +473,55 @@ func TestDaemonRecoversUpdateResultOnRestart(t *testing.T) {
 	}
 	if count := countUpdateResultAudit(t, third); count != 1 {
 		t.Fatalf("update.result audit count after restart = %d, want 1", count)
+	}
+}
+
+func TestDaemonRecoversRolledBackResult(t *testing.T) {
+	t.Parallel()
+
+	stagingDir := t.TempDir()
+	databasePath := filepath.Join(t.TempDir(), "guard.db")
+	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	encodedKey := base64.StdEncoding.EncodeToString(publicKey)
+
+	first := newUpdateTestDaemonAt(t, databasePath, stagingDir, encodedKey)
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close() returned an error: %v", err)
+	}
+	result := update.ApplyResult{
+		SchemaVersion:   update.ApplyResultSchemaVersion,
+		Operation:       update.OperationRollback,
+		Version:         "v1.0.0",
+		PreviousVersion: "v1.1.0",
+		State:           update.ApplyStateRolledBack,
+		Detail:          "restored previous version",
+		CompletedAt:     "2026-12-13T12:00:00Z",
+	}
+	contents, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("encode result: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, update.ResultFileName), contents, 0o600); err != nil {
+		t.Fatalf("write result: %v", err)
+	}
+
+	second := newUpdateTestDaemonAt(t, databasePath, stagingDir, encodedKey)
+	state, err := second.repositories.Update.GetState(context.Background())
+	if err != nil {
+		t.Fatalf("GetState() returned an error: %v", err)
+	}
+	if state.State != store.UpdateStateRolledBack || state.CurrentVersion != "v1.0.0" {
+		t.Fatalf("recovered rolled-back state = %#v", state)
+	}
+	history, err := second.repositories.Update.ListHistory(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("ListHistory() returned an error: %v", err)
+	}
+	if len(history) != 1 || history[0].State != store.UpdateStateRolledBack || history[0].FromVersion != "v1.1.0" || history[0].ToVersion != "v1.0.0" {
+		t.Fatalf("recovered rolled-back history = %#v", history)
 	}
 }
 
