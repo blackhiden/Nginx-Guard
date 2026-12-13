@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline) and the U2 update checker and bounded atomic staging are implemented.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline) and the U2 update checker, bounded atomic staging, and daemon update routes are implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -386,7 +386,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-023: Add daemon update service and control routes
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Expose update status, check, and download through the daemon's versioned control API.
 - **Files affected:** `internal/app/daemon.go`, `internal/app/update.go` (new), `internal/control/dto.go`, `internal/control/server.go`, `internal/control/client.go`, `internal/control/server_test.go`.
 - **Implementation details:** Add `GET /v1/update` (status), `POST /v1/update/check`, and `POST /v1/update/download`. Status is readable by any authenticated role; check/download require `admin` (or a new `PermissionManageUpdates`). Record audit entries for check/download. Bound the response and never return the manifest URL, staging path, or raw artifact bytes. Add the routes to `allowedForwardPath` and `webAPIPath`.
@@ -395,6 +395,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Control server tests for auth, method, size, and error behavior; client tests.
 - **Verification:** `go test ./internal/control/... ./internal/app/...`.
 - **Risks:** Route sprawl; keep the contract minimal and versioned.
+- **Completion note:** `internal/app.UpdateService` reads the durable `update_state` row for status, runs the existing `update.Checker` for check, and verifies/stages a bundle through the existing `update.Stager` for download. `GET /v1/update` requires an authenticated read principal; `POST /v1/update/check` and `POST /v1/update/download` require `admin` through the new `auth.PermissionManageUpdates` and record `update.check`/`update.download` audit entries plus append-only `update_history` rows. The transport DTOs expose only the lifecycle state, availability, and staged version/hash; the staging path and manifest URL are never returned. The routes are added to `allowedForwardPath` and `webAPIPath`. The checker gains a `Manifest` accessor that reuses its fetch/parse/verify path. Tests cover authentication, admin authorization, method rejection, disabled-feature conflict, client calls, and path non-exposure.
 
 #### UPD-024: Add CLI `update status|check|download` commands
 

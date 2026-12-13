@@ -28,6 +28,7 @@ const (
 	allowsPath    = "/v1/allows"
 	usersPath     = "/v1/users"
 	authPath      = "/v1/auth"
+	updatePath    = "/v1/update"
 )
 
 const (
@@ -218,6 +219,21 @@ type LoginResponse struct {
 // SessionResponse returns the current authenticated browser identity.
 type SessionResponse struct {
 	Principal PrincipalResponse `json:"principal"`
+}
+
+// UpdateStatusResponse returns the durable update lifecycle state.
+type UpdateStatusResponse struct {
+	Update app.UpdateStatus `json:"update"`
+}
+
+// UpdateAvailabilityResponse returns the bounded result of an update check.
+type UpdateAvailabilityResponse struct {
+	Availability app.UpdateAvailability `json:"availability"`
+}
+
+// UpdateDownloadResponse returns the bounded result of a verified staging.
+type UpdateDownloadResponse struct {
+	Download app.UpdateDownloadResult `json:"download"`
 }
 
 func principalResponse(principal auth.Principal) PrincipalResponse {

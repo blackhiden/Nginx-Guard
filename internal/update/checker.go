@@ -72,6 +72,8 @@ var (
 	errRedirectRejected = errors.New("manifest redirect was rejected")
 	errHTTPStatus       = errors.New("manifest request returned a non-success status")
 	errFetchFailed      = errors.New("manifest fetch failed")
+	errManifestInvalid  = errors.New("manifest is invalid")
+	errSignatureInvalid = errors.New("manifest signature is invalid")
 )
 
 // Availability is the typed result of an update check. It never mutates state.
@@ -210,40 +212,46 @@ func (checker *Checker) Check(ctx context.Context) Availability {
 		CheckedAt:      checker.now().UTC(),
 	}
 
-	checkCtx, cancel := context.WithTimeout(ctx, checker.requestTimeout)
-	defer cancel()
-
-	contents, err := checker.fetch(checkCtx)
+	manifest, err := checker.fetchManifest(ctx)
 	if err != nil {
 		result.Status = AvailabilityError
 		result.Reason = reasonForFetchError(err)
 		result.Detail = fetchDetail(err)
 		return result
 	}
+	result.ManifestVersion = manifest.Version
+
+	return checker.evaluate(result, manifest)
+}
+
+// Manifest fetches, parses, validates, and verifies the configured manifest
+// source and returns the verified manifest. It never mutates state and never
+// applies an update. The returned error is a stable, non-sensitive sentinel.
+func (checker *Checker) Manifest(ctx context.Context) (Manifest, error) {
+	return checker.fetchManifest(ctx)
+}
+
+// fetchManifest fetches, parses, validates, and verifies the manifest source.
+func (checker *Checker) fetchManifest(ctx context.Context) (Manifest, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, checker.requestTimeout)
+	defer cancel()
+
+	contents, err := checker.fetch(checkCtx)
+	if err != nil {
+		return Manifest{}, err
+	}
 
 	manifest, err := ParseManifest(contents)
 	if err != nil {
-		result.Status = AvailabilityError
-		result.Reason = ReasonManifestInvalid
-		result.Detail = err.Error()
-		return result
+		return Manifest{}, fmt.Errorf("%w: %v", errManifestInvalid, err)
 	}
-	result.ManifestVersion = manifest.Version
-
 	if err := manifest.Validate(); err != nil {
-		result.Status = AvailabilityError
-		result.Reason = ReasonManifestInvalid
-		result.Detail = err.Error()
-		return result
+		return Manifest{}, fmt.Errorf("%w: %v", errManifestInvalid, err)
 	}
 	if err := VerifyManifest(manifest, checker.publicKey); err != nil {
-		result.Status = AvailabilityError
-		result.Reason = ReasonSignatureInvalid
-		result.Detail = err.Error()
-		return result
+		return Manifest{}, fmt.Errorf("%w: %v", errSignatureInvalid, err)
 	}
-
-	return checker.evaluate(result, manifest)
+	return manifest, nil
 }
 
 func (checker *Checker) evaluate(result Availability, manifest Manifest) Availability {
@@ -442,6 +450,10 @@ func reasonForFetchError(err error) string {
 		return ReasonRedirectRejected
 	case errors.Is(err, errHTTPStatus):
 		return ReasonHTTPStatus
+	case errors.Is(err, errManifestInvalid):
+		return ReasonManifestInvalid
+	case errors.Is(err, errSignatureInvalid):
+		return ReasonSignatureInvalid
 	default:
 		return ReasonFetchFailed
 	}
@@ -461,6 +473,10 @@ func fetchDetail(err error) string {
 		return "manifest redirect was rejected"
 	case errors.Is(err, errHTTPStatus):
 		return "manifest request returned a non-success status"
+	case errors.Is(err, errManifestInvalid):
+		return "manifest is invalid"
+	case errors.Is(err, errSignatureInvalid):
+		return "manifest signature is invalid"
 	default:
 		return "manifest fetch failed"
 	}

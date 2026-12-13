@@ -63,6 +63,7 @@ type Daemon struct {
 	disabler         firewall.FoundationDisabler
 	firewallOn       bool
 	reconciliation   ReconciliationStatus
+	updateService    *UpdateService
 
 	mu             sync.RWMutex
 	modeMu         sync.RWMutex
@@ -149,6 +150,11 @@ func NewWithLogger(ctx context.Context, configuration config.Config, logger *slo
 	}
 
 	repositories := sqlitestore.NewRepositories(database)
+	updateService, err := buildUpdateService(configuration.Update, repositories.Update, repositories.Audit)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
 	operatingMode, err := repositories.Mode.Get(ctx)
 	if err != nil {
 		database.Close()
@@ -221,6 +227,7 @@ func NewWithLogger(ctx context.Context, configuration config.Config, logger *slo
 		automaticBatch:   automaticBatch,
 		firewallPlan:     firewallPlan,
 		firewallOn:       configuration.NFTables.Enabled,
+		updateService:    updateService,
 		sources:          initialSourceHealth(configuration.Sources),
 		sourceCounters:   initialSourceCounters(configuration.Sources),
 		metricCounters:   initialMetricCounters(),
@@ -336,6 +343,21 @@ func (daemon *Daemon) Audit(ctx context.Context, filter AuditFilter) ([]AuditRec
 		result = append(result, AuditRecord{ID: record.ID, OccurredAt: record.OccurredAt, Actor: record.Actor, ActorUID: record.ActorUID, ActorUserID: record.ActorUserID, Operation: record.Operation, TargetType: record.TargetType, TargetID: record.TargetID, Reason: record.Reason, RequestID: record.RequestID})
 	}
 	return result, nil
+}
+
+// UpdateStatus returns the durable update lifecycle state without filesystem paths.
+func (daemon *Daemon) UpdateStatus(ctx context.Context) (UpdateStatus, error) {
+	return daemon.updateService.UpdateStatus(ctx)
+}
+
+// CheckUpdate runs the bounded manifest check and records its audit entry.
+func (daemon *Daemon) CheckUpdate(ctx context.Context, actor mitigation.Actor, requestID string) (UpdateAvailability, error) {
+	return daemon.updateService.CheckUpdate(ctx, actor, requestID)
+}
+
+// DownloadUpdate verifies and stages a bundle and records its audit entry.
+func (daemon *Daemon) DownloadUpdate(ctx context.Context, actor mitigation.Actor, requestID string, bundle io.Reader) (UpdateDownloadResult, error) {
+	return daemon.updateService.DownloadUpdate(ctx, actor, requestID, bundle)
 }
 
 // EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.

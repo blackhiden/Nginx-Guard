@@ -377,7 +377,7 @@ Use repository methods with context and transactions. Keep write operations seri
 
 ### `control` and `cli`
 
-The control API is the only privileged control surface. It validates `SO_PEERCRED` against distinct direct-control and WebUI UID allowlists, validates browser sessions/CSRF/roles for WebUI forwarding, and authorizes each operation. The CLI is a thin Unix-socket presentation layer.
+The control API is the only privileged control surface. It validates `SO_PEERCRED` against distinct direct-control and WebUI UID allowlists, validates browser sessions/CSRF/roles for WebUI forwarding, and authorizes each operation. The CLI is a thin Unix-socket presentation layer. The M8 update routes (`GET /v1/update`, `POST /v1/update/check`, `POST /v1/update/download`) delegate to `internal/app.UpdateService`, which reuses the `internal/update` `Checker`, `Stager`, `Manifest`, and `UpdateRepository` primitives; status is readable by any authenticated role and check/download require `admin` through `PermissionManageUpdates`.
 
 ## 7. Configuration and data flow
 

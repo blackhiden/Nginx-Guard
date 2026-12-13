@@ -2,9 +2,57 @@ package control
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestAllowedForwardPathIncludesUpdateRoutes(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{updatePath, updatePath + "/check", updatePath + "/download"} {
+		if !allowedForwardPath(path) {
+			t.Fatalf("allowedForwardPath(%q) = false, want true", path)
+		}
+	}
+}
+
+func TestUnixClientCallsUpdateRoutes(t *testing.T) {
+	t.Parallel()
+
+	socketPath := filepath.Join(t.TempDir(), "daemon.sock")
+	server, err := NewServer(socketPath, updateStubService{mutationStubService: &mutationStubService{}}, PeerPolicy{ControlUIDs: []int{os.Getuid()}})
+	if err != nil {
+		t.Fatalf("NewServer() returned an error: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve() }()
+	t.Cleanup(func() {
+		shutdownContext, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownContext)
+		<-serveDone
+	})
+
+	client, err := NewClient(socketPath)
+	if err != nil {
+		t.Fatalf("NewClient() returned an error: %v", err)
+	}
+	status, err := client.UpdateStatus(context.Background())
+	if err != nil || status.Update.State != "idle" {
+		t.Fatalf("UpdateStatus() = %#v, %v", status, err)
+	}
+	availability, err := client.CheckUpdate(context.Background())
+	if err != nil || availability.Availability.Status != "up_to_date" {
+		t.Fatalf("CheckUpdate() = %#v, %v", availability, err)
+	}
+	download, err := client.DownloadUpdate(context.Background(), strings.NewReader("bundle"))
+	if err != nil || download.Download.State != "staged" {
+		t.Fatalf("DownloadUpdate() = %#v, %v", download, err)
+	}
+}
 
 func TestForwardRejectsPathsOutsideWebUIAllowlistBeforeDialing(t *testing.T) {
 	t.Parallel()

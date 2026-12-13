@@ -97,6 +97,15 @@ type browserService interface {
 	ValidateBrowserCSRF(context.Context, string, string) error
 }
 
+type updateStatusService interface {
+	UpdateStatus(context.Context) (app.UpdateStatus, error)
+}
+
+type updateMutationService interface {
+	CheckUpdate(context.Context, mitigation.Actor, string) (app.UpdateAvailability, error)
+	DownloadUpdate(context.Context, mitigation.Actor, string, io.Reader) (app.UpdateDownloadResult, error)
+}
+
 // PeerPolicy restricts privileged local control to explicit Unix peer UIDs.
 type PeerPolicy struct {
 	ControlUIDs []int
@@ -372,6 +381,7 @@ func newHandler(service ReadService, policies ...PeerPolicy) http.Handler {
 	if mutations, ok := service.(MutationService); ok {
 		registerMutationRoutes(mux, mutations, policy)
 	}
+	registerUpdateRoutes(mux, service, policy)
 	return mux
 }
 
@@ -792,6 +802,89 @@ func registerAuthRoutes(mux *http.ServeMux, service MutationService, policy Peer
 	})
 }
 
+func registerUpdateRoutes(mux *http.ServeMux, service ReadService, policy PeerPolicy) {
+	mux.HandleFunc(updatePath, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		statusService, ok := service.(updateStatusService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		if _, err := authorizeRead(request, mutation, policy); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		status, err := statusService.UpdateStatus(request.Context())
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateStatusResponse{Update: status})
+	})
+	mux.HandleFunc(updatePath+"/check", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		mutationService, ok := service.(updateMutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageUpdates)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		availability, err := mutationService.CheckUpdate(request.Context(), actor, requestID(request))
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateAvailabilityResponse{Availability: availability})
+	})
+	mux.HandleFunc(updatePath+"/download", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		mutationService, ok := service.(updateMutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageUpdates)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		result, err := mutationService.DownloadUpdate(request.Context(), actor, requestID(request), request.Body)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateDownloadResponse{Download: result})
+	})
+}
+
 func parseBlockFilter(request *http.Request) (app.BlockFilter, error) {
 	filter := app.BlockFilter{Limit: 100}
 	if value := request.URL.Query().Get("limit"); value != "" {
@@ -978,6 +1071,8 @@ func writeOperationError(writer http.ResponseWriter, err error) {
 		writeError(writer, http.StatusConflict, "conflict", stableMessage("conflict"))
 	case errors.Is(err, store.ErrNotFound):
 		writeError(writer, http.StatusNotFound, "not_found", stableMessage("not_found"))
+	case errors.Is(err, app.ErrUpdateDisabled):
+		writeError(writer, http.StatusConflict, "update_disabled", stableMessage("update_disabled"))
 	default:
 		writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
 	}
@@ -999,6 +1094,8 @@ func stableMessage(code string) string {
 		return "the requested state transition is not allowed"
 	case "not_found":
 		return "the requested record was not found"
+	case "update_disabled":
+		return "the update feature is not enabled"
 	default:
 		return "the daemon cannot complete this request"
 	}

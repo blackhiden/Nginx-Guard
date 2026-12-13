@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -481,6 +482,112 @@ func assertRecorderErrorCode(t *testing.T, response *httptest.ResponseRecorder, 
 	if err := json.Unmarshal(response.Body.Bytes(), &errorResponse); err != nil || errorResponse.Code != code {
 		t.Fatalf("error response = %#v, %v, want %q", errorResponse, err, code)
 	}
+}
+
+type updateStubService struct {
+	*mutationStubService
+	disabled bool
+}
+
+func (service updateStubService) UpdateStatus(context.Context) (app.UpdateStatus, error) {
+	return app.UpdateStatus{Enabled: !service.disabled, State: "idle", CurrentVersion: "v1.0.0", Channel: "stable"}, nil
+}
+
+func (service updateStubService) CheckUpdate(context.Context, mitigation.Actor, string) (app.UpdateAvailability, error) {
+	if service.disabled {
+		return app.UpdateAvailability{}, app.ErrUpdateDisabled
+	}
+	return app.UpdateAvailability{Status: "up_to_date", Reason: "up_to_date", CurrentVersion: "v1.0.0", Channel: "stable"}, nil
+}
+
+func (service updateStubService) DownloadUpdate(context.Context, mitigation.Actor, string, io.Reader) (app.UpdateDownloadResult, error) {
+	if service.disabled {
+		return app.UpdateDownloadResult{}, app.ErrUpdateDisabled
+	}
+	return app.UpdateDownloadResult{State: "staged", Version: "v1.1.0", ManifestHash: "hash"}, nil
+}
+
+func TestUpdateRoutesRequireAuthenticationAndAdmin(t *testing.T) {
+	t.Parallel()
+
+	service := updateStubService{mutationStubService: &mutationStubService{}}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	status := httptest.NewRequest(http.MethodGet, updatePath, nil).WithContext(browserContext)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, status)
+	assertRecorderErrorCode(t, response, http.StatusUnauthorized, "unauthenticated")
+
+	status = httptest.NewRequest(http.MethodGet, updatePath, nil).WithContext(browserContext)
+	status.Header.Set(SessionHeader, "viewer")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, status)
+	if response.Code != http.StatusOK {
+		t.Fatalf("viewer update status = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	status = httptest.NewRequest(http.MethodPost, updatePath, nil).WithContext(browserContext)
+	status.Header.Set(SessionHeader, "viewer")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, status)
+	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+
+	check := httptest.NewRequest(http.MethodPost, updatePath+"/check", strings.NewReader(`{}`)).WithContext(browserContext)
+	check.Header.Set("Content-Type", "application/json")
+	check.Header.Set(SessionHeader, "operator")
+	check.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, check)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	check = httptest.NewRequest(http.MethodPost, updatePath+"/check", strings.NewReader(`{}`)).WithContext(browserContext)
+	check.Header.Set("Content-Type", "application/json")
+	check.Header.Set(SessionHeader, "admin")
+	check.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, check)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin update check = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	download := httptest.NewRequest(http.MethodPost, updatePath+"/download", strings.NewReader("bundle")).WithContext(browserContext)
+	download.Header.Set(SessionHeader, "viewer")
+	download.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, download)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	download = httptest.NewRequest(http.MethodPost, updatePath+"/download", strings.NewReader("bundle")).WithContext(browserContext)
+	download.Header.Set(SessionHeader, "admin")
+	download.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, download)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin update download = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	check = httptest.NewRequest(http.MethodGet, updatePath+"/check", nil).WithContext(browserContext)
+	check.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, check)
+	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+func TestUpdateRoutesReportDisabled(t *testing.T) {
+	t.Parallel()
+
+	service := updateStubService{mutationStubService: &mutationStubService{}, disabled: true}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	check := httptest.NewRequest(http.MethodPost, updatePath+"/check", strings.NewReader(`{}`)).WithContext(browserContext)
+	check.Header.Set("Content-Type", "application/json")
+	check.Header.Set(SessionHeader, "admin")
+	check.Header.Set(CSRFHeader, "csrf")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, check)
+	assertRecorderErrorCode(t, response, http.StatusConflict, "update_disabled")
 }
 
 func timePointer(value time.Time) *time.Time { return &value }
