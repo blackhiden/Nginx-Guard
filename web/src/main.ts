@@ -55,6 +55,7 @@ interface UpdateModel {
   availability?: UpdateAvailability;
   error?: string;
   notice?: string;
+  submitting?: boolean;
 }
 
 const rootElement = document.querySelector<HTMLDivElement>("#app");
@@ -78,6 +79,10 @@ let operations: OperationsModel = {
 let update: UpdateModel = { state: "idle" };
 let activeRequest: AbortController | undefined;
 let pollTimer: number | undefined;
+const UPDATE_POLL_INTERVAL_MS = 2000;
+const UPDATE_POLL_MAX_ATTEMPTS = 150; // 5 minutes at 2s
+let updatePollTimer: number | undefined;
+let updatePollAttempts = 0;
 
 applyTheme(currentTheme);
 render();
@@ -282,18 +287,38 @@ async function loadAllows(): Promise<void> {
 }
 
 async function loadUpdate(): Promise<void> {
-  update = { ...update, state: "loading", error: undefined };
-  render();
+  const hasStatus = Boolean(update.status);
+  if (!hasStatus) {
+    update = { ...update, state: "loading", error: undefined };
+    render();
+  }
   try {
     const response = await api.updateStatus();
     update = {
       ...update,
       status: response.update,
       state: "ready",
+      error: undefined,
     };
+    if (isUpdateInFlight(response.update.state)) {
+      startUpdatePolling();
+    } else {
+      stopUpdatePolling();
+    }
   } catch (error) {
     if (error instanceof APIError && error.status === 401) {
       expireSession();
+      render();
+      return;
+    }
+    if (isUpdateInFlight(update.status?.state)) {
+      // The daemon may be restarting to apply the update. Keep the last
+      // known in-flight state and keep polling instead of flashing an error.
+      update = {
+        ...update,
+        notice: "Waiting for the daemon to report the update result…",
+      };
+      startUpdatePolling();
       render();
       return;
     }
@@ -302,6 +327,7 @@ async function loadUpdate(): Promise<void> {
       state: "error",
       error: apiMessage(error, "The update status could not be loaded."),
     };
+    stopUpdatePolling();
   }
   render();
 }
@@ -348,21 +374,27 @@ async function stageUpdate(form: HTMLFormElement): Promise<void> {
 }
 
 async function applyUpdate(): Promise<void> {
+  if (update.submitting) return;
   if (
     !window.confirm(
       "Apply the staged release? The daemon will authorize a privileged helper to restart the services.",
     )
   )
     return;
-  update = { ...update, error: undefined, notice: undefined };
+  update = { ...update, error: undefined, notice: undefined, submitting: true };
   render();
   try {
     const response = await api.applyUpdate();
-    update.notice = `Apply authorized for ${response.apply.version}.`;
+    update = {
+      ...update,
+      submitting: false,
+      notice: `Apply authorized for ${response.apply.version}. Waiting for the helper to complete; this page refreshes automatically.`,
+    };
     await loadUpdate();
   } catch (error) {
     update = {
       ...update,
+      submitting: false,
       error: apiMessage(error, "The update could not be applied."),
     };
     render();
@@ -370,21 +402,27 @@ async function applyUpdate(): Promise<void> {
 }
 
 async function rollbackUpdate(): Promise<void> {
+  if (update.submitting) return;
   if (
     !window.confirm(
       "Roll back to the previous installed version? Migrations are forward-only; only binaries are restored.",
     )
   )
     return;
-  update = { ...update, error: undefined, notice: undefined };
+  update = { ...update, error: undefined, notice: undefined, submitting: true };
   render();
   try {
     const response = await api.rollbackUpdate();
-    update.notice = `Rollback authorized for ${response.rollback.version}.`;
+    update = {
+      ...update,
+      submitting: false,
+      notice: `Rollback authorized for ${response.rollback.version}. Waiting for the helper to complete; this page refreshes automatically.`,
+    };
     await loadUpdate();
   } catch (error) {
     update = {
       ...update,
+      submitting: false,
       error: apiMessage(error, "The rollback could not be completed."),
     };
     render();
@@ -513,6 +551,7 @@ function handleDataError(error: unknown, fallback: string): void {
 
 function expireSession(): void {
   stopPolling();
+  stopUpdatePolling();
   principal = undefined;
   sessionState = "unauthenticated";
   dashboard = emptyDashboard("idle");
@@ -540,6 +579,31 @@ function stopPolling(): void {
   if (pollTimer === undefined) return;
   window.clearInterval(pollTimer);
   pollTimer = undefined;
+  stopUpdatePolling();
+}
+
+function isUpdateInFlight(state?: string): boolean {
+  return state === "checking" || state === "downloading" || state === "applying";
+}
+
+function startUpdatePolling(): void {
+  if (updatePollTimer !== undefined) return;
+  updatePollAttempts = 0;
+  updatePollTimer = window.setInterval(() => {
+    updatePollAttempts += 1;
+    if (updatePollAttempts > UPDATE_POLL_MAX_ATTEMPTS) {
+      stopUpdatePolling();
+      return;
+    }
+    void loadUpdate();
+  }, UPDATE_POLL_INTERVAL_MS);
+}
+
+function stopUpdatePolling(): void {
+  if (updatePollTimer === undefined) return;
+  window.clearInterval(updatePollTimer);
+  updatePollTimer = undefined;
+  updatePollAttempts = 0;
 }
 
 function render(): void {
@@ -845,9 +909,61 @@ function updateNotice(): string {
 
 function updateControls(): string {
   const status = update.status;
+  const inFlight = isUpdateInFlight(status?.state) || Boolean(update.submitting);
   const staged = status?.state === "staged" && Boolean(status.staged_version);
   const applied = status?.state === "applied";
-  return `<section class="operation-form"><div><p class="eyebrow">ADMIN CONTROLS</p><h2>Authorized release actions</h2><p>Check the configured manifest, stage a verified bundle, apply the staged release, or roll back the installed version. Every action is authorized and audited by the daemon.</p></div><div class="update-controls"><button class="secondary-button" type="button" data-action="check-update">Check for updates</button><form data-form="stage-update"><label>Release bundle<input name="bundle" type="file" accept=".tar.gz,.tgz,application/gzip,application/octet-stream" required></label><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Verify and stage bundle</button></form><div class="update-action-row"><button class="primary-button" type="button" data-action="apply-update"${staged ? "" : " disabled"}>Apply staged release</button><button class="secondary-button" type="button" data-action="rollback-update"${applied ? "" : " disabled"}>Roll back installed release</button></div><p class="form-error" data-update-error aria-live="polite"></p></div></section>`;
+  const checkDisabled = inFlight ? " disabled" : "";
+  const stageDisabled = inFlight ? " disabled" : "";
+  const applyDisabled = staged && !inFlight ? "" : " disabled";
+  const rollbackDisabled = applied && !inFlight ? "" : " disabled";
+  return `<section class="operation-form"><div><p class="eyebrow">ADMIN CONTROLS</p><h2>Authorized release actions</h2><p>Check the configured manifest, stage a verified bundle, apply the staged release, or roll back the installed version. Every action is authorized and audited by the daemon.</p></div><div class="update-controls"><button class="secondary-button" type="button" data-action="check-update"${checkDisabled}>Check for updates</button><form data-form="stage-update"><label>Release bundle<input name="bundle" type="file" accept=".tar.gz,.tgz,application/gzip,application/octet-stream" required${stageDisabled}></label><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit"${stageDisabled}>Verify and stage bundle</button></form><div class="update-action-row"><button class="primary-button" type="button" data-action="apply-update"${applyDisabled}>Apply staged release</button><button class="secondary-button" type="button" data-action="rollback-update"${rollbackDisabled}>Roll back installed release</button></div><p class="form-error" data-update-error aria-live="polite"></p></div></section>`;
+}
+
+function updateStateBanner(status: UpdateStatus): string {
+  const state = status.state;
+  let title = "";
+  let detail = "";
+  let kind = "pending";
+  switch (state) {
+    case "checking":
+      title = "Checking for updates";
+      detail = "The daemon is checking the configured manifest source. This page refreshes automatically.";
+      kind = "pending";
+      break;
+    case "downloading":
+      title = "Downloading and verifying the bundle";
+      detail = "The daemon is verifying the signed manifest and every artifact checksum before staging.";
+      kind = "pending";
+      break;
+    case "staged":
+      title = "Update staged and ready to apply";
+      detail = "A verified bundle is staged. Apply it when you are ready; the daemon will authorize a privileged helper.";
+      kind = "ready";
+      break;
+    case "applying":
+      title = "Applying the update";
+      detail = "The privileged helper is applying the update. The daemon will restart; this page refreshes automatically.";
+      kind = "pending";
+      break;
+    case "applied":
+      title = "Update applied";
+      detail = "The new version is running and ready.";
+      kind = "ready";
+      break;
+    case "failed":
+      title = "Update failed";
+      detail = `The apply failed${status.last_error_code ? ` (${status.last_error_code})` : ""}. The previous version (${status.current_version || "unknown"}) was restored. See the durable history below for the rollback result.`;
+      kind = "fail";
+      break;
+    case "rolled_back":
+      title = "Update rolled back";
+      detail = "The previous version was restored. See the durable history below for the rollback result.";
+      kind = "revoked";
+      break;
+    default:
+      return "";
+  }
+  return `<section class="update-banner update-banner-${kind}" role="status" aria-live="polite"><div><p class="eyebrow">UPDATE ${escapeHTML(state.toUpperCase())}</p><h2>${escapeHTML(title)}</h2><p>${escapeHTML(detail)}</p></div></section>`;
 }
 
 function updateStateView(): string {
@@ -875,7 +991,10 @@ function updateStateView(): string {
   const availabilityView = availability
     ? `<section class="content-section" aria-labelledby="update-availability-title"><div class="section-heading"><div><p class="eyebrow">LAST CHECK RESULT</p><h2 id="update-availability-title">${escapeHTML(availability.status)}</h2></div><span class="status-label ${updateStateClass(availability.status)}">${escapeHTML(availability.reason)}</span></div><dl class="service-facts"><div><dt>Current version</dt><dd>${escapeHTML(availability.current_version)}</dd></div><div><dt>Available version</dt><dd>${escapeHTML(availability.manifest_version || "None")}</dd></div><div><dt>Channel</dt><dd>${escapeHTML(availability.channel)}</dd></div><div><dt>Pinned version</dt><dd>${escapeHTML(availability.pinned_version || "Not pinned")}</dd></div><div><dt>Checked</dt><dd>${escapeHTML(formatTimestamp(availability.checked_at))}</dd></div></dl><p class="posture-detail">${escapeHTML(availability.detail || "No additional detail was returned.")}</p></section>`
     : "";
-  return `<section class="focus-panel" aria-labelledby="update-summary-title"><div class="focus-copy"><p class="eyebrow">CURRENT UPDATE STATE</p><h2 id="update-summary-title">${escapeHTML(status.state)}</h2><p>${status.enabled ? "The opt-in update feature is enabled." : "The opt-in update feature is disabled. Enable it in the daemon configuration before checking for releases."}</p></div><dl class="service-facts"><div><dt>Current version</dt><dd>${escapeHTML(status.current_version || "Unknown")}</dd></div><div><dt>Staged version</dt><dd>${escapeHTML(status.staged_version || "None")}</dd></div><div><dt>Channel</dt><dd>${escapeHTML(status.channel || "Unknown")}</dd></div><div><dt>Last check</dt><dd>${status.last_check_at ? escapeHTML(formatTimestamp(status.last_check_at)) : "Never"}</dd></div><div><dt>Last error</dt><dd>${escapeHTML(status.last_error || "No error recorded")}</dd></div><div><dt>Updated</dt><dd>${escapeHTML(formatTimestamp(status.updated_at))}</dd></div></dl></section>${availabilityView}${updateHistoryView(status)}`;
+  const errorRow = status.last_error_code
+    ? `<div><dt>Last error</dt><dd><code class="error-code">${escapeHTML(status.last_error_code)}</code>${status.last_error ? `<span class="error-detail">${escapeHTML(status.last_error)}</span>` : ""}</dd></div>`
+    : `<div><dt>Last error</dt><dd>No error recorded</dd></div>`;
+  return `${updateStateBanner(status)}<section class="focus-panel" aria-labelledby="update-summary-title"><div class="focus-copy"><p class="eyebrow">CURRENT UPDATE STATE</p><h2 id="update-summary-title">${escapeHTML(status.state)}</h2><p>${status.enabled ? "The opt-in update feature is enabled." : "The opt-in update feature is disabled. Enable it in the daemon configuration before checking for releases."}</p></div><dl class="service-facts"><div><dt>Current version</dt><dd>${escapeHTML(status.current_version || "Unknown")}</dd></div><div><dt>Staged version</dt><dd>${escapeHTML(status.staged_version || "None")}</dd></div><div><dt>Channel</dt><dd>${escapeHTML(status.channel || "Unknown")}</dd></div><div><dt>Last check</dt><dd>${status.last_check_at ? escapeHTML(formatTimestamp(status.last_check_at)) : "Never"}</dd></div>${errorRow}<div><dt>Updated</dt><dd>${escapeHTML(formatTimestamp(status.updated_at))}</dd></div></dl></section>${availabilityView}${updateHistoryView(status)}`;
 }
 
 function updateHistoryView(status: UpdateStatus): string {

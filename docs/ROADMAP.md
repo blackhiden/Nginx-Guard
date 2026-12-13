@@ -509,7 +509,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-042: Add progress, error, and degraded states
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Make the update workflow observable and safe to operate.
 - **Files affected:** `web/src/main.ts`, `web/src/styles.css`, `internal/app/update.go`.
 - **Implementation details:** Show `checking`, `downloading`, `staged`, `applying`, `applied`, `failed`, and `rolled_back` states with bounded polling. Show the last error code without exposing paths or secrets. Disable apply while an update is in flight.
@@ -518,6 +518,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Frontend state tests.
 - **Verification:** `pnpm --dir web test`.
 - **Risks:** Polling storms; reuse the existing bounded polling.
+- **Completion note:** The WebUI update view renders a state banner for every durable lifecycle state (`checking`, `downloading`, `staged`, `applying`, `applied`, `failed`, `rolled_back`) and keeps the existing focus panel, availability, and history sections. While an update is in flight (`checking`, `downloading`, `applying`) the view starts a dedicated bounded poll of `GET /v1/update` every two seconds for at most 150 attempts (five minutes) and stops when the state settles; the existing 30-second route poll is unchanged. A poll failure during an in-flight state keeps the last known state and shows a "waiting for the daemon" notice instead of replacing the view with a hard error, so a daemon restart during apply never shows a stale success. Apply, check, stage, and rollback controls are disabled while an update is in flight, and a local `submitting` guard prevents double-clicks. `internal/app/update.go` adds a stable, non-sensitive `last_error_code` to `UpdateStatus`, derived from the durable last error by mapping the checker's stable detail strings and the helper's documented failure keywords to codes, and sanitizes `last_error` before it leaves the daemon so no staging or install path reaches the browser. A failed apply shows the restored version and the durable rollback result in the history. Tests cover the in-flight banner and disabled controls, the failed-apply rollback result and error code, the bounded polling start/stop behavior, and the `updateErrorCode` mapping. Verification: `pnpm --dir web test` (19 tests), `pnpm --dir web build`, `go test ./internal/app/...`, `go vet ./...`, `go build ./...`.
 
 ### Phase U5: Hardening, testing, and documentation
 

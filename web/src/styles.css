@@ -865,6 +865,71 @@ a:focus-visible {
   opacity: 0.5;
 }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  margin: 0 0 1.5rem;
+  padding: 1.25rem 1.5rem;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-subtle);
+}
+
+.update-banner h2 {
+  margin: 0.35rem 0 0;
+  font-size: 1.35rem;
+}
+
+.update-banner p:last-child {
+  max-width: 52rem;
+  margin: 0.5rem 0 0;
+  color: var(--on-surface-muted);
+  line-height: 1.55;
+}
+
+.update-banner-pending {
+  border-color: color-mix(in srgb, var(--warning) 38%, var(--outline));
+  background: color-mix(in srgb, var(--warning) 7%, var(--surface-elevated));
+}
+
+.update-banner-ready {
+  border-color: color-mix(in srgb, var(--success) 38%, var(--outline));
+  background: color-mix(in srgb, var(--success) 7%, var(--surface-elevated));
+}
+
+.update-banner-fail {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--outline));
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface-elevated));
+}
+
+.update-banner-revoked {
+  border-color: color-mix(in srgb, var(--info) 38%, var(--outline));
+  background: color-mix(in srgb, var(--info) 7%, var(--surface-elevated));
+}
+
+.error-code {
+  display: inline-block;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8125rem;
+  font-weight: 700;
+}
+
+.error-detail {
+  display: block;
+  margin-top: 0.35rem;
+  color: var(--on-surface-muted);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .operation-list {
   display: grid;
   gap: 0.75rem;

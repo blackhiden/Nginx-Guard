@@ -50,7 +50,9 @@ var ErrUpdateNotApplied = errors.New("no applied update is available to roll bac
 var ErrUpdateConfirmationRequired = errors.New("explicit apply confirmation is required")
 
 // UpdateStatus is the transport-safe update lifecycle view. It never exposes
-// the manifest URL, the staging path, or raw artifact bytes.
+// the manifest URL, the staging path, or raw artifact bytes. LastError is
+// sanitized before it leaves the daemon and LastErrorCode is a stable,
+// non-sensitive code derived from it.
 type UpdateStatus struct {
 	Enabled        bool                `json:"enabled"`
 	State          string              `json:"state"`
@@ -59,6 +61,7 @@ type UpdateStatus struct {
 	Channel        string              `json:"channel"`
 	LastCheckAt    *time.Time          `json:"last_check_at,omitempty"`
 	LastError      string              `json:"last_error,omitempty"`
+	LastErrorCode  string              `json:"last_error_code,omitempty"`
 	UpdatedAt      time.Time           `json:"updated_at"`
 	History        []UpdateHistoryView `json:"history,omitempty"`
 }
@@ -147,7 +150,8 @@ func (service *UpdateService) UpdateStatus(ctx context.Context) (UpdateStatus, e
 		CurrentVersion: state.CurrentVersion,
 		StagedVersion:  state.StagedVersion,
 		Channel:        service.configuration.Channel,
-		LastError:      state.LastError,
+		LastError:      sanitizeUpdateDetail(state.LastError),
+		LastErrorCode:  updateErrorCode(state.LastError),
 		UpdatedAt:      state.UpdatedAt,
 	}
 	if !state.LastCheckAt.IsZero() {
@@ -285,6 +289,81 @@ func sanitizeUpdateDetail(detail string) string {
 		}
 	}
 	return strings.Join(fields, " ")
+}
+
+// updateErrorCode maps a durable last-error detail to a stable, non-sensitive
+// code suitable for display. It never returns a path, a secret, or a raw
+// error string. Unknown details map to a generic code so the UI can still
+// render a stable badge without leaking the underlying message.
+func updateErrorCode(detail string) string {
+	trimmed := strings.TrimSpace(detail)
+	if trimmed == "" {
+		return ""
+	}
+	// Checker details map to their stable reason codes.
+	switch trimmed {
+	case "manifest source is invalid":
+		return update.ReasonSourceInvalid
+	case "manifest request timed out":
+		return update.ReasonRequestTimeout
+	case "manifest response exceeds the size bound":
+		return update.ReasonResponseTooLarge
+	case "manifest redirect was rejected":
+		return update.ReasonRedirectRejected
+	case "manifest request returned a non-success status":
+		return update.ReasonHTTPStatus
+	case "manifest is invalid":
+		return update.ReasonManifestInvalid
+	case "manifest signature is invalid":
+		return update.ReasonSignatureInvalid
+	case "manifest fetch failed":
+		return update.ReasonFetchFailed
+	case "manifest does not offer the pinned version":
+		return update.ReasonPinnedVersion
+	case "manifest version is older than the running version":
+		return update.ReasonDowngrade
+	case "manifest version could not be parsed":
+		return update.ReasonManifestInvalid
+	case "running version could not be parsed":
+		return update.ReasonCurrentVersionInvalid
+	case "running the pinned version":
+		return update.ReasonPinnedVersion
+	case "running the latest version":
+		return update.ReasonUpToDate
+	}
+	// Parameterized checker details are matched by prefix.
+	switch {
+	case strings.HasPrefix(trimmed, "manifest channel "):
+		return update.ReasonChannelMismatch
+	case strings.HasPrefix(trimmed, "manifest arch "):
+		return update.ReasonArchMismatch
+	case strings.HasPrefix(trimmed, "running schema "):
+		return update.ReasonSchemaIncompatible
+	case strings.HasPrefix(trimmed, "pinned version "):
+		return update.ReasonNewerAvailable
+	case strings.HasPrefix(trimmed, "version "):
+		return update.ReasonNewerAvailable
+	}
+	// Helper result details are matched by keyword. The helper never writes
+	// secrets; these keywords cover the documented failure modes.
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.Contains(lower, "readiness") || strings.Contains(lower, "ready"):
+		return "readiness_failed"
+	case strings.Contains(lower, "already current"):
+		return "already_current"
+	case strings.Contains(lower, "backup"):
+		return "backup_failed"
+	case strings.Contains(lower, "signature"):
+		return update.ReasonSignatureInvalid
+	case strings.Contains(lower, "checksum") || strings.Contains(lower, "hash"):
+		return "checksum_mismatch"
+	case strings.Contains(lower, "permission") || strings.Contains(lower, "denied"):
+		return "permission_denied"
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out"):
+		return update.ReasonRequestTimeout
+	}
+	return "update_failed"
 }
 
 // validateUpdateVersion rejects an empty, oversized, or path-like version.

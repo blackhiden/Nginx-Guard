@@ -103,6 +103,7 @@ afterEach(() => {
   document.documentElement.dataset.theme = "";
   window.location.hash = "";
   window.localStorage.clear();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.resetModules();
 });
@@ -532,4 +533,188 @@ describe("authenticated WebUI", () => {
     );
     expect(document.body.textContent).not.toContain("Check for updates");
   });
+  it("disables apply and shows an in-flight banner while an update is applying", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input === "/api/v1/auth/session")
+          return Promise.resolve(
+            response({
+              principal: {
+                user_id: "admin",
+                username: "admin",
+                role: "admin",
+                session_id: "session",
+              },
+            }),
+          );
+        if (input === "/api/v1/update")
+          return Promise.resolve(
+            response({
+              update: {
+                enabled: true,
+                state: "applying",
+                current_version: "v1.0.0",
+                staged_version: "v1.1.0",
+                channel: "stable",
+                updated_at: "2026-12-13T00:00:00Z",
+              },
+            }),
+          );
+        return Promise.resolve(response(dashboardResponses[input]));
+      }),
+    );
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("admin · admin"),
+    );
+    window.location.hash = "#/update";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("Applying the update"),
+    );
+
+    const applyButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='apply-update']",
+    );
+    if (!applyButton) throw new Error("apply update button missing");
+    expect(applyButton.disabled).toBe(true);
+    const checkButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='check-update']",
+    );
+    if (!checkButton) throw new Error("check update button missing");
+    expect(checkButton.disabled).toBe(true);
+    expect(document.body.textContent).not.toContain("Update applied");
+  });
+
+
+  it("shows the last error code and the rollback result after a failed apply", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input === "/api/v1/auth/session")
+          return Promise.resolve(
+            response({
+              principal: {
+                user_id: "admin",
+                username: "admin",
+                role: "admin",
+                session_id: "session",
+              },
+            }),
+          );
+        if (input === "/api/v1/update")
+          return Promise.resolve(
+            response({
+              update: {
+                enabled: true,
+                state: "failed",
+                current_version: "v1.0.0",
+                channel: "stable",
+                last_error: "readiness gate failed",
+                last_error_code: "readiness_failed",
+                updated_at: "2026-12-13T00:00:00Z",
+                history: [
+                  {
+                    id: "history-1",
+                    from_version: "v1.0.0",
+                    to_version: "v1.1.0",
+                    state: "failed",
+                    actor: "update-helper",
+                    occurred_at: "2026-12-13T00:00:00Z",
+                    detail: "readiness gate failed",
+                  },
+                ],
+              },
+            }),
+          );
+        return Promise.resolve(response(dashboardResponses[input]));
+      }),
+    );
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("admin · admin"),
+    );
+    window.location.hash = "#/update";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("Update failed"),
+    );
+
+    expect(document.body.textContent).toContain("readiness_failed");
+    expect(document.body.textContent).toContain("readiness gate failed");
+    expect(document.body.textContent).toContain("was restored");
+    expect(document.body.textContent).not.toContain("Update applied");
+    const applyButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='apply-update']",
+    );
+    if (!applyButton) throw new Error("apply update button missing");
+    expect(applyButton.disabled).toBe(true);
+  });
+
+
+  it("polls the update state while an update is in flight and stops when it settles", async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    let updateState = "applying";
+    let updateFetches = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input === "/api/v1/auth/session")
+          return Promise.resolve(
+            response({
+              principal: {
+                user_id: "admin",
+                username: "admin",
+                role: "admin",
+                session_id: "session",
+              },
+            }),
+          );
+        if (input === "/api/v1/update") {
+          updateFetches += 1;
+          return Promise.resolve(
+            response({
+              update: {
+                enabled: true,
+                state: updateState,
+                current_version: "v1.0.0",
+                staged_version: "v1.1.0",
+                channel: "stable",
+                updated_at: "2026-12-13T00:00:00Z",
+              },
+            }),
+          );
+        }
+        return Promise.resolve(response(dashboardResponses[input]));
+      }),
+    );
+
+    await import("./main");
+    await vi.advanceTimersByTimeAsync(0);
+    window.location.hash = "#/update";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updateFetches).toBeGreaterThanOrEqual(1);
+
+    const before = updateFetches;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(updateFetches).toBeGreaterThan(before);
+
+    updateState = "applied";
+    await vi.advanceTimersByTimeAsync(2000);
+    const settled = updateFetches;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(updateFetches).toBe(settled);
+  });
+
+
 });

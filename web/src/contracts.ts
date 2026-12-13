@@ -290,6 +290,7 @@ export interface UpdateStatus {
   channel: string;
   last_check_at?: string;
   last_error?: string;
+  last_error_code?: string;
   updated_at: string;
   history?: UpdateHistory[];
 }

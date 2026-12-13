@@ -613,3 +613,26 @@ func TestDaemonRecoversFailedUpdateResult(t *testing.T) {
 		t.Fatalf("recovered failed state = %#v", state)
 	}
 }
+
+// TestUpdateErrorCode verifies that durable last-error details map to stable,
+// non-sensitive codes and never leak a path or a raw error string.
+func TestUpdateErrorCode(t *testing.T) {
+	cases := []struct {
+		detail string
+		want   string
+	}{
+		{"", ""},
+		{"manifest request timed out", update.ReasonRequestTimeout},
+		{"manifest signature is invalid", update.ReasonSignatureInvalid},
+		{"manifest channel \"prerelease\" is not accepted by configured channel \"stable\"", update.ReasonChannelMismatch},
+		{"version \"v1.1.0\" is newer than \"v1.0.0\"", update.ReasonNewerAvailable},
+		{"readiness gate failed", "readiness_failed"},
+		{"open /var/lib/nginx-guard/updates/versions/v1.1.0: permission denied", "permission_denied"},
+		{"unexpected failure", "update_failed"},
+	}
+	for _, testCase := range cases {
+		if got := updateErrorCode(testCase.detail); got != testCase.want {
+			t.Errorf("updateErrorCode(%q) = %q, want %q", testCase.detail, got, testCase.want)
+		}
+	}
+}
