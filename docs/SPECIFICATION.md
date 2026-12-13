@@ -586,3 +586,26 @@ update:
 Validation rejects `enabled: true` without an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key, a non-absolute staging directory, a non-positive or oversized bundle bound, a non-positive or oversized manifest response bound, a check interval outside `1m..24h`, and an unsupported channel. The durable `update_state` row and append-only `update_history` table are defined in `docs/SCHEMA.md`.
 
 Staging is atomic and bounded. The daemon streams the bundle archive to a temporary file under `update.staging_dir`, bounded by `update.max_bundle_bytes`, validates the archive layout, extracts it into a temporary versioned directory, verifies every extracted file against the manifest artifacts, writes a `staged.json` marker containing the canonical manifest hash and artifact hashes, and renames the directory into `update.staging_dir/versions/<version>`. A failed download or verification removes all partial state, and concurrent staging is serialized. Staging never applies an update.
+
+### Authorization marker
+
+The daemon writes a bounded JSON authorization marker to `update.staging_dir/authorization.json` after an admin-confirmed apply or rollback request. The marker is the only input the root helper trusts:
+
+```json
+{
+  "schema_version": 1,
+  "operation": "apply",
+  "version": "v1.2.3",
+  "manifest_hash": "64-lowercase-hex",
+  "nonce": "opaque-random-value",
+  "issued_at": "2026-12-13T00:00:00Z",
+  "actor": "admin"
+}
+```
+
+- `schema_version` must be `1`; `operation` is `apply` or `rollback`.
+- `version` is the target semantic version; `manifest_hash` is the canonical manifest hash recorded in `staged.json`.
+- `nonce` is a bounded opaque value; `issued_at` is RFC3339; `actor` is the requesting administrator.
+- The helper rejects unknown fields, a stale marker (older than 15 minutes by default), a future-dated marker (beyond one minute of clock skew), a version or hash that does not match the staged bundle, a manifest signature that does not verify against the pinned public key, an artifact checksum mismatch, and any unexpected staged file.
+- The helper reads the pinned Ed25519 release public key from the fixed root-owned `/etc/nginx-guard/update-public-key`. It never accepts an arbitrary key path, command, or shell fragment.
+- UPD-030 implements the marker schema and the helper verification gate. The daemon marker writer (UPD-032) and the apply/rollback procedures (UPD-031/UPD-034) remain pending; the helper returns a typed not-implemented error after successful verification.

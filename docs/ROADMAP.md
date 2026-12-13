@@ -412,7 +412,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-030: Add the `nginx-guard-update` helper and systemd units
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Provide a root-owned, narrowly scoped executor for the apply and rollback steps.
 - **Files affected:** `cmd/nginx-guard-update/main.go` (new), `internal/update/apply.go` (new), `deploy/update/nginx-guard-update.service` (new), `deploy/update/nginx-guard-update.path` (new), `deploy/systemd/nginx-guard.tmpfiles`, `deploy/deploy_test.go`.
 - **Implementation details:** The helper accepts only a staging directory and an authorization marker path; it re-verifies the marker, manifest signature, and artifact checksums. The `.path` unit watches the daemon-written authorization marker; the `.service` unit is `Type=oneshot`, `User=root`, `ProtectSystem=strict`, with `ReadWritePaths` limited to the install and staging directories. The helper never accepts arbitrary commands or paths.
@@ -421,6 +421,7 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Helper unit tests with a fake filesystem; deployment artifact tests.
 - **Verification:** `go test ./internal/update/... ./deploy/...`; `systemd-analyze verify deploy/update/*.service`.
 - **Risks:** A root helper is a high-value target; keep its input surface minimal and re-verify everything.
+- **Completion note:** `cmd/nginx-guard-update` accepts only `--staging-dir` and `--marker`, reads the pinned release public key from the fixed root-owned `/etc/nginx-guard/update-public-key`, and never invokes a shell. `internal/update.Executor` strictly parses the bounded authorization marker, rejects stale or future-dated markers, binds the marker to the staged `staged.json` marker and canonical manifest hash, verifies the detached manifest signature with the pinned key, re-verifies every artifact checksum with `VerifyBundle`, and validates the staged directory with `ValidateStagedBundleDirectory` (a thin reuse of `ValidateBundleDirectory` that also accepts the stager's `staged.json`). `Execute` dispatches `apply`/`rollback` and returns `ErrApplyNotImplemented`/`ErrRollbackNotImplemented` after successful verification; the procedures themselves remain UPD-031/UPD-034. `deploy/update/nginx-guard-update.service` is `Type=oneshot`, `User=root`, `ProtectSystem=strict`, with `ReadWritePaths` limited to the install and staging directories; `deploy/update/nginx-guard-update.path` watches the marker. `deploy/systemd/nginx-guard.tmpfiles` creates `/var/lib/nginx-guard/updates`. Tests cover valid verification, invalid/stale/future markers, tampered manifests and artifacts, unexpected staged files, hash/version mismatches, oversized markers, dispatch, option validation, helper argument refusal, and deployment artifacts. `systemd-analyze verify` passes against a disposable fake root because the helper binary is not installed on the development host; the plain command reports the same missing-executable warning as the existing daemon/WebUI units.
 
 #### UPD-031: Implement the apply procedure
 
