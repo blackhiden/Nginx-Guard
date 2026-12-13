@@ -133,6 +133,19 @@ func allowedBundleEntry(name string) bool {
 
 // ValidateBundleDirectory validates an extracted bundle directory.
 func ValidateBundleDirectory(directory string, limits BundleLimits) error {
+	return validateBundleDirectory(directory, limits, nil)
+}
+
+// ValidateStagedBundleDirectory validates a staged bundle directory.
+//
+// A staged directory contains the release bundle plus the staged.json marker
+// written by the Stager. It accepts that marker in addition to the release
+// bundle entries and rejects every other unexpected file.
+func ValidateStagedBundleDirectory(directory string, limits BundleLimits) error {
+	return validateBundleDirectory(directory, limits, map[string]struct{}{StagedMarkerName: {}})
+}
+
+func validateBundleDirectory(directory string, limits BundleLimits, extraAllowed map[string]struct{}) error {
 	if limits.MaxBundleBytes <= 0 || limits.MaxFileBytes <= 0 {
 		return errors.New("bundle limits must be positive")
 	}
@@ -168,7 +181,9 @@ func ValidateBundleDirectory(directory string, limits BundleLimits) error {
 			return fmt.Errorf("bundle entry %q exceeds the per-file size bound", name)
 		}
 		if !allowedBundleEntry(name) {
-			return fmt.Errorf("bundle entry %q is not expected", name)
+			if _, ok := extraAllowed[name]; !ok {
+				return fmt.Errorf("bundle entry %q is not expected", name)
+			}
 		}
 		total += info.Size()
 		if total > limits.MaxBundleBytes {

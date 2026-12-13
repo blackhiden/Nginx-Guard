@@ -2,13 +2,13 @@
 
 **Purpose:** Preserve the nginx-guard self-update feature when this repository merges changes from `upstream`.
 **Feature domain:** `update`
-**Status:** Design gate decided (UPD-001). The feature is planned, not implemented. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
+**Status:** Design gate decided (UPD-001). Manifest, verification, checker, staging, and the privileged helper verification gate (UPD-030) are implemented; the apply and rollback procedures (UPD-031/UPD-034) and the daemon apply route (UPD-032) remain pending. This document is the preservation contract for the feature; it is updated whenever the feature domain changes.
 
 ## 1. Why this document exists
 
 This repository is a fork that periodically merges from `upstream`. The self-update feature is a local addition that upstream may not have. A naive merge can drop, duplicate, or partially re-apply the feature. This document defines the feature's domain, its owned files, its shared-file touchpoints, and the rules for resolving conflicts so the feature survives every merge.
 
-The feature is planned, not implemented. The paths below are the intended domain; update this document in the same change that creates or moves a file.
+The feature is partially implemented. The paths below are the feature domain; update this document in the same change that creates or moves a file.
 
 ## 2. Feature domain map
 

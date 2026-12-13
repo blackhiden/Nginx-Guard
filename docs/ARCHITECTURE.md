@@ -501,6 +501,10 @@ Each release installs under `/usr/libexec/nginx-guard/versions/<version>/` and `
 - Checksum-only verification: rejected because a checksum fetched from the same untrusted source does not prove authenticity.
 - Flat install layout with snapshot/restore: rejected in favor of the versioned layout for atomic apply/rollback.
 
+### Implementation status
+
+UPD-030 implements the helper verification gate and the systemd units. `cmd/nginx-guard-update` accepts only `--staging-dir` and `--marker`, reads the pinned release public key from the fixed root-owned `/etc/nginx-guard/update-public-key`, and never invokes a shell. `internal/update.Executor` strictly parses the bounded authorization marker, rejects stale or future-dated markers, binds the marker to the staged `staged.json` marker and canonical manifest hash, verifies the detached manifest signature with the pinned key, re-verifies every artifact checksum, and validates the staged directory. `deploy/update/nginx-guard-update.path` watches the marker; `deploy/update/nginx-guard-update.service` is `Type=oneshot`, `User=root`, `ProtectSystem=strict`, with `ReadWritePaths` limited to the install and staging directories. The apply and rollback procedures (UPD-031/UPD-034) and the daemon apply route and marker writer (UPD-032) remain pending; the helper returns a typed not-implemented error after successful verification.
+
 ### Preserved security invariants
 
 - The daemon remains the only privileged application process.

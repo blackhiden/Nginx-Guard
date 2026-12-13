@@ -33,6 +33,11 @@ The WebUI defaults to `0.0.0.0:8080` and serves plaintext HTTP on all IPv4 inter
 
 Install the binaries under `/usr/libexec/nginx-guard/`, static assets under `/usr/share/nginx-guard/web/`, configuration under `/etc/nginx-guard/`, and durable state under `/var/lib/nginx-guard/`. Install the unit files under the host's systemd unit directory and the tmpfiles file under the host's tmpfiles.d directory.
 
+### Privileged update helper
+
+The self-update feature installs a separate root-owned helper and two systemd units. `nginx-guard-update.path` watches `/var/lib/nginx-guard/updates/authorization.json`; `nginx-guard-update.service` is a `Type=oneshot`, `User=root` unit with `ProtectSystem=strict` and `ReadWritePaths` limited to `/usr/libexec/nginx-guard`, `/usr/share/nginx-guard/web`, and `/var/lib/nginx-guard/updates`. The helper accepts only `--staging-dir` and `--marker`, reads the pinned Ed25519 release public key from `/etc/nginx-guard/update-public-key`, and never invokes a shell. Provision that key file as `root:root` mode `0644` (or stricter) with the base64 public key before enabling the units; the service refuses to run without it. The tmpfiles file creates `/var/lib/nginx-guard/updates` owned by `nginx-guard`. UPD-030 implements the verification gate and units; the apply and rollback procedures and the daemon marker writer remain pending, so the helper returns a typed not-implemented error after successful verification. Do not enable the units until the apply procedure is delivered.
+
+
 Expected permissions:
 
 - Configuration files: owned by `root:nginx-guard`, mode `0640` or stricter. They must not be group- or world-writable.

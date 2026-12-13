@@ -195,3 +195,80 @@ func TestReleasePipelineGeneratesAndVerifiesSignedManifest(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateHelperUnitsAreNarrowAndRootOwned(t *testing.T) {
+	service, err := os.ReadFile("update/nginx-guard-update.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceText := string(service)
+	for _, expected := range []string{
+		"Type=oneshot",
+		"User=root",
+		"Group=root",
+		"ProtectSystem=strict",
+		"ExecStart=/usr/libexec/nginx-guard/nginx-guard-update --staging-dir /var/lib/nginx-guard/updates --marker /var/lib/nginx-guard/updates/authorization.json",
+		"ReadWritePaths=/usr/libexec/nginx-guard /usr/share/nginx-guard/web /var/lib/nginx-guard/updates",
+		"ReadOnlyPaths=/etc/nginx-guard",
+		"NoNewPrivileges=yes",
+		"RestrictAddressFamilies=AF_UNIX",
+		"ConditionPathExists=/var/lib/nginx-guard/updates/authorization.json",
+		"ConditionPathExists=/etc/nginx-guard/update-public-key",
+	} {
+		if !strings.Contains(serviceText, expected) {
+			t.Errorf("update service unit missing %q", expected)
+		}
+	}
+	for _, forbidden := range []string{"ExecStart=/bin/sh", "ExecStart=/bin/bash", "sh -c", "bash -c", "CAP_NET_ADMIN", "AmbientCapabilities="} {
+		if strings.Contains(serviceText, forbidden) {
+			t.Errorf("update service unit contains forbidden %q", forbidden)
+		}
+	}
+
+	path, err := os.ReadFile("update/nginx-guard-update.path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathText := string(path)
+	for _, expected := range []string{
+		"PathExists=/var/lib/nginx-guard/updates/authorization.json",
+		"Unit=nginx-guard-update.service",
+	} {
+		if !strings.Contains(pathText, expected) {
+			t.Errorf("update path unit missing %q", expected)
+		}
+	}
+}
+
+func TestUpdateHelperHasNoShellPath(t *testing.T) {
+	source, err := os.ReadFile("../cmd/nginx-guard-update/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceText := string(source)
+	for _, forbidden := range []string{"os/exec", "exec.Command", "sh -c", "bash -c", "system(", "popen"} {
+		if strings.Contains(sourceText, forbidden) {
+			t.Errorf("update helper contains forbidden shell path %q", forbidden)
+		}
+	}
+	for _, forbidden := range []string{"internal/firewall", "internal/store", "modernc.org/sqlite"} {
+		if strings.Contains(sourceText, forbidden) {
+			t.Errorf("update helper imports forbidden package %q", forbidden)
+		}
+	}
+	for _, expected := range []string{"--staging-dir", "--marker", "update.DefaultPublicKeyPath"} {
+		if !strings.Contains(sourceText, expected) {
+			t.Errorf("update helper missing %q", expected)
+		}
+	}
+}
+
+func TestTmpfilesCreatesUpdateStagingDirectory(t *testing.T) {
+	tmpfiles, err := os.ReadFile("systemd/nginx-guard.tmpfiles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tmpfiles), "/var/lib/nginx-guard/updates 0750 nginx-guard nginx-guard") {
+		t.Fatal("tmpfiles configuration does not create the update staging directory")
+	}
+}

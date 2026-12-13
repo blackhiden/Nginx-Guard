@@ -15,6 +15,7 @@ nginx-guard/
 │   ├── nginx-guard/                 # Unix-socket CLI client
 │   ├── nginx-guardd/                # Daemon with durable observe/manual/enforce modes
 │   ├── nginx-guard-release/         # Release manifest signing/verification build tool
+│   ├── nginx-guard-update/          # Root-owned apply/rollback verification helper
 │   └── nginx-guard-web/             # Static-asset server; defaults to 0.0.0.0:8080
 ├── configs/config.example.yaml       # Safe observe-only example
 ├── internal/
@@ -38,7 +39,7 @@ nginx-guard/
 │   │   └── sqlite/                   # Driver, migrations, and SQLite adapters
 │   ├── auth/                         # Argon2id accounts, roles, sessions, CSRF validation
 │   ├── mitigation/                   # Manual and bounded automatic block validation/transitions/recovery
-│   ├── update/                       # Signed release manifest, verification, and update checker
+│   ├── update/                       # Signed manifest, verification, checker, staging, and apply gate
 │   └── web/                          # Authenticated HTTP-to-daemon bridge and assets; configurable IP listener
 ├── web/                              # Vite TypeScript authenticated WebUI and typed HTTP API client
 ├── README.md
@@ -55,7 +56,7 @@ M4 adds domain repositories, `internal/auth`, and `internal/mitigation`. M5 adds
 
 M7 adds `internal/threatintel`, a daemon-owned in-memory local JSONL feed adapter. It validates canonical addresses, source provenance, and expiry under configured cardinality/record bounds, atomically replaces snapshots, and returns at most eight matches per decision. It has no storage, network, firewall, policy-score, or authorization dependency.
 
-M8 adds `internal/update`, the self-update domain. It parses and verifies the signed release manifest, validates the bundle layout, checks a configured HTTPS or local manifest source for a newer compatible release (UPD-020), and stages a verified bundle atomically (UPD-021). The checker injects an `*http.Client`, a clock, and the manifest source; it enforces HTTPS, a bounded response size, host-restricted redirects, and a request timeout, and returns a typed `Availability` result without mutating state or auto-applying. The `Stager` streams the bundle to a bounded temporary file, validates and extracts the archive, verifies every extracted file against the manifest artifacts, writes a `staged.json` marker, and atomically renames the directory into `staging_dir/versions/<version>`; it serializes concurrent staging and never applies an update. The package may import `internal/build` and `internal/config`; it must not import `internal/firewall`, `internal/policy`, `internal/detect`, `internal/cli`, or `internal/web`.
+M8 adds `internal/update`, the self-update domain. It parses and verifies the signed release manifest, validates the bundle layout, checks a configured HTTPS or local manifest source for a newer compatible release (UPD-020), and stages a verified bundle atomically (UPD-021). The checker injects an `*http.Client`, a clock, and the manifest source; it enforces HTTPS, a bounded response size, host-restricted redirects, and a request timeout, and returns a typed `Availability` result without mutating state or auto-applying. The `Stager` streams the bundle to a bounded temporary file, validates and extracts the archive, verifies every extracted file against the manifest artifacts, writes a `staged.json` marker, and atomically renames the directory into `staging_dir/versions/<version>`; it serializes concurrent staging and never applies an update. The package may import `internal/build` and `internal/config`; it must not import `internal/firewall`, `internal/policy`, `internal/detect`, `internal/cli`, or `internal/web`. UPD-030 adds `cmd/nginx-guard-update`, a root-owned helper that accepts only a staging directory and an authorization marker path. `internal/update.Executor` strictly parses the bounded marker, rejects stale or future-dated markers, binds the marker to the staged `staged.json` marker and canonical manifest hash, verifies the detached manifest signature with the pinned public key, re-verifies every artifact checksum, and validates the staged directory. The helper reads the pinned key from the fixed root-owned `/etc/nginx-guard/update-public-key`, never invokes a shell, and returns a typed not-implemented error after successful verification until UPD-031/UPD-034 implement the apply and rollback procedures. `deploy/update/` holds the `.path`/`.service` units.
 
 ### Planned layout
 
@@ -174,6 +175,7 @@ nginx-guard/
 │   ├── prometheus/                    # Local scrape example
 │   ├── release/                       # Reproducible build and artifact checks
 │   ├── systemd/                       # Daemon/WebUI identity and sandbox units
+│   ├── update/                        # Root-owned update helper .path/.service units
 │   └── debian/                        # Debian release-bundle systemd installer
 ├── docs/
 │   ├── PRD.md
