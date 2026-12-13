@@ -584,3 +584,5 @@ update:
 ```
 
 Validation rejects `enabled: true` without an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key, a non-absolute staging directory, a non-positive or oversized bundle bound, a non-positive or oversized manifest response bound, a check interval outside `1m..24h`, and an unsupported channel. The durable `update_state` row and append-only `update_history` table are defined in `docs/SCHEMA.md`.
+
+Staging is atomic and bounded. The daemon streams the bundle archive to a temporary file under `update.staging_dir`, bounded by `update.max_bundle_bytes`, validates the archive layout, extracts it into a temporary versioned directory, verifies every extracted file against the manifest artifacts, writes a `staged.json` marker containing the canonical manifest hash and artifact hashes, and renames the directory into `update.staging_dir/versions/<version>`. A failed download or verification removes all partial state, and concurrent staging is serialized. Staging never applies an update.

@@ -1,6 +1,6 @@
 # nginx-guard Roadmap
 
-**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline) is implemented.
+**Status:** M7 implementation in progress; the first informational threat-intelligence slice is delivered and verified; broader M5 WebUI coverage, M6 operational evidence, and remaining M7 extensions remain. M8 self-update planning is added below; Phase U1 (manifest, signing, verification, and the signed release pipeline) and the U2 update checker and bounded atomic staging are implemented.
 **Planning style:** Milestones with exit criteria; dates intentionally omitted until scope and environment are validated
 
 ## 1. Product direction
@@ -360,7 +360,7 @@ Remaining candidate tasks, subject to validated demand:
 
 #### UPD-021: Implement bounded download and staging
 
-- **Status:** Pending
+- **Status:** Complete
 - **Objective:** Download, verify, and stage a complete bundle atomically.
 - **Files affected:** `internal/update/stage.go` (new), `internal/update/stage_test.go` (new).
 - **Implementation details:** Stream the artifact to a temporary file under `update.staging_dir`, verify SHA-256 and size, extract into a versioned staging directory with the allowlisted layout, write a `staged.json` marker with the manifest hash and artifact hashes, and atomically rename the staging directory into place. Enforce disk-space and bundle-size bounds. Clean up partial staging on failure.
@@ -369,6 +369,8 @@ Remaining candidate tasks, subject to validated demand:
 - **Tests:** Success, checksum mismatch, disk-full simulation, concurrent-stage test.
 - **Verification:** `go test ./internal/update/...`.
 - **Risks:** Disk exhaustion; check free space and bound the bundle.
+- **Completion note:** `internal/update.Stager` streams the bundle archive to a bounded temporary file, validates the archive layout, extracts into a temporary versioned directory, verifies every extracted file against the manifest artifacts (`VerifyBundle`), validates the directory (`ValidateBundleDirectory`), writes a `staged.json` marker with the canonical manifest hash and artifact hashes, and atomically renames the directory into `staging_dir/versions/<version>`. It enforces `update.max_bundle_bytes` and a free-disk-space check, removes all partial state on failure, and serializes concurrent staging with a mutex. Tests cover success, checksum mismatch, disk-full simulation, oversized bundle, invalid manifest, and concurrent staging.
+
 
 #### UPD-022: Add the `update:` configuration section and validation
 
