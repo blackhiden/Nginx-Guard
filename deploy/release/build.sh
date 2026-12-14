@@ -30,7 +30,7 @@ printf '%s\n' "version=${version}" "commit=${commit}" "build_date=${date}" > dis
 # release environment (CI secret); a local build without a key produces an
 # unsigned manifest that verify.sh checks for checksums only.
 if [ -n "${NGINX_GUARD_SIGNING_KEY_FILE:-}" ]; then
-    go run ./cmd/nginx-guard-release sign \
+    go run ./tools/make-manifest \
         --dir dist \
         --version "$version" \
         --commit "$commit" \
@@ -42,7 +42,7 @@ if [ -n "${NGINX_GUARD_SIGNING_KEY_FILE:-}" ]; then
         --key-file "$NGINX_GUARD_SIGNING_KEY_FILE"
 else
     echo "warning: NGINX_GUARD_SIGNING_KEY_FILE is not set; writing an unsigned release manifest" >&2
-    go run ./cmd/nginx-guard-release sign \
+    go run ./tools/make-manifest \
         --dir dist \
         --version "$version" \
         --commit "$commit" \
