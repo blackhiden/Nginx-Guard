@@ -85,6 +85,12 @@ jobs:
           ./deploy/release/verify.sh dist
           test "$(dist/bin/nginx-guard version)" = "$GITHUB_REF_NAME"
 
+      - name: Verify signed release manifest
+        run: |
+          test -f dist/release.json
+          test -f dist/release.json.sig
+          go run ./cmd/nginx-guard-release verify --dir dist --require-signature
+
       - name: Verify release bundle rejects tampering
         run: |
           cp -R dist dist-tamper
@@ -165,3 +171,48 @@ jobs:
             --title "nginx-guard ${RELEASE_TAG}" \
             --generate-notes \
             "${prerelease_flag[@]}"
+
+      - name: Commit release manifest to main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch origin main
+          git checkout main
+          cp release-assets/release.json release.json
+          cp release-assets/release.json.sig release.json.sig
+          git add release.json release.json.sig
+          if git diff --cached --quiet; then
+            echo "release manifest is unchanged"
+            exit 0
+          fi
+          git commit -m "chore(release): update release manifest for ${RELEASE_TAG}"
+          git push origin main
+
+      - name: Publish release manifest to gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages
+            git checkout gh-pages
+          else
+            git checkout --orphan gh-pages
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp release-assets/release.json release.json
+          cp release-assets/release.json.sig release.json.sig
+          git add release.json release.json.sig
+          if git diff --cached --quiet; then
+            echo "gh-pages release manifest is unchanged"
+            exit 0
+          fi
+          git commit -m "chore(release): publish release manifest for ${RELEASE_TAG}"
+          git push origin gh-pages
