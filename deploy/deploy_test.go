@@ -154,7 +154,7 @@ func TestReleasePipelineGeneratesAndVerifiesSignedManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, expected := range []string{
-		"go run ./cmd/nginx-guard-release sign",
+		"go run ./tools/make-manifest",
 		"--key-file \"$NGINX_GUARD_SIGNING_KEY_FILE\"",
 		"--min-schema \"$min_schema\"",
 		"--max-schema \"$max_schema\"",
@@ -189,6 +189,8 @@ func TestReleasePipelineGeneratesAndVerifiesSignedManifest(t *testing.T) {
 		"release.json.sig",
 		"Verify release bundle rejects tampering",
 		"Verify release bundle rejects a bad signature",
+		"Commit release manifest to main",
+		"Publish release manifest to gh-pages",
 	} {
 		if !strings.Contains(string(workflow), expected) {
 			t.Errorf("release workflow missing %q", expected)
