@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "version": "v0.1.1",
-  "commit": "unknown",
-  "build_date": "unknown",
+  "version": "v0.1.3",
+  "commit": "39af823c5c32175838a5c3dd21bc16c238703278",
+  "build_date": "2026-12-14T09:41:18Z",
   "channel": "stable",
   "min_schema_version": 1,
   "max_schema_version": 5,
@@ -10,28 +10,28 @@
   "artifacts": [
     {
       "name": "BUILD-METADATA",
-      "sha256": "4e3e5b03563e55174c268eccae51157397204d5ffde8749cc874211d5b5bd148",
-      "size": 54
+      "sha256": "fd67d3ec4766165bc8247f9fa2643012ffbafa4def575809dc152f19ddff8e92",
+      "size": 95
     },
     {
       "name": "bin/nginx-guard",
-      "sha256": "95e9f47ed6fb72c0540be55709c8d21a46ae8b593e28cdcd1933ce8c75ea7fd8",
-      "size": 11161865
+      "sha256": "fa837460b34b14fcb0fcaffc018e4218711b888f57fde96c5a4a02592674a869",
+      "size": 11149577
     },
     {
       "name": "bin/nginx-guard-web",
-      "sha256": "2a702f592306a3105c2c547178e0b7386ad8eafad6f44989331b6407a8f31d9b",
-      "size": 11092233
+      "sha256": "b6ffb085a32db5d84d78bafb93bfd2a98e0f0d58cf6776ee0e10a1fad84bea04",
+      "size": 11084041
     },
     {
       "name": "bin/nginx-guardd",
-      "sha256": "1f26d5817f2c77deb22b3cfd20d701402cedef9cc69522404452d5856b93f244",
-      "size": 13234441
+      "sha256": "741f8a2d6408eb2a3ede2a8111c3dfc314e56e9ca66f674ae577e63d6ed2d1b7",
+      "size": 13213961
     },
     {
       "name": "configs/config.example.yaml",
-      "sha256": "88684b0abb3b3fb8f8bcfd8e92cd1a8b178f8dfa5cfc227d7a98a348c300ea6a",
-      "size": 2259
+      "sha256": "41af0671bd540f93c0badfb565b8aa6bab64242679e269ad32f67f896886218e",
+      "size": 2304
     },
     {
       "name": "configs/policies.d/web-abuse-default.example.yaml",
@@ -84,5 +84,5 @@
       "size": 445
     }
   ],
-  "signature": "RDNvB8fv0RrnZNwcTguPELTMT8ENnCChFUsrvvEtJC2g8Mcn2Vm9tR5MVD2/dxF1U5cUp2I0o2U3apfs2AL1Bw=="
+  "signature": "wmFN+v86jn/UW8CyLBH7w1X6BwAjUnIfDx1x6Q8tdcz9cBiBSPKpmGftlQF4Shuaz3b/Ckr/cS+YVuf+wVFnCw=="
 }
