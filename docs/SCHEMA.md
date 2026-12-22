@@ -367,6 +367,29 @@ CREATE INDEX idx_update_history_time
 
 On daemon start, the daemon records the privileged helper's `result.json` outcome as one `update_history` row and one `update.result` audit record, and updates `update_state` with the current version and last result. The recording is atomic and idempotent: the history ID is a stable hash of the result content, so a restart cannot duplicate rows. The result file never contains the manifest URL, staging path, or artifact bytes.
 
+### Runtime settings migration additions
+
+Migration `0006_runtime_settings` is forward-only. It creates the single-row `runtime_settings` table that stores operator-managed overrides applied on top of the YAML configuration:
+
+```sql
+CREATE TABLE runtime_settings (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    nftables_enabled    INTEGER CHECK (nftables_enabled IS NULL OR nftables_enabled IN (0, 1)),
+    queue_capacity      INTEGER CHECK (queue_capacity IS NULL OR queue_capacity > 0),
+    max_record_bytes    INTEGER CHECK (max_record_bytes IS NULL OR max_record_bytes > 0),
+    poll_interval_ms    INTEGER CHECK (poll_interval_ms IS NULL OR poll_interval_ms > 0),
+    recent_events       INTEGER CHECK (recent_events IS NULL OR recent_events > 0),
+    sources_json        TEXT CHECK (sources_json IS NULL OR json_valid(sources_json)),
+    updated_at_ms       INTEGER NOT NULL,
+    updated_by          TEXT NOT NULL DEFAULT ''
+);
+
+INSERT INTO runtime_settings(id, updated_at_ms, updated_by)
+VALUES (1, 0, '');
+```
+
+A `NULL` column keeps the YAML value effective; a non-`NULL` value is an explicit operator override. `sources_json` holds the complete source list as a bounded JSON array when the operator saved sources from the WebUI. The daemon applies the overrides to the loaded YAML configuration, re-validates the merged configuration with the same rules as `config validate`, and uses the result at startup. The running daemon keeps its startup configuration until it is restarted; `GET /v1/settings` reports `restart_required` while the persisted overrides differ from the applied ones. Every change is recorded as a `settings.update` audit record with bounded before/after JSON. The table never stores credentials, session tokens, or raw log lines.
+
 ### DDL notes
 
 - The partial unique index prevents two simultaneously pending / active entries for the same family and CIDR. If a block is re-applied after expiration, create a new history row.

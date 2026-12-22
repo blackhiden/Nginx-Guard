@@ -21,6 +21,9 @@ import type {
   UpdateDownloadResponse,
   UpdateRollbackResponse,
   UpdateStatusResponse,
+  RuntimeSettingsResponse,
+  RuntimeSettingsUpdateRequest,
+  SystemRestartResponse,
 } from "./contracts";
 
 export class APIError extends Error {
@@ -218,6 +221,14 @@ export const api = {
     }),
   rollbackUpdate: () =>
     request<UpdateRollbackResponse>("POST", "/api/v1/update/rollback", {
+      confirm: true,
+    }),
+  settings: (signal?: AbortSignal) =>
+    get<RuntimeSettingsResponse>("/api/v1/settings", signal),
+  updateSettings: (requestBody: RuntimeSettingsUpdateRequest) =>
+    request<RuntimeSettingsResponse>("POST", "/api/v1/settings", requestBody),
+  restartService: () =>
+    request<SystemRestartResponse>("POST", "/api/v1/system/restart", {
       confirm: true,
     }),
 };

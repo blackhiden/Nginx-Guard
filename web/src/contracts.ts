@@ -346,3 +346,42 @@ export interface UpdateRollbackResult {
 export interface UpdateRollbackResponse {
   rollback: UpdateRollbackResult;
 }
+
+export interface IngestionSettings {
+  queue_capacity: number;
+  max_record_bytes: number;
+  poll_interval_ms: number;
+  recent_events: number;
+}
+
+export interface SourceSettings {
+  id: string;
+  path: string;
+  enabled: boolean;
+  topology: "direct" | "proxied" | "observe_only";
+  default_vhost?: string;
+}
+
+export interface RuntimeSettings {
+  nftables_enabled: boolean;
+  nftables_source: "yaml" | "webui";
+  ingestion: IngestionSettings;
+  sources: SourceSettings[];
+  updated_at?: string;
+  updated_by?: string;
+  restart_required: boolean;
+}
+
+export interface RuntimeSettingsResponse {
+  settings: RuntimeSettings;
+}
+
+export interface RuntimeSettingsUpdateRequest {
+  nftables_enabled: boolean;
+  ingestion: IngestionSettings;
+  sources: SourceSettings[];
+}
+
+export interface SystemRestartResponse {
+  restarting: boolean;
+}

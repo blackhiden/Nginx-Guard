@@ -75,10 +75,12 @@ nginx-guard/
 ├── internal/
 │   ├── app/
 │   │   ├── daemon.go               # Lifecycle and dependency wiring
-│   │   └── health.go               # Readiness / liveness status
+│   │   ├── health.go               # Readiness / liveness status
+│   │   └── settings.go             # Durable runtime settings and restart requests
 │   ├── config/
 │   │   ├── config.go               # Typed config model
 │   │   ├── load.go                 # YAML loading
+│   │   ├── overrides.go            # Operator-managed runtime overrides
 │   │   ├── validate.go             # Semantic validation
 │   │   └── reload.go               # Safe config reload (planned)
 │   ├── source/
@@ -384,7 +386,7 @@ Use repository methods with context and transactions. Keep write operations seri
 
 ### `control` and `cli`
 
-The control API is the only privileged control surface. It validates `SO_PEERCRED` against distinct direct-control and WebUI UID allowlists, validates browser sessions/CSRF/roles for WebUI forwarding, and authorizes each operation. The CLI is a thin Unix-socket presentation layer. The M8 update routes (`GET /v1/update`, `POST /v1/update/check`, `POST /v1/update/download`, `POST /v1/update/apply`, `POST /v1/update/rollback`) delegate to `internal/app.UpdateService`, which reuses the `internal/update` `Checker`, `Stager`, `Manifest`, and `UpdateRepository` primitives; status is readable by any authenticated role and check/download/apply/rollback require `admin` through `PermissionManageUpdates`. Apply and rollback additionally require an explicit `confirm: true` body, re-verify the staged bundle, write the bounded authorization marker, and record `update.apply`/`update.rollback` audit and history without executing the procedure.
+The control API is the only privileged control surface. It validates `SO_PEERCRED` against distinct direct-control and WebUI UID allowlists, validates browser sessions/CSRF/roles for WebUI forwarding, and authorizes each operation. The CLI is a thin Unix-socket presentation layer. The M8 update routes (`GET /v1/update`, `POST /v1/update/check`, `POST /v1/update/download`, `POST /v1/update/apply`, `POST /v1/update/rollback`) delegate to `internal/app.UpdateService`, which reuses the `internal/update` `Checker`, `Stager`, `Manifest`, and `UpdateRepository` primitives; status is readable by any authenticated role and check/download/apply/rollback require `admin` through `PermissionManageUpdates`. Apply and rollback additionally require an explicit `confirm: true` body, re-verify the staged bundle, write the bounded authorization marker, and record `update.apply`/`update.rollback` audit and history without executing the procedure. `GET /v1/settings` and `POST /v1/settings` delegate to `internal/app` runtime settings methods backed by the `runtime_settings` repository; the read is available to any authenticated role and the write requires `admin` through `PermissionManageSettings`. `POST /v1/system/restart` requires `admin` through `PermissionRestartService`, CSRF for browser peers, and `confirm: true`; it records a `system.restart` audit entry and asks the daemon to exit cleanly so the service manager restarts it.
 
 ## 7. Configuration and data flow
 

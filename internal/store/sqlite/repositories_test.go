@@ -308,6 +308,68 @@ func countAuditOperation(t *testing.T, database interface {
 	return count
 }
 
+func TestRuntimeSettingsStorePersistsOverridesAndAudit(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	database, err := Open(context, filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repositories := NewRepositories(database)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	fresh, err := repositories.Settings.Get(context)
+	if err != nil {
+		t.Fatalf("Get() on fresh database returned an error: %v", err)
+	}
+	if fresh.NFTablesEnabled != nil || fresh.QueueCapacity != nil || fresh.Sources != nil {
+		t.Fatalf("fresh runtime settings = %#v, want empty overrides", fresh)
+	}
+
+	enabled := true
+	queueCapacity := 256
+	maxRecordBytes := 4096
+	pollInterval := 50 * time.Millisecond
+	recentEvents := 25
+	settings := store.RuntimeSettings{
+		NFTablesEnabled: &enabled,
+		QueueCapacity:   &queueCapacity,
+		MaxRecordBytes:  &maxRecordBytes,
+		PollInterval:    &pollInterval,
+		RecentEvents:    &recentEvents,
+		Sources: []store.SourceOverride{{
+			ID: "nginx-fixed", Path: "/var/log/nginx/fixed.json", Topology: "observe_only", Enabled: true, DefaultVHost: "fixed.invalid",
+		}},
+		UpdatedAt: now,
+		UpdatedBy: "user:admin",
+	}
+	if err := repositories.Settings.Set(context, settings, audit("audit-settings", now, "settings.update", "effective")); err != nil {
+		t.Fatalf("Set() returned an error: %v", err)
+	}
+	stored, err := repositories.Settings.Get(context)
+	if err != nil {
+		t.Fatalf("Get() returned an error: %v", err)
+	}
+	if stored.NFTablesEnabled == nil || !*stored.NFTablesEnabled || stored.QueueCapacity == nil || *stored.QueueCapacity != 256 {
+		t.Fatalf("stored runtime settings = %#v, want applied overrides", stored)
+	}
+	if stored.PollInterval == nil || *stored.PollInterval != 50*time.Millisecond || stored.RecentEvents == nil || *stored.RecentEvents != 25 {
+		t.Fatalf("stored ingestion overrides = %#v, want poll interval and recent events", stored)
+	}
+	if len(stored.Sources) != 1 || stored.Sources[0].ID != "nginx-fixed" || stored.Sources[0].Path != "/var/log/nginx/fixed.json" {
+		t.Fatalf("stored source overrides = %#v, want nginx-fixed", stored.Sources)
+	}
+	if stored.UpdatedBy != "user:admin" || !stored.UpdatedAt.Equal(now) {
+		t.Fatalf("stored metadata = %#v, want actor and timestamp", stored)
+	}
+	records, err := repositories.Audit.List(context, store.AuditFilter{Operation: "settings.update", Limit: 10})
+	if err != nil || len(records) != 1 {
+		t.Fatalf("audit records = %#v, %v, want one settings.update record", records, err)
+	}
+}
+
 func audit(id string, at time.Time, operation, targetID string) store.AuditRecord {
 	return store.AuditRecord{ID: id, OccurredAt: at, Actor: "local:1000", Operation: operation, TargetType: "test", TargetID: targetID}
 }

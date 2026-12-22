@@ -29,6 +29,8 @@ const (
 	usersPath     = "/v1/users"
 	authPath      = "/v1/auth"
 	updatePath    = "/v1/update"
+	settingsPath  = "/v1/settings"
+	systemPath    = "/v1/system"
 )
 
 const (
@@ -254,6 +256,45 @@ type UpdateRollbackRequest struct {
 // UpdateRollbackResponse returns the bounded result of an authorized rollback request.
 type UpdateRollbackResponse struct {
 	Rollback app.UpdateRollbackResult `json:"rollback"`
+}
+
+// RuntimeSettingsResponse returns the effective operator-managed configuration.
+type RuntimeSettingsResponse struct {
+	Settings app.RuntimeSettingsView `json:"settings"`
+}
+
+// IngestionSettingsRequest carries bounded ingestion configuration values.
+type IngestionSettingsRequest struct {
+	QueueCapacity  int   `json:"queue_capacity"`
+	MaxRecordBytes int   `json:"max_record_bytes"`
+	PollIntervalMS int64 `json:"poll_interval_ms"`
+	RecentEvents   int   `json:"recent_events"`
+}
+
+// SourceSettingsRequest carries one operator-managed source entry.
+type SourceSettingsRequest struct {
+	ID           string `json:"id"`
+	Path         string `json:"path"`
+	Enabled      bool   `json:"enabled"`
+	Topology     string `json:"topology"`
+	DefaultVHost string `json:"default_vhost"`
+}
+
+// RuntimeSettingsUpdateRequest replaces the operator-managed runtime settings.
+type RuntimeSettingsUpdateRequest struct {
+	NFTablesEnabled bool                     `json:"nftables_enabled"`
+	Ingestion       IngestionSettingsRequest `json:"ingestion"`
+	Sources         []SourceSettingsRequest  `json:"sources"`
+}
+
+// SystemRestartRequest requests an explicit administrator-confirmed daemon restart.
+type SystemRestartRequest struct {
+	Confirm bool `json:"confirm"`
+}
+
+// SystemRestartResponse confirms that a restart request was accepted.
+type SystemRestartResponse struct {
+	Restarting bool `json:"restarting"`
 }
 
 func principalResponse(principal auth.Principal) PrincipalResponse {

@@ -316,6 +316,24 @@ func (client *Client) RollbackUpdate(ctx context.Context, request UpdateRollback
 	return response, client.request(ctx, http.MethodPost, updatePath+"/rollback", request, &response)
 }
 
+// RuntimeSettings retrieves the effective operator-managed configuration.
+func (client *Client) RuntimeSettings(ctx context.Context) (RuntimeSettingsResponse, error) {
+	var response RuntimeSettingsResponse
+	return response, client.get(ctx, settingsPath, &response)
+}
+
+// UpdateRuntimeSettings replaces the operator-managed runtime settings.
+func (client *Client) UpdateRuntimeSettings(ctx context.Context, request RuntimeSettingsUpdateRequest) (RuntimeSettingsResponse, error) {
+	var response RuntimeSettingsResponse
+	return response, client.request(ctx, http.MethodPost, settingsPath, request, &response)
+}
+
+// RequestRestart asks the daemon to exit so the service manager restarts it.
+func (client *Client) RequestRestart(ctx context.Context, request SystemRestartRequest) (SystemRestartResponse, error) {
+	var response SystemRestartResponse
+	return response, client.request(ctx, http.MethodPost, systemPath+"/restart", request, &response)
+}
+
 // Forward calls a fixed, versioned daemon API contract on behalf of the unprivileged WebUI process.
 func (client *Client) Forward(ctx context.Context, forward ForwardRequest) (ForwardResponse, error) {
 	parsedPath, err := url.Parse(forward.Path)
@@ -411,6 +429,7 @@ func allowedForwardPath(path string) bool {
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
 		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback",
+		settingsPath, systemPath + "/restart",
 		authPath + "/login", authPath + "/session", authPath + "/logout":
 		return true
 	default:

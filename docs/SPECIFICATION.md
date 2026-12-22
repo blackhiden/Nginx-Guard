@@ -230,6 +230,16 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 - The WebUI process never gains root or `CAP_NET_ADMIN`; the daemon never accepts arbitrary shell commands or filesystem paths.
 - Migrations are forward-only; rollback restores binaries only, never the schema.
 
+### FR-016: Runtime settings and service restart
+
+- The daemon may store operator-managed overrides for `nftables.enabled`, the bounded `ingestion` values, and the configured sources in durable daemon-owned state. The YAML configuration remains the base configuration; a `NULL` override keeps the YAML value effective.
+- Overrides are validated against the YAML configuration with the same rules as `config validate` before they are persisted. Invalid overrides are rejected and never stored.
+- Overrides take effect on the next daemon start. The running daemon never mutates its startup configuration, and the settings view reports `restart_required` while persisted overrides differ from the applied ones.
+- `GET /v1/settings` returns the desired configuration (the YAML base with the persisted overrides applied) and whether a restart is required to apply it; it is readable by any authenticated role. `POST /v1/settings` requires the `admin` role, CSRF for browser peers, and records a `settings.update` audit entry with bounded before/after values.
+- `POST /v1/system/restart` requires the `admin` role, CSRF for browser peers, and an explicit `confirm: true` body. It records a `system.restart` audit entry and asks the daemon to exit cleanly so the service manager restarts it. The daemon never invokes `systemctl` or a shell, and the WebUI process never gains privilege.
+- Enabling `nftables.enabled` from the WebUI never enables automatic enforcement: the durable operating mode remains authoritative and `enforce` still requires an explicit administrator transition and plan authorization.
+- The WebUI System view exposes the settings form and restart control to administrators and a read-only summary to other roles. The server remains authoritative for authorization.
+
 ### M2 policy document
 
 M2 policy files are one strict YAML document. The top-level document contains `id`, positive `version`, `limits.max_tracked_keys`, `limits.max_events_per_key`, `limits.max_paths`, default `rules`, and optional lower-case `vhosts` overrides. Each rule declares a `host` or `vhost` scope, a window between one second and one hour, one or more supported signals, and `observe_score`, `recommendation_score`, and `require_multiple_signals` decision settings. Count signal thresholds and weights are positive; status-ratio thresholds are greater than zero and no more than one; only 401, 403, 404, and 429 ratio signals are accepted. Existing policy files with unknown YAML fields or invalid bounds are rejected before daemon start.

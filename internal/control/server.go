@@ -114,6 +114,18 @@ type updateRollbackService interface {
 	RollbackUpdate(context.Context, mitigation.Actor, string, bool) (app.UpdateRollbackResult, error)
 }
 
+type settingsService interface {
+	RuntimeSettings(context.Context) (app.RuntimeSettingsView, error)
+}
+
+type settingsMutationService interface {
+	UpdateRuntimeSettings(context.Context, app.RuntimeSettingsUpdate, mitigation.Actor, string) (app.RuntimeSettingsView, error)
+}
+
+type restartService interface {
+	RequestRestart(context.Context, mitigation.Actor, string, bool) error
+}
+
 // PeerPolicy restricts privileged local control to explicit Unix peer UIDs.
 type PeerPolicy struct {
 	ControlUIDs []int
@@ -390,6 +402,7 @@ func newHandler(service ReadService, policies ...PeerPolicy) http.Handler {
 		registerMutationRoutes(mux, mutations, policy)
 	}
 	registerUpdateRoutes(mux, service, policy)
+	registerSettingsRoutes(mux, service, policy)
 	return mux
 }
 
@@ -965,6 +978,117 @@ func registerUpdateRoutes(mux *http.ServeMux, service ReadService, policy PeerPo
 	})
 }
 
+func registerSettingsRoutes(mux *http.ServeMux, service ReadService, policy PeerPolicy) {
+	mux.HandleFunc(settingsPath, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodGet:
+			reader, ok := service.(settingsService)
+			if !ok {
+				writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+				return
+			}
+			mutation, ok := service.(MutationService)
+			if !ok {
+				writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+				return
+			}
+			if _, err := authorizeRead(request, mutation, policy); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			view, err := reader.RuntimeSettings(request.Context())
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusOK, RuntimeSettingsResponse{Settings: view})
+		case http.MethodPost:
+			writerService, ok := service.(settingsMutationService)
+			if !ok {
+				writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+				return
+			}
+			mutation, ok := service.(MutationService)
+			if !ok {
+				writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+				return
+			}
+			actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageSettings)
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			var body RuntimeSettingsUpdateRequest
+			if err := decodeJSON(request, &body); err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			update := app.RuntimeSettingsUpdate{
+				NFTablesEnabled: body.NFTablesEnabled,
+				Ingestion: app.IngestionSettingsView{
+					QueueCapacity:  body.Ingestion.QueueCapacity,
+					MaxRecordBytes: body.Ingestion.MaxRecordBytes,
+					PollIntervalMS: body.Ingestion.PollIntervalMS,
+					RecentEvents:   body.Ingestion.RecentEvents,
+				},
+				Sources: make([]app.SourceSettingsView, 0, len(body.Sources)),
+			}
+			for _, source := range body.Sources {
+				update.Sources = append(update.Sources, app.SourceSettingsView{
+					ID:           source.ID,
+					Path:         source.Path,
+					Enabled:      source.Enabled,
+					Topology:     source.Topology,
+					DefaultVHost: source.DefaultVHost,
+				})
+			}
+			view, err := writerService.UpdateRuntimeSettings(request.Context(), update, actor, requestID(request))
+			if err != nil {
+				writeOperationError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusOK, RuntimeSettingsResponse{Settings: view})
+		default:
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+		}
+	})
+	mux.HandleFunc(systemPath+"/restart", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		restarter, ok := service.(restartService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionRestartService)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		var body SystemRestartRequest
+		if err := decodeJSON(request, &body); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		if !body.Confirm {
+			writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
+			return
+		}
+		if err := restarter.RequestRestart(request.Context(), actor, requestID(request), body.Confirm); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, SystemRestartResponse{Restarting: true})
+	})
+}
+
 func parseBlockFilter(request *http.Request) (app.BlockFilter, error) {
 	filter := app.BlockFilter{Limit: 100}
 	if value := request.URL.Query().Get("limit"); value != "" {
@@ -1159,6 +1283,12 @@ func writeOperationError(writer http.ResponseWriter, err error) {
 		writeError(writer, http.StatusConflict, "update_not_staged", stableMessage("update_not_staged"))
 	case errors.Is(err, app.ErrUpdateNotApplied):
 		writeError(writer, http.StatusConflict, "update_not_applied", stableMessage("update_not_applied"))
+	case errors.Is(err, app.ErrInvalidSettings):
+		writeError(writer, http.StatusBadRequest, "invalid_request", stableMessage("invalid_request"))
+	case errors.Is(err, app.ErrRestartConfirmationRequired):
+		writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
+	case errors.Is(err, app.ErrRestartUnavailable):
+		writeError(writer, http.StatusConflict, "restart_unavailable", stableMessage("restart_unavailable"))
 	default:
 		writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
 	}
@@ -1188,6 +1318,8 @@ func stableMessage(code string) string {
 		return "no verified update bundle is staged"
 	case "update_not_applied":
 		return "no applied update is available to roll back"
+	case "restart_unavailable":
+		return "the daemon cannot restart itself in this process"
 	default:
 		return "the daemon cannot complete this request"
 	}

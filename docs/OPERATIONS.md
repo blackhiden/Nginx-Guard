@@ -2,6 +2,16 @@
 
 This runbook describes a supported Linux deployment shape for the current M6 hardening slice, the selected M7 informational threat-intelligence slice, and the opt-in M8 self-update lifecycle. It does not authorize automatic enforcement on a host. Use the separate target-host validation record for topology, Nginx, kernel, and firewall approval.
 
+## WebUI runtime settings and daemon restart
+
+The WebUI System view exposes an administrator-only configuration form and a restart control. The form edits `nftables.enabled`, the bounded `ingestion` values (`queue_capacity`, `max_record_bytes`, `poll_interval`, `recent_events`), and the configured sources (`id`, `path`, `enabled`, `topology`, `default_vhost`). Saving validates the merged configuration with the same rules as `nginx-guard config validate`, stores the overrides in the daemon-owned `runtime_settings` table, and records a `settings.update` audit entry. The running daemon keeps its startup configuration until it is restarted; the view reports `restart_required` until then.
+
+Use the form to resolve a degraded ingestion source (for example, correct a wrong log path or disable a source) or to enable `nftables.enabled` so M3 inspection and planning become available. Enabling `nftables.enabled` does not enable automatic enforcement: the durable operating mode remains authoritative, and `enforce` still requires an explicit administrator transition and plan authorization.
+
+The "Restart nginx-guardd.service" control records a `system.restart` audit entry and asks the daemon to exit cleanly. The packaged `nginx-guardd.service` uses `Restart=always`, so systemd starts the daemon again after `RestartSec`; an explicit `systemctl stop` still stops the unit. The WebUI polls until the daemon returns and then refreshes the view. The daemon never invokes `systemctl` or a shell, and the WebUI process never writes the YAML configuration or gains privilege. If the daemon is not running under a service manager that restarts it, the restart request exits the process and the operator must start it again.
+
+The YAML configuration remains the base configuration. A WebUI-saved value is an override stored in SQLite; editing the YAML file later does not change an overridden value until the override is replaced from the WebUI. The settings view shows `nftables_source` as `yaml` or `webui` so the effective source is visible.
+
 ## Target-host restrictions
 
 - Run the daemon only on a validated Linux host where the Nginx logged client address is the address visible at the intended nftables input hook.

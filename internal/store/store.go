@@ -309,6 +309,35 @@ type UpdateHistory struct {
 	Detail      string
 }
 
+// SourceOverride is one operator-managed source entry stored in durable runtime settings.
+type SourceOverride struct {
+	ID           string `json:"id"`
+	Path         string `json:"path"`
+	Topology     string `json:"topology"`
+	Enabled      bool   `json:"enabled"`
+	DefaultVHost string `json:"default_vhost,omitempty"`
+}
+
+// RuntimeSettings stores operator-managed overrides applied on top of the YAML
+// configuration. A nil field keeps the YAML value effective; a nil Sources
+// slice keeps the YAML source list effective.
+type RuntimeSettings struct {
+	NFTablesEnabled *bool
+	QueueCapacity   *int
+	MaxRecordBytes  *int
+	PollInterval    *time.Duration
+	RecentEvents    *int
+	Sources         []SourceOverride
+	UpdatedAt       time.Time
+	UpdatedBy       string
+}
+
+// RuntimeSettingsRepository owns durable operator-managed runtime overrides.
+type RuntimeSettingsRepository interface {
+	Get(context.Context) (RuntimeSettings, error)
+	Set(context.Context, RuntimeSettings, AuditRecord) error
+}
+
 // UpdateRepository owns the durable update state and append-only history.
 type UpdateRepository interface {
 	GetState(context.Context) (UpdateState, error)

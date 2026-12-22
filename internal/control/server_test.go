@@ -807,3 +807,167 @@ func TestUpdateStatusResponseExposesHistoryWithoutPaths(t *testing.T) {
 }
 
 func timePointer(value time.Time) *time.Time { return &value }
+
+type settingsStubService struct {
+	*mutationStubService
+	restartRequested *bool
+}
+
+func (service settingsStubService) RuntimeSettings(context.Context) (app.RuntimeSettingsView, error) {
+	return app.RuntimeSettingsView{
+		NFTablesEnabled: false,
+		NFTablesSource:  "yaml",
+		Ingestion:       app.IngestionSettingsView{QueueCapacity: 4096, MaxRecordBytes: 65536, PollIntervalMS: 250, RecentEvents: 512},
+		Sources:         []app.SourceSettingsView{{ID: "nginx-main", Path: "/var/log/nginx/nginx-guard.json", Enabled: true, Topology: "direct"}},
+	}, nil
+}
+
+func (service settingsStubService) UpdateRuntimeSettings(_ context.Context, update app.RuntimeSettingsUpdate, actor mitigation.Actor, _ string) (app.RuntimeSettingsView, error) {
+	if update.Ingestion.QueueCapacity <= 0 {
+		return app.RuntimeSettingsView{}, app.ErrInvalidSettings
+	}
+	return app.RuntimeSettingsView{
+		NFTablesEnabled: update.NFTablesEnabled,
+		NFTablesSource:  "webui",
+		Ingestion:       update.Ingestion,
+		Sources:         update.Sources,
+		UpdatedBy:       actor.ID,
+		RestartRequired: true,
+	}, nil
+}
+
+func (service settingsStubService) RequestRestart(_ context.Context, _ mitigation.Actor, _ string, confirm bool) error {
+	if !confirm {
+		return app.ErrRestartConfirmationRequired
+	}
+	if service.restartRequested != nil {
+		*service.restartRequested = true
+	}
+	return nil
+}
+
+func TestSettingsRoutesRequireAuthenticationAndAdmin(t *testing.T) {
+	t.Parallel()
+
+	service := settingsStubService{mutationStubService: &mutationStubService{}}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	request := httptest.NewRequest(http.MethodGet, settingsPath, nil).WithContext(browserContext)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusUnauthorized, "unauthenticated")
+
+	request = httptest.NewRequest(http.MethodGet, settingsPath, nil).WithContext(browserContext)
+	request.Header.Set(SessionHeader, "viewer")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("viewer settings read = %d, body=%s", response.Code, response.Body.String())
+	}
+	var payload RuntimeSettingsResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if payload.Settings.NFTablesSource != "yaml" || len(payload.Settings.Sources) != 1 {
+		t.Fatalf("settings payload = %#v, want effective YAML settings", payload.Settings)
+	}
+
+	body := `{"nftables_enabled":true,"ingestion":{"queue_capacity":256,"max_record_bytes":4096,"poll_interval_ms":50,"recent_events":25},"sources":[{"id":"nginx-main","path":"/var/log/nginx/nginx-guard.json","enabled":true,"topology":"direct","default_vhost":"example.test"}]}`
+
+	request = httptest.NewRequest(http.MethodPost, settingsPath, strings.NewReader(body)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "operator")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	request = httptest.NewRequest(http.MethodPost, settingsPath, strings.NewReader(body)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "csrf_invalid")
+
+	request = httptest.NewRequest(http.MethodPost, settingsPath, strings.NewReader(`{"nftables_enabled":true,"ingestion":{"queue_capacity":0,"max_record_bytes":4096,"poll_interval_ms":50,"recent_events":25},"sources":[]}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusBadRequest, "invalid_request")
+
+	request = httptest.NewRequest(http.MethodPost, settingsPath, strings.NewReader(body)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin settings update = %d, body=%s", response.Code, response.Body.String())
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode updated settings: %v", err)
+	}
+	if !payload.Settings.NFTablesEnabled || payload.Settings.NFTablesSource != "webui" || !payload.Settings.RestartRequired {
+		t.Fatalf("updated settings = %#v, want webui override with restart requirement", payload.Settings)
+	}
+}
+
+func TestSystemRestartRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {
+	t.Parallel()
+
+	restartRequested := false
+	service := settingsStubService{mutationStubService: &mutationStubService{}, restartRequested: &restartRequested}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	request := httptest.NewRequest(http.MethodPost, systemPath+"/restart", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusUnauthorized, "unauthenticated")
+
+	request = httptest.NewRequest(http.MethodPost, systemPath+"/restart", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "operator")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	request = httptest.NewRequest(http.MethodPost, systemPath+"/restart", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "csrf_invalid")
+
+	request = httptest.NewRequest(http.MethodPost, systemPath+"/restart", strings.NewReader(`{"confirm":false}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusBadRequest, "confirmation_required")
+
+	request = httptest.NewRequest(http.MethodPost, systemPath+"/restart", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin restart = %d, body=%s", response.Code, response.Body.String())
+	}
+	if !restartRequested {
+		t.Fatal("restart service was not called")
+	}
+
+	request = httptest.NewRequest(http.MethodGet, systemPath+"/restart", nil).WithContext(browserContext)
+	request.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+}

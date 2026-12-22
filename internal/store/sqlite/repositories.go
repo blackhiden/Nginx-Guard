@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -24,6 +25,7 @@ type Repositories struct {
 	Users     *UserStore
 	Sessions  *SessionStore
 	Update    *UpdateStore
+	Settings  *RuntimeSettingsStore
 }
 
 // NewRepositories binds durable control-plane repositories to an initialized daemon database.
@@ -40,6 +42,7 @@ func NewRepositories(database *sql.DB) *Repositories {
 		Users:     &UserStore{database: database},
 		Sessions:  &SessionStore{database: database},
 		Update:    &UpdateStore{database: database},
+		Settings:  &RuntimeSettingsStore{database: database},
 	}
 }
 
@@ -72,6 +75,9 @@ type UserStore struct{ database *sql.DB }
 
 // SessionStore persists only hashes of opaque browser session tokens.
 type SessionStore struct{ database *sql.DB }
+
+// RuntimeSettingsStore persists operator-managed runtime overrides.
+type RuntimeSettingsStore struct{ database *sql.DB }
 
 // CountActiveByFamily returns current unexpired desired blocks grouped by IP family.
 func (repositories *BanStore) CountActiveByFamily(ctx context.Context, at time.Time) (map[int]int, error) {
@@ -494,6 +500,89 @@ func (repositories *OperatingModeStore) Set(ctx context.Context, mode store.Oper
 	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
 		if _, err := transaction.ExecContext(ctx, "UPDATE operating_mode SET mode = ?, changed_at_ms = ?, changed_by = ? WHERE id = 1", mode.Mode, milliseconds(mode.ChangedAt), mode.ChangedBy); err != nil {
 			return fmt.Errorf("set operating mode: %w", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// Get returns the durable runtime overrides. A fresh migration inserts an empty row.
+func (repositories *RuntimeSettingsStore) Get(ctx context.Context) (store.RuntimeSettings, error) {
+	var nftablesEnabled, queueCapacity, maxRecordBytes, pollIntervalMS, recentEvents sql.NullInt64
+	var sourcesJSON sql.NullString
+	var updatedAt int64
+	var updatedBy string
+	if err := repositories.database.QueryRowContext(ctx, `
+SELECT nftables_enabled, queue_capacity, max_record_bytes, poll_interval_ms, recent_events, sources_json, updated_at_ms, updated_by
+FROM runtime_settings WHERE id = 1`).Scan(&nftablesEnabled, &queueCapacity, &maxRecordBytes, &pollIntervalMS, &recentEvents, &sourcesJSON, &updatedAt, &updatedBy); err != nil {
+		return store.RuntimeSettings{}, fmt.Errorf("get runtime settings: %w", err)
+	}
+	settings := store.RuntimeSettings{UpdatedAt: timeFromMilliseconds(updatedAt), UpdatedBy: updatedBy}
+	if nftablesEnabled.Valid {
+		value := nftablesEnabled.Int64 != 0
+		settings.NFTablesEnabled = &value
+	}
+	if queueCapacity.Valid {
+		value := int(queueCapacity.Int64)
+		settings.QueueCapacity = &value
+	}
+	if maxRecordBytes.Valid {
+		value := int(maxRecordBytes.Int64)
+		settings.MaxRecordBytes = &value
+	}
+	if pollIntervalMS.Valid {
+		value := time.Duration(pollIntervalMS.Int64) * time.Millisecond
+		settings.PollInterval = &value
+	}
+	if recentEvents.Valid {
+		value := int(recentEvents.Int64)
+		settings.RecentEvents = &value
+	}
+	if sourcesJSON.Valid {
+		var sources []store.SourceOverride
+		if err := json.Unmarshal([]byte(sourcesJSON.String), &sources); err != nil {
+			return store.RuntimeSettings{}, fmt.Errorf("decode runtime settings sources: %w", err)
+		}
+		settings.Sources = sources
+	}
+	return settings, nil
+}
+
+// Set replaces the durable runtime overrides and appends its audit record atomically.
+func (repositories *RuntimeSettingsStore) Set(ctx context.Context, settings store.RuntimeSettings, audit store.AuditRecord) error {
+	var nftablesEnabled, queueCapacity, maxRecordBytes, pollIntervalMS, recentEvents any
+	if settings.NFTablesEnabled != nil {
+		if *settings.NFTablesEnabled {
+			nftablesEnabled = 1
+		} else {
+			nftablesEnabled = 0
+		}
+	}
+	if settings.QueueCapacity != nil {
+		queueCapacity = *settings.QueueCapacity
+	}
+	if settings.MaxRecordBytes != nil {
+		maxRecordBytes = *settings.MaxRecordBytes
+	}
+	if settings.PollInterval != nil {
+		pollIntervalMS = settings.PollInterval.Milliseconds()
+	}
+	if settings.RecentEvents != nil {
+		recentEvents = *settings.RecentEvents
+	}
+	var sourcesJSON any
+	if settings.Sources != nil {
+		encoded, err := json.Marshal(settings.Sources)
+		if err != nil {
+			return fmt.Errorf("encode runtime settings sources: %w", err)
+		}
+		sourcesJSON = string(encoded)
+	}
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		if _, err := transaction.ExecContext(ctx, `
+UPDATE runtime_settings
+SET nftables_enabled = ?, queue_capacity = ?, max_record_bytes = ?, poll_interval_ms = ?, recent_events = ?, sources_json = ?, updated_at_ms = ?, updated_by = ?
+WHERE id = 1`, nftablesEnabled, queueCapacity, maxRecordBytes, pollIntervalMS, recentEvents, sourcesJSON, milliseconds(settings.UpdatedAt), settings.UpdatedBy); err != nil {
+			return fmt.Errorf("set runtime settings: %w", err)
 		}
 		return insertAudit(ctx, transaction, audit)
 	})

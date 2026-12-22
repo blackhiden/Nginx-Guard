@@ -10,7 +10,9 @@ User=nginx-guard
 Group=nginx-guard
 SupplementaryGroups=nginx-guard-logs
 ExecStart=/usr/libexec/nginx-guard/current/nginx-guardd --config /etc/nginx-guard/config.yaml
-Restart=on-failure
+# Restart=always lets an authorized WebUI restart request exit cleanly and be
+# restarted by systemd. An explicit `systemctl stop` still stops the unit.
+Restart=always
 RestartSec=5s
 TimeoutStartSec=30s
 TimeoutStopSec=30s

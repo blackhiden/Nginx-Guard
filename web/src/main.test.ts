@@ -54,7 +54,39 @@ const dashboardResponses: Record<string, unknown> = {
     },
   },
   "/api/v1/decisions": { decisions: [] },
-  "/api/v1/diagnostics": { diagnostics: { overall: "ready", checks: [] } },
+  "/api/v1/diagnostics": {
+    diagnostics: {
+      overall: "ready",
+      checks: [
+        {
+          name: "configuration",
+          state: "pass",
+          detail: "configuration was strictly validated before startup",
+        },
+        {
+          name: "operating_mode",
+          state: "pass",
+          detail: "daemon is running in observe mode",
+        },
+        {
+          name: "database",
+          state: "pass",
+          detail: "SQLite migrations and foreign-key enforcement are ready",
+        },
+        {
+          name: "ingestion",
+          state: "pass",
+          detail: "bounded source tailers and parser worker are running",
+        },
+        {
+          name: "firewall",
+          state: "pending",
+          detail:
+            "nftables.enabled is false; M3 inspection and planning are disabled",
+        },
+      ],
+    },
+  },
   "/api/v1/automatic?limit=50": {
     plan: {
       mode: "observe",
@@ -87,6 +119,28 @@ const dashboardResponses: Record<string, unknown> = {
       read_only: true,
       mutation_allowed: false,
       table: { ownership: "not_inspected", detail: "nftables disabled" },
+    },
+  },
+  "/api/v1/settings": {
+    settings: {
+      nftables_enabled: false,
+      nftables_source: "yaml",
+      ingestion: {
+        queue_capacity: 4096,
+        max_record_bytes: 65536,
+        poll_interval_ms: 250,
+        recent_events: 512,
+      },
+      sources: [
+        {
+          id: "nginx-main",
+          path: "/var/log/nginx/nginx-guard.json",
+          enabled: true,
+          topology: "direct",
+          default_vhost: "example.test",
+        },
+      ],
+      restart_required: false,
     },
   },
 };
@@ -712,5 +766,172 @@ describe("authenticated WebUI", () => {
     const settled = updateFetches;
     await vi.advanceTimersByTimeAsync(6000);
     expect(updateFetches).toBe(settled);
+  });
+
+  it("lets an administrator save ingestion and firewall settings and restart the daemon", async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    let savedSettings = {
+      nftables_enabled: false,
+      nftables_source: "yaml",
+      ingestion: {
+        queue_capacity: 4096,
+        max_record_bytes: 65536,
+        poll_interval_ms: 250,
+        recent_events: 512,
+      },
+      sources: [
+        {
+          id: "nginx-main",
+          path: "/var/log/nginx/nginx-guard.json",
+          enabled: true,
+          topology: "direct",
+          default_vhost: "example.test",
+        },
+      ],
+      restart_required: false,
+    };
+    const fetchMock = vi.fn((input: string, options?: RequestInit) => {
+      if (input === "/api/v1/auth/session")
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "admin",
+              username: "admin",
+              role: "admin",
+              session_id: "session",
+            },
+          }),
+        );
+      if (input === "/api/v1/settings" && options?.method === "POST") {
+        const body = JSON.parse(String(options.body)) as {
+          nftables_enabled: boolean;
+          ingestion: typeof savedSettings.ingestion;
+          sources: typeof savedSettings.sources;
+        };
+        savedSettings = {
+          ...savedSettings,
+          nftables_enabled: body.nftables_enabled,
+          nftables_source: "webui",
+          ingestion: body.ingestion,
+          sources: body.sources,
+          restart_required: true,
+        };
+        return Promise.resolve(response({ settings: savedSettings }));
+      }
+      if (input === "/api/v1/settings")
+        return Promise.resolve(response({ settings: savedSettings }));
+      if (input === "/api/v1/system/restart")
+        return Promise.resolve(response({ restarting: true }));
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    await import("./main");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.textContent).toContain("admin · admin");
+    window.location.hash = "#/system";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.textContent).toContain(
+      "Ingestion and firewall settings",
+    );
+
+    const nftables = document.querySelector<HTMLInputElement>(
+      "[name='nftables_enabled']",
+    );
+    if (!nftables) throw new Error("nftables toggle missing");
+    nftables.checked = true;
+    const queueCapacity = document.querySelector<HTMLInputElement>(
+      "[name='queue_capacity']",
+    );
+    if (!queueCapacity) throw new Error("queue capacity input missing");
+    queueCapacity.value = "256";
+    const sourcePath = document.querySelector<HTMLInputElement>(
+      "[name='source_path']",
+    );
+    if (!sourcePath) throw new Error("source path input missing");
+    sourcePath.value = "/var/log/nginx/fixed.json";
+
+    const form = document.querySelector<HTMLFormElement>(
+      "[data-form='settings']",
+    );
+    if (!form) throw new Error("settings form missing");
+    form.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.textContent).toContain(
+      "Configuration saved. Restart nginx-guardd.service to apply the changes.",
+    );
+    const settingsCall = fetchMock.mock.calls.find(
+      ([input, options]) =>
+        input === "/api/v1/settings" &&
+        (options as RequestInit | undefined)?.method === "POST",
+    );
+    if (!settingsCall) throw new Error("settings update was not submitted");
+    expect(
+      JSON.parse(String((settingsCall[1] as RequestInit).body)),
+    ).toMatchObject({
+      nftables_enabled: true,
+      ingestion: { queue_capacity: 256 },
+      sources: [{ id: "nginx-main", path: "/var/log/nginx/fixed.json" }],
+    });
+
+    const restartButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='restart-service']",
+    );
+    if (!restartButton) throw new Error("restart button missing");
+    restartButton.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/system/restart",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(document.body.textContent).toContain(
+      "Restart requested. Waiting for the daemon to come back…",
+    );
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.body.textContent).toContain("Daemon restarted.");
+  });
+
+  it("keeps settings editing and service restart out of the viewer presentation", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    const fetchMock = vi.fn((input: string) => {
+      if (input === "/api/v1/auth/session")
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "viewer",
+              username: "viewer",
+              role: "viewer",
+              session_id: "session",
+            },
+          }),
+        );
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("viewer · viewer"),
+    );
+    window.location.hash = "#/system";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "Ingestion and firewall settings",
+      ),
+    );
+    expect(document.querySelector("[data-form='settings']")).toBeNull();
+    expect(
+      document.querySelector("[data-action='restart-service']"),
+    ).toBeNull();
+    expect(document.body.textContent).toContain(
+      "Only administrators can restart the daemon service.",
+    );
   });
 });

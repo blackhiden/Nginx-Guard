@@ -40,30 +40,33 @@ import (
 
 // Daemon owns daemon-local dependencies and read-only foundation services.
 type Daemon struct {
-	configuration    config.Config
-	logger           *slog.Logger
-	database         *sql.DB
-	repositories     *sqlitestore.Repositories
-	authentication   *auth.Service
-	mitigation       *mitigation.Service
-	policySnapshotID string
-	recoveryError    string
-	startedAt        time.Time
-	queue            *pipeline.Queue
-	events           *event.Buffer
-	evaluator        *policy.Evaluator
-	threatIntel      *threatintel.Store
-	decisions        *policy.Buffer
-	decisionWrites   chan policy.Decision
-	automaticQueue   chan automaticWork
-	automaticBatch   int
-	firewallPlan     firewall.Plan
-	firewall         firewall.Inspector
-	provisioner      firewall.FoundationCreator
-	disabler         firewall.FoundationDisabler
-	firewallOn       bool
-	reconciliation   ReconciliationStatus
-	updateService    *UpdateService
+	configuration     config.Config
+	baseConfiguration config.Config
+	appliedSettings   store.RuntimeSettings
+	logger            *slog.Logger
+	database          *sql.DB
+	repositories      *sqlitestore.Repositories
+	authentication    *auth.Service
+	mitigation        *mitigation.Service
+	policySnapshotID  string
+	recoveryError     string
+	startedAt         time.Time
+	queue             *pipeline.Queue
+	events            *event.Buffer
+	evaluator         *policy.Evaluator
+	threatIntel       *threatintel.Store
+	decisions         *policy.Buffer
+	decisionWrites    chan policy.Decision
+	automaticQueue    chan automaticWork
+	automaticBatch    int
+	firewallPlan      firewall.Plan
+	firewall          firewall.Inspector
+	provisioner       firewall.FoundationCreator
+	disabler          firewall.FoundationDisabler
+	firewallOn        bool
+	reconciliation    ReconciliationStatus
+	updateService     *UpdateService
+	restartFunc       func()
 
 	mu             sync.RWMutex
 	modeMu         sync.RWMutex
@@ -117,16 +120,28 @@ func NewWithLogger(ctx context.Context, configuration config.Config, logger *slo
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
-	firewallPlan, err := buildFirewallPlan(configuration)
-	if err != nil {
-		return nil, fmt.Errorf("build firewall plan: %w", err)
-	}
-	logger.Debug("firewall_plan_built", firewallPlanLogArgs(firewallPlan)...)
-
 	database, err := sqlitestore.Open(ctx, configuration.Runtime.Database)
 	if err != nil {
 		return nil, err
 	}
+	repositories := sqlitestore.NewRepositories(database)
+	baseConfiguration := configuration
+	appliedSettings, err := repositories.Settings.Get(ctx)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
+	configuration, err = applyRuntimeSettings(configuration, appliedSettings)
+	if err != nil {
+		database.Close()
+		return nil, err
+	}
+	firewallPlan, err := buildFirewallPlan(configuration)
+	if err != nil {
+		database.Close()
+		return nil, fmt.Errorf("build firewall plan: %w", err)
+	}
+	logger.Debug("firewall_plan_built", firewallPlanLogArgs(firewallPlan)...)
 
 	document, err := loadPolicy(configuration.Policy.RulesFile)
 	if err != nil {
@@ -149,7 +164,6 @@ func NewWithLogger(ctx context.Context, configuration config.Config, logger *slo
 		return nil, fmt.Errorf("create policy evaluator: %w", err)
 	}
 
-	repositories := sqlitestore.NewRepositories(database)
 	updateService, err := buildUpdateService(configuration.Update, repositories.Update, repositories.Audit)
 	if err != nil {
 		database.Close()
@@ -209,28 +223,30 @@ func NewWithLogger(ctx context.Context, configuration config.Config, logger *slo
 		automaticBatch = 32
 	}
 	daemon := &Daemon{
-		configuration:    configuration,
-		logger:           logger,
-		database:         database,
-		repositories:     repositories,
-		authentication:   authentication,
-		mitigation:       mitigationService,
-		policySnapshotID: policySnapshot.ID,
-		startedAt:        time.Now().UTC(),
-		queue:            pipeline.NewQueue(configuration.Ingestion.QueueCapacity),
-		events:           event.NewBuffer(configuration.Ingestion.RecentEvents),
-		evaluator:        evaluator,
-		threatIntel:      threatIntel,
-		decisions:        policy.NewBuffer(decisionCapacity),
-		decisionWrites:   make(chan policy.Decision, decisionCapacity),
-		automaticQueue:   make(chan automaticWork, automaticQueueCapacity),
-		automaticBatch:   automaticBatch,
-		firewallPlan:     firewallPlan,
-		firewallOn:       configuration.NFTables.Enabled,
-		updateService:    updateService,
-		sources:          initialSourceHealth(configuration.Sources),
-		sourceCounters:   initialSourceCounters(configuration.Sources),
-		metricCounters:   initialMetricCounters(),
+		configuration:     configuration,
+		baseConfiguration: baseConfiguration,
+		appliedSettings:   appliedSettings,
+		logger:            logger,
+		database:          database,
+		repositories:      repositories,
+		authentication:    authentication,
+		mitigation:        mitigationService,
+		policySnapshotID:  policySnapshot.ID,
+		startedAt:         time.Now().UTC(),
+		queue:             pipeline.NewQueue(configuration.Ingestion.QueueCapacity),
+		events:            event.NewBuffer(configuration.Ingestion.RecentEvents),
+		evaluator:         evaluator,
+		threatIntel:       threatIntel,
+		decisions:         policy.NewBuffer(decisionCapacity),
+		decisionWrites:    make(chan policy.Decision, decisionCapacity),
+		automaticQueue:    make(chan automaticWork, automaticQueueCapacity),
+		automaticBatch:    automaticBatch,
+		firewallPlan:      firewallPlan,
+		firewallOn:        configuration.NFTables.Enabled,
+		updateService:     updateService,
+		sources:           initialSourceHealth(configuration.Sources),
+		sourceCounters:    initialSourceCounters(configuration.Sources),
+		metricCounters:    initialMetricCounters(),
 	}
 	if err := daemon.updateService.Recover(ctx); err != nil {
 		logger.Debug("update_recovery_failed", slog.String("error", err.Error()))
