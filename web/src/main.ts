@@ -10,6 +10,9 @@ import type {
   PolicyStatus,
   Principal,
   ReconciliationStatus,
+  RuntimeSettings,
+  SourceSettings,
+  RuntimeSettingsUpdateRequest,
   SourceStatus,
   UpdateAvailability,
   UpdateStatus,
@@ -37,6 +40,8 @@ interface DashboardModel {
     mutation_allowed: boolean;
     table: { ownership: string; detail: string };
   };
+  settings?: RuntimeSettings;
+  notice?: string;
   error?: string;
 }
 
@@ -200,6 +205,7 @@ async function loadDashboard(): Promise<void> {
       automaticPlanResponse,
       reconciliationResponse,
       firewallResponse,
+      settingsResponse,
     ] = await Promise.all([
       api.status(activeRequest.signal),
       api.sources(activeRequest.signal),
@@ -209,6 +215,7 @@ async function loadDashboard(): Promise<void> {
       api.automaticPlan(activeRequest.signal),
       api.reconcile(activeRequest.signal),
       api.firewallStatus(activeRequest.signal),
+      api.settings(activeRequest.signal),
     ]);
     dashboard = {
       state: sourcesResponse.sources.length === 0 ? "empty" : "ready",
@@ -221,6 +228,7 @@ async function loadDashboard(): Promise<void> {
       automaticPlan: automaticPlanResponse.plan,
       reconciliation: reconciliationResponse.reconciliation,
       firewall: firewallResponse.firewall,
+      settings: settingsResponse.settings,
     };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") return;
@@ -894,7 +902,7 @@ function systemStateView(): string {
       "The daemon returned no diagnostic records for this session.",
       "empty",
     );
-  return `${modeControls()}${firewallPosture()}${automaticRollbackControl()}<section class="diagnostic-list" aria-label="Diagnostic checks">${dashboard.checks.map(diagnosticRow).join("")}</section>${auditPanel()}`;
+  return `${dashboardNotice()}${modeControls()}${firewallPosture()}${settingsPanel()}${serviceControlPanel()}${automaticRollbackControl()}<section class="diagnostic-list" aria-label="Diagnostic checks">${dashboard.checks.map(diagnosticRow).join("")}</section>${auditPanel()}`;
 }
 
 function updateView(): string {
@@ -1039,6 +1047,44 @@ function updateStateClass(state: string): string {
     default:
       return "state-allow";
   }
+}
+
+function dashboardNotice(): string {
+  if (!dashboard.notice) return "";
+  return `<section class="operation-notice" aria-live="polite">${escapeHTML(dashboard.notice)}</section>`;
+}
+
+function settingsPanel(): string {
+  const settings = dashboard.settings;
+  if (!settings) return "";
+  const description = `<div><p class="eyebrow">CONFIGURATION</p><h2>Ingestion and firewall settings</h2><p>Changes are validated by the daemon, stored as durable operator overrides, and audited. Restart the daemon to apply them. The YAML configuration remains the base configuration.</p></div>`;
+  if (principal?.role !== "admin") {
+    return `<section class="operation-form">${description}<div class="settings-readonly">${settingsSummary(settings)}</div></section>`;
+  }
+  return `<section class="operation-form">${description}${settingsForm(settings)}</section>`;
+}
+
+function settingsSummary(settings: RuntimeSettings): string {
+  return `<dl class="service-facts"><div><dt>nftables.enabled</dt><dd>${settings.nftables_enabled ? "true" : "false"} (${escapeHTML(settings.nftables_source)})</dd></div><div><dt>Queue capacity</dt><dd>${settings.ingestion.queue_capacity}</dd></div><div><dt>Max record bytes</dt><dd>${settings.ingestion.max_record_bytes}</dd></div><div><dt>Poll interval</dt><dd>${settings.ingestion.poll_interval_ms} ms</dd></div><div><dt>Recent events</dt><dd>${settings.ingestion.recent_events}</dd></div><div><dt>Sources</dt><dd>${settings.sources.length}</dd></div></dl>`;
+}
+
+function settingsForm(settings: RuntimeSettings): string {
+  const ingestion = settings.ingestion;
+  return `<form data-form="settings"><fieldset class="settings-group"><legend>Firewall</legend><label class="checkbox-label"><input type="checkbox" name="nftables_enabled"${settings.nftables_enabled ? " checked" : ""}> Enable nftables inspection and planning</label><p class="settings-hint">Enabling nftables lets the daemon inspect and plan its owned table. Enforcement still requires an explicit operating-mode transition and plan authorization.</p></fieldset><fieldset class="settings-group"><legend>Ingestion</legend><div class="settings-grid"><label>Queue capacity<input name="queue_capacity" type="number" min="1" max="65536" value="${ingestion.queue_capacity}" required></label><label>Max record bytes<input name="max_record_bytes" type="number" min="1024" max="1048576" value="${ingestion.max_record_bytes}" required></label><label>Poll interval (ms)<input name="poll_interval_ms" type="number" min="10" max="10000" value="${ingestion.poll_interval_ms}" required></label><label>Recent events<input name="recent_events" type="number" min="1" max="5000" value="${ingestion.recent_events}" required></label></div></fieldset><fieldset class="settings-group"><legend>Sources</legend><div class="source-edit-list" data-source-list>${settings.sources.map(sourceEditRow).join("")}</div><button class="secondary-button" type="button" data-action="add-source">Add source</button><template data-source-template>${sourceEditRow({ id: "", path: "", enabled: true, topology: "observe_only", default_vhost: "" })}</template></fieldset><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Save configuration</button></form>`;
+}
+
+function sourceEditRow(source: SourceSettings): string {
+  const topology = source.topology;
+  return `<div class="source-edit-row" data-source-row><label>Source ID<input name="source_id" value="${escapeAttribute(source.id)}" maxlength="64" required></label><label>Log path<input name="source_path" value="${escapeAttribute(source.path)}" required></label><label>Topology<select name="source_topology"><option value="direct"${topology === "direct" ? " selected" : ""}>direct</option><option value="proxied"${topology === "proxied" ? " selected" : ""}>proxied</option><option value="observe_only"${topology === "observe_only" ? " selected" : ""}>observe_only</option></select></label><label>Default vhost<input name="source_vhost" value="${escapeAttribute(source.default_vhost || "")}" maxlength="253"></label><label class="checkbox-label"><input type="checkbox" name="source_enabled"${source.enabled ? " checked" : ""}> Enabled</label><button class="secondary-button" type="button" data-action="remove-source">Remove</button></div>`;
+}
+
+function serviceControlPanel(): string {
+  const canManage = principal?.role === "admin";
+  const description = `<div><p class="eyebrow">SERVICE CONTROL</p><h2>Restart nginx-guardd</h2><p>Restart the daemon service after saving configuration changes. The daemon exits cleanly and systemd starts it again; this page reconnects automatically.</p></div>`;
+  if (!canManage) {
+    return `<section class="operation-form">${description}<div><p class="settings-hint">Only administrators can restart the daemon service.</p></div></section>`;
+  }
+  return `<section class="operation-form">${description}<div><button class="secondary-button" type="button" data-action="restart-service">Restart nginx-guardd.service</button><p class="form-error" data-restart-error aria-live="polite"></p></div></section>`;
 }
 
 function firewallPosture(): string {
@@ -1237,6 +1283,26 @@ function bindInteractions(): void {
       const form = event.currentTarget;
       if (form instanceof HTMLFormElement) void stageUpdate(form);
     });
+  document
+    .querySelector<HTMLFormElement>("[data-form='settings']")
+    ?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      if (form instanceof HTMLFormElement) void saveSettings(form);
+    });
+  document
+    .querySelector<HTMLButtonElement>("[data-action='add-source']")
+    ?.addEventListener("click", () => addSourceRow());
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-action='remove-source']")
+    .forEach((button) =>
+      button.addEventListener("click", () => {
+        button.closest("[data-source-row]")?.remove();
+      }),
+    );
+  document
+    .querySelector<HTMLButtonElement>("[data-action='restart-service']")
+    ?.addEventListener("click", () => void restartService());
 }
 
 async function rollbackAutomatic(): Promise<void> {
@@ -1295,6 +1361,127 @@ async function changeMode(form: HTMLFormElement): Promise<void> {
   } finally {
     if (submit) submit.disabled = false;
   }
+}
+
+async function saveSettings(form: HTMLFormElement): Promise<void> {
+  const formData = new FormData(form);
+  const sources: SourceSettings[] = [];
+  form.querySelectorAll<HTMLElement>("[data-source-row]").forEach((row) => {
+    const id =
+      row.querySelector<HTMLInputElement>("[name='source_id']")?.value.trim() ||
+      "";
+    const path =
+      row
+        .querySelector<HTMLInputElement>("[name='source_path']")
+        ?.value.trim() || "";
+    const topology = (row.querySelector<HTMLSelectElement>(
+      "[name='source_topology']",
+    )?.value || "observe_only") as SourceSettings["topology"];
+    const defaultVHost =
+      row
+        .querySelector<HTMLInputElement>("[name='source_vhost']")
+        ?.value.trim() || "";
+    const enabled =
+      row.querySelector<HTMLInputElement>("[name='source_enabled']")?.checked ??
+      false;
+    sources.push({
+      id,
+      path,
+      enabled,
+      topology,
+      default_vhost: defaultVHost,
+    });
+  });
+  const request: RuntimeSettingsUpdateRequest = {
+    nftables_enabled: formData.get("nftables_enabled") === "on",
+    ingestion: {
+      queue_capacity: Number(formData.get("queue_capacity") || 0),
+      max_record_bytes: Number(formData.get("max_record_bytes") || 0),
+      poll_interval_ms: Number(formData.get("poll_interval_ms") || 0),
+      recent_events: Number(formData.get("recent_events") || 0),
+    },
+    sources,
+  };
+  const errorElement = form.querySelector<HTMLElement>("[data-form-error]");
+  const submit = form.querySelector<HTMLButtonElement>("button[type='submit']");
+  if (errorElement) errorElement.textContent = "";
+  if (submit) submit.disabled = true;
+  try {
+    const response = await api.updateSettings(request);
+    dashboard.settings = response.settings;
+    dashboard.notice = response.settings.restart_required
+      ? "Configuration saved. Restart nginx-guardd.service to apply the changes."
+      : "Configuration saved.";
+    render();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "The configuration could not be saved.",
+      );
+  } finally {
+    if (submit) submit.disabled = false;
+  }
+}
+
+async function restartService(): Promise<void> {
+  if (principal?.role !== "admin") return;
+  if (
+    !window.confirm(
+      "Restart nginx-guardd.service? The daemon restarts and the WebUI reconnects automatically.",
+    )
+  )
+    return;
+  const errorElement = document.querySelector<HTMLElement>(
+    "[data-restart-error]",
+  );
+  if (errorElement) errorElement.textContent = "";
+  try {
+    await api.restartService();
+    dashboard.notice =
+      "Restart requested. Waiting for the daemon to come back…";
+    render();
+    void waitForDaemonRestart();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "The restart request could not be completed.",
+      );
+  }
+}
+
+async function waitForDaemonRestart(): Promise<void> {
+  const attempts = 30;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    await new Promise((resolve) => window.setTimeout(resolve, 2000));
+    try {
+      await api.status();
+      await loadDashboard();
+      dashboard.notice = "Daemon restarted.";
+      render();
+      return;
+    } catch {
+      // The daemon is still restarting; keep waiting.
+    }
+  }
+  dashboard.notice =
+    "The daemon did not report back yet. Refresh this page after checking the service.";
+  render();
+}
+
+function addSourceRow(): void {
+  const template = document.querySelector<HTMLTemplateElement>(
+    "[data-source-template]",
+  );
+  const list = document.querySelector<HTMLElement>("[data-source-list]");
+  if (!template || !list) return;
+  list.appendChild(template.content.cloneNode(true));
+  const rows = list.querySelectorAll<HTMLElement>("[data-source-row]");
+  const added = rows[rows.length - 1];
+  added
+    ?.querySelector<HTMLButtonElement>("[data-action='remove-source']")
+    ?.addEventListener("click", () => added.remove());
 }
 
 function escapeHTML(value: string): string {

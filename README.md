@@ -283,6 +283,10 @@ See `docs/OPERATIONS.md` for installation, identity and permission requirements,
 
 The `firewall_plan_built` record lists the expected table, chain, hook, priority, and each timeout set's `default_timeout_ms` and `max_elements`. The `firewall_reconcile_inspect` and `firewall_diagnostics` records list the observed sets and chains. Compare the expected and observed records to diagnose ownership conflicts, such as a set whose observed `default_timeout_ms` is `0` because it was created without a default `timeout` value. Debug records never include raw access-log lines, query strings, credentials, session tokens, or CSRF values. Return the level to `info` after diagnosis to avoid high-volume logging.
 
+## WebUI runtime settings and daemon restart
+
+The WebUI System view lets an administrator edit `nftables.enabled`, the bounded `ingestion` values, and the configured sources, and restart `nginx-guardd.service` without SSH. Changes are validated against the YAML configuration, stored as durable operator overrides in SQLite (migration `0006_runtime_settings`), audited, and applied on the next daemon start; the view reports `restart_required` until then. Enabling `nftables.enabled` makes M3 inspection and planning available but never enables automatic enforcement. The restart control records an audit entry and asks the daemon to exit cleanly; the packaged unit uses `Restart=always` so systemd starts it again. The WebUI process remains unprivileged and never writes the YAML configuration or calls systemd directly. See `docs/OPERATIONS.md`.
+
 ## WebUI design decisions
 
 The WebUI follows `docs/DESIGN.md`:

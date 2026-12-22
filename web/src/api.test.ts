@@ -304,6 +304,101 @@ describe("API client", () => {
     );
   });
 
+  it("requests runtime settings and the service restart route", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            settings: {
+              nftables_enabled: false,
+              nftables_source: "yaml",
+              ingestion: {
+                queue_capacity: 4096,
+                max_record_bytes: 65536,
+                poll_interval_ms: 250,
+                recent_events: 512,
+              },
+              sources: [],
+              restart_required: false,
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            settings: {
+              nftables_enabled: true,
+              nftables_source: "webui",
+              ingestion: {
+                queue_capacity: 256,
+                max_record_bytes: 4096,
+                poll_interval_ms: 50,
+                recent_events: 25,
+              },
+              sources: [],
+              restart_required: true,
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ restarting: true }), { status: 200 }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.settings()).resolves.toMatchObject({
+      settings: { nftables_source: "yaml" },
+    });
+    await expect(
+      api.updateSettings({
+        nftables_enabled: true,
+        ingestion: {
+          queue_capacity: 256,
+          max_record_bytes: 4096,
+          poll_interval_ms: 50,
+          recent_events: 25,
+        },
+        sources: [],
+      }),
+    ).resolves.toMatchObject({ settings: { restart_required: true } });
+    await expect(api.restartService()).resolves.toEqual({ restarting: true });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/v1/settings",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/v1/settings",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          nftables_enabled: true,
+          ingestion: {
+            queue_capacity: 256,
+            max_record_bytes: 4096,
+            poll_interval_ms: 50,
+            recent_events: 25,
+          },
+          sources: [],
+        }),
+      }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/v1/system/restart",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+      }),
+    );
+  });
+
   it("sends the CSRF cookie value only on state-changing typed requests", async () => {
     document.cookie = "nginx_guard_csrf=test-csrf; path=/";
     const fetchMock = vi

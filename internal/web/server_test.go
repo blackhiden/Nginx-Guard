@@ -202,6 +202,21 @@ func TestAuthenticatedHTTPBridgeForwardsOnlyAfterSessionValidation(t *testing.T)
 	}
 }
 
+func TestWebAPIPathAllowsSettingsAndRestartRoutes(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"/api/v1/settings", "/api/v1/system/restart"} {
+		if _, ok := webAPIPath(path); !ok {
+			t.Fatalf("webAPIPath(%q) = false, want true", path)
+		}
+	}
+	for _, path := range []string{"/api/v1/system", "/api/v1/system/stop", "/api/v1/settings/extra"} {
+		if _, ok := webAPIPath(path); ok {
+			t.Fatalf("webAPIPath(%q) = true, want false", path)
+		}
+	}
+}
+
 func TestHTTPBridgeForwardsUpdateStatusAndStreamsBundle(t *testing.T) {
 	t.Parallel()
 

@@ -62,6 +62,8 @@ const (
 	PermissionAuthorizeFirewall Permission = "authorize_firewall"
 	PermissionManageMode        Permission = "manage_mode"
 	PermissionManageUpdates     Permission = "manage_updates"
+	PermissionManageSettings    Permission = "manage_settings"
+	PermissionRestartService    Permission = "restart_service"
 )
 
 // Principal is a verified user and optional session identity suitable for downstream authorization/audit.
@@ -321,7 +323,7 @@ func Authorize(principal Principal, permission Permission) error {
 		if principal.Role == store.RoleAdmin || principal.Role == store.RoleOperator {
 			return nil
 		}
-	case PermissionManageUsers, PermissionAuthorizeFirewall, PermissionManageMode, PermissionManageUpdates:
+	case PermissionManageUsers, PermissionAuthorizeFirewall, PermissionManageMode, PermissionManageUpdates, PermissionManageSettings, PermissionRestartService:
 		if principal.Role == store.RoleAdmin {
 			return nil
 		}

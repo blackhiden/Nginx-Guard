@@ -54,6 +54,7 @@ func run(configPath string) error {
 		return err
 	}
 	defer daemon.Close()
+	daemon.SetRestartFunc(stop)
 	if err := daemon.Start(runtimeContext); err != nil {
 		return err
 	}
