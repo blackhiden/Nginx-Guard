@@ -1,37 +1,37 @@
 {
   "schema_version": 1,
-  "version": "v0.1.4-5",
-  "commit": "a616760d3ef1bb30cdf0776a2ca4c25f5d9555cd",
-  "build_date": "2026-12-23T07:07:20Z",
+  "version": "v0.1.5",
+  "commit": "6c7ddef0a107eef82c291246ba8cf9dea2491d37",
+  "build_date": "2026-12-23T10:33:09Z",
   "channel": "stable",
   "min_schema_version": 1,
-  "max_schema_version": 5,
+  "max_schema_version": 7,
   "arch": "linux/amd64",
   "artifacts": [
     {
       "name": "BUILD-METADATA",
-      "sha256": "b5a22ea0dd04e296a1f65b1d70a399a8cedfe1356aaaad30704797b858661d4d",
-      "size": 97
+      "sha256": "27dead74f2b43383f6657e88e2ddb126ca308966f6a0e8bb2062eaa5b3420be4",
+      "size": 95
     },
     {
       "name": "bin/nginx-guard",
-      "sha256": "3693fbdb7bfb23370a2bf3babbc77ccd3416eaa880be2cec4e45d23a18979d8b",
-      "size": 11149577
+      "sha256": "c17ec54440e5973f2f932957d468c8fa55655eac72e1cca4b38a5554fa3889dc",
+      "size": 11153673
     },
     {
       "name": "bin/nginx-guard-web",
-      "sha256": "0156a4daa0ab2be1b81d8b5a37efde6904e6d1d895d8407f4bb2dcd9053ea02e",
+      "sha256": "fce1a32f4039417c5c4e310a62939f1776c6cc58f7655871b87c938cee9730a0",
       "size": 11084041
     },
     {
       "name": "bin/nginx-guardd",
-      "sha256": "879b33efbbc49c6bc6eb490af07439a9038233754ac0486ffa910ae24fbf5ef4",
-      "size": 13291785
+      "sha256": "50910c74161ca718bbe244f796b71ed629caffb236e8f7268f52502919faa53b",
+      "size": 13488393
     },
     {
       "name": "configs/config.example.yaml",
-      "sha256": "41af0671bd540f93c0badfb565b8aa6bab64242679e269ad32f67f896886218e",
-      "size": 2304
+      "sha256": "9665f8c4cca00714a778cdf94fcf3b72c0193930bb4b4df48502ba1c86f878cb",
+      "size": 2840
     },
     {
       "name": "configs/policies.d/web-abuse-default.example.yaml",
@@ -69,20 +69,20 @@
       "size": 147
     },
     {
-      "name": "web/assets/index-C9xqqI42.js",
-      "sha256": "828a02d292bc3013416c1b525f81566af3970c3cd8f37c9cc3f4175dcd743440",
-      "size": 55180
+      "name": "web/assets/index-A8w8HZ8j.css",
+      "sha256": "22041734c3db6d71e9c805dd5dae08267ba3eae51149effcb9b7e984a82d0911",
+      "size": 21519
     },
     {
-      "name": "web/assets/index-CTfphAWl.css",
-      "sha256": "9fa06b0047617143765307aeb5b89da872edad116de3f0e06deaed6b1b724a71",
-      "size": 20402
+      "name": "web/assets/index-DcOjEPVt.js",
+      "sha256": "b3ff5a6aa04cdd1de3b75e4b8ef232d1108bc6c619bc6bcb6eab96e5adc95b76",
+      "size": 57979
     },
     {
       "name": "web/index.html",
-      "sha256": "7a28df8559260624ac85b37b681184588ec9031acca464c51f61fd4b7df2c84e",
+      "sha256": "9057c039e2efb69b9fc9ec589e354392df3cee840b02c53961b5e8789acacb45",
       "size": 445
     }
   ],
-  "signature": "iMfy4U5VgQ50OmpOKTcIo4hemiQSUYKdBshuGKWPmJg0KfAIcHzKnECL/eCyouXxGtaPH/7+4kS3cPu7Zs/fAg=="
+  "signature": "m+frHUPWT79L9fbGD+af65c1fM3DN1029jVWdt/IYlLF6RCnVH2HnOcRIPFH2WUI7G9HSxjfgAvjMT/NsbvNDA=="
 }
