@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "version": "v0.1.4-4",
-  "commit": "40d479be5f73fec04e8d4faf58ef475d8eddedb4",
-  "build_date": "2026-12-23T06:27:08Z",
+  "version": "v0.1.4-5",
+  "commit": "a616760d3ef1bb30cdf0776a2ca4c25f5d9555cd",
+  "build_date": "2026-12-23T07:07:20Z",
   "channel": "stable",
   "min_schema_version": 1,
   "max_schema_version": 5,
@@ -10,22 +10,22 @@
   "artifacts": [
     {
       "name": "BUILD-METADATA",
-      "sha256": "ffaae40c92a89563a11c57b1db5c8fe00c5481f6cf15a8e84bb43df1688ad4c0",
+      "sha256": "b5a22ea0dd04e296a1f65b1d70a399a8cedfe1356aaaad30704797b858661d4d",
       "size": 97
     },
     {
       "name": "bin/nginx-guard",
-      "sha256": "095f4b3aa05f4594917b7ea7deffc412c5baa5c119573fe7f9811d0376b8a288",
+      "sha256": "3693fbdb7bfb23370a2bf3babbc77ccd3416eaa880be2cec4e45d23a18979d8b",
       "size": 11149577
     },
     {
       "name": "bin/nginx-guard-web",
-      "sha256": "db884eb5f40221ab5555d7e0390273ce42a5f7bf6c54a2aef08a435ec70d4f1c",
+      "sha256": "0156a4daa0ab2be1b81d8b5a37efde6904e6d1d895d8407f4bb2dcd9053ea02e",
       "size": 11084041
     },
     {
       "name": "bin/nginx-guardd",
-      "sha256": "db49a72d344aa9a34e1dcebe9b787ac626b8d4487c36020780fbdd5c5015cdda",
+      "sha256": "879b33efbbc49c6bc6eb490af07439a9038233754ac0486ffa910ae24fbf5ef4",
       "size": 13291785
     },
     {
@@ -69,20 +69,20 @@
       "size": 147
     },
     {
+      "name": "web/assets/index-C9xqqI42.js",
+      "sha256": "828a02d292bc3013416c1b525f81566af3970c3cd8f37c9cc3f4175dcd743440",
+      "size": 55180
+    },
+    {
       "name": "web/assets/index-CTfphAWl.css",
       "sha256": "9fa06b0047617143765307aeb5b89da872edad116de3f0e06deaed6b1b724a71",
       "size": 20402
     },
     {
-      "name": "web/assets/index-D04Olhmu.js",
-      "sha256": "bb06b25d008fec65d9826d4828bc6f97a1464eb85cd68f2202b6933890352898",
-      "size": 53811
-    },
-    {
       "name": "web/index.html",
-      "sha256": "5bd82f96361f70a7cd5ebe24d5ceaed3cb7c02789a40957042dc1754b2cf67c2",
+      "sha256": "7a28df8559260624ac85b37b681184588ec9031acca464c51f61fd4b7df2c84e",
       "size": 445
     }
   ],
-  "signature": "OU9Opo+vJPGP9pxBX2EY+ebiC4KbQNiViXfeiTfZamBLTr+DQQUzqMYP++98MtVf8nf6Cm+FvqvF9YjPk2DjCw=="
+  "signature": "iMfy4U5VgQ50OmpOKTcIo4hemiQSUYKdBshuGKWPmJg0KfAIcHzKnECL/eCyouXxGtaPH/7+4kS3cPu7Zs/fAg=="
 }
