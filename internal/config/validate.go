@@ -307,10 +307,21 @@ func validateUpdate(update UpdateConfig) error {
 		return nil
 	}
 	var validationErrors []error
-	if update.ManifestURL == "" {
-		validationErrors = append(validationErrors, errors.New("update.manifest_url is required when update.enabled is true"))
-	} else if !validManifestSource(update.ManifestURL) {
-		validationErrors = append(validationErrors, errors.New("update.manifest_url must be an https URL or an absolute file path"))
+	onlineConfigured := update.ManifestURL != "" || update.PublicKey != ""
+	if update.SourceBuild.Enabled {
+		validationErrors = append(validationErrors, validateSourceBuild(update.SourceBuild)...)
+	}
+	if !update.SourceBuild.Enabled || onlineConfigured {
+		if update.ManifestURL == "" {
+			validationErrors = append(validationErrors, errors.New("update.manifest_url is required when update.enabled is true"))
+		} else if !validManifestSource(update.ManifestURL) {
+			validationErrors = append(validationErrors, errors.New("update.manifest_url must be an https URL or an absolute file path"))
+		}
+		if update.PublicKey == "" {
+			validationErrors = append(validationErrors, errors.New("update.public_key is required when update.enabled is true"))
+		} else if !validEd25519PublicKey(update.PublicKey) {
+			validationErrors = append(validationErrors, errors.New("update.public_key must be a base64 Ed25519 public key"))
+		}
 	}
 	if !oneOf(update.Channel, "stable", "prerelease") {
 		validationErrors = append(validationErrors, errors.New("update.channel must be stable or prerelease"))
@@ -330,12 +341,54 @@ func validateUpdate(update UpdateConfig) error {
 	if update.CheckInterval < time.Minute || update.CheckInterval > 24*time.Hour {
 		validationErrors = append(validationErrors, errors.New("update.check_interval must be between 1m and 24h"))
 	}
-	if update.PublicKey == "" {
-		validationErrors = append(validationErrors, errors.New("update.public_key is required when update.enabled is true"))
-	} else if !validEd25519PublicKey(update.PublicKey) {
-		validationErrors = append(validationErrors, errors.New("update.public_key must be a base64 Ed25519 public key"))
-	}
 	return errors.Join(validationErrors...)
+}
+
+func validateSourceBuild(source SourceBuildConfig) []error {
+	var validationErrors []error
+	if source.RepositoryURL == "" {
+		validationErrors = append(validationErrors, errors.New("update.source_build.repository_url is required when source build is enabled"))
+	} else if !validHTTPSURL(source.RepositoryURL) {
+		validationErrors = append(validationErrors, errors.New("update.source_build.repository_url must be an https URL"))
+	}
+	if !validGitBranch(source.Branch) {
+		validationErrors = append(validationErrors, errors.New("update.source_build.branch must be a safe branch name"))
+	}
+	if source.BuildTimeout < time.Minute || source.BuildTimeout > 2*time.Hour {
+		validationErrors = append(validationErrors, errors.New("update.source_build.build_timeout must be between 1m and 2h"))
+	}
+	return validationErrors
+}
+
+func validHTTPSURL(value string) bool {
+	if !strings.HasPrefix(value, "https://") {
+		return false
+	}
+	parsed, err := url.Parse(value)
+	return err == nil && parsed.Host != "" && parsed.User == nil
+}
+
+func validGitBranch(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	if strings.HasPrefix(value, "-") || strings.HasPrefix(value, "/") || strings.HasSuffix(value, "/") {
+		return false
+	}
+	if strings.Contains(value, "..") || strings.Contains(value, "//") {
+		return false
+	}
+	for _, character := range value {
+		switch {
+		case character >= 'a' && character <= 'z':
+		case character >= 'A' && character <= 'Z':
+		case character >= '0' && character <= '9':
+		case character == '.' || character == '_' || character == '-' || character == '/':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func validManifestSource(value string) bool {

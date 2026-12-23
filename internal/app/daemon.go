@@ -394,6 +394,11 @@ func (daemon *Daemon) AutoUpdate(ctx context.Context, actor mitigation.Actor, re
 	return daemon.updateService.AutoUpdate(ctx, actor, requestID, confirm)
 }
 
+// SourceBuild fetches, builds, stages, and authorizes a source-built update.
+func (daemon *Daemon) SourceBuild(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateAutoResult, error) {
+	return daemon.updateService.SourceBuild(ctx, actor, requestID, confirm)
+}
+
 // EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.
 func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitigation.Actor, requestID string) error {
 	if !daemon.firewallOn || daemon.disabler == nil {
@@ -898,6 +903,13 @@ func (daemon *Daemon) FirewallStatus(ctx context.Context) firewall.Status {
 	if err != nil {
 		daemon.logger.Debug("firewall_inspect_failed", slog.String("error", err.Error()))
 		return firewall.UnavailableStatus()
+	}
+	if status.Table.Ownership == firewall.OwnershipCandidate {
+		if fingerprint, fingerprintErr := daemon.firewallPlan.Fingerprint(); fingerprintErr == nil {
+			if authorized, authErr := daemon.repositories.Firewalls.IsAuthorized(ctx, fingerprint); authErr == nil && authorized {
+				status.Table.Detail = "the table matches the M3 structural signature and the current plan is authorized for typed mutations"
+			}
+		}
 	}
 	return status
 }

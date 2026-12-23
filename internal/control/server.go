@@ -118,6 +118,10 @@ type updateAutoService interface {
 	AutoUpdate(context.Context, mitigation.Actor, string, bool) (app.UpdateAutoResult, error)
 }
 
+type updateSourceService interface {
+	SourceBuild(context.Context, mitigation.Actor, string, bool) (app.UpdateAutoResult, error)
+}
+
 type settingsService interface {
 	RuntimeSettings(context.Context) (app.RuntimeSettingsView, error)
 }
@@ -1016,6 +1020,42 @@ func registerUpdateRoutes(mux *http.ServeMux, service ReadService, policy PeerPo
 		}
 		writeJSON(writer, http.StatusOK, UpdateAutoResponse{Auto: result})
 	})
+	mux.HandleFunc(updatePath+"/source", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		sourceService, ok := service.(updateSourceService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageUpdates)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		var body UpdateSourceRequest
+		if err := decodeJSON(request, &body); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		if !body.Confirm {
+			writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
+			return
+		}
+		result, err := sourceService.SourceBuild(request.Context(), actor, requestID(request), body.Confirm)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateSourceResponse{Source: result})
+	})
 }
 
 func registerSettingsRoutes(mux *http.ServeMux, service ReadService, policy PeerPolicy) {
@@ -1317,6 +1357,8 @@ func writeOperationError(writer http.ResponseWriter, err error) {
 		writeError(writer, http.StatusNotFound, "not_found", stableMessage("not_found"))
 	case errors.Is(err, app.ErrUpdateDisabled):
 		writeError(writer, http.StatusConflict, "update_disabled", stableMessage("update_disabled"))
+	case errors.Is(err, app.ErrSourceBuildDisabled):
+		writeError(writer, http.StatusConflict, "source_build_disabled", stableMessage("source_build_disabled"))
 	case errors.Is(err, app.ErrUpdateConfirmationRequired):
 		writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
 	case errors.Is(err, app.ErrUpdateNotStaged):
@@ -1366,6 +1408,8 @@ func stableMessage(code string) string {
 		return "the requested record was not found"
 	case "update_disabled":
 		return "the update feature is not enabled"
+	case "source_build_disabled":
+		return "the source build update mode is not enabled"
 	case "confirmation_required":
 		return "explicit confirmation is required"
 	case "update_not_staged":

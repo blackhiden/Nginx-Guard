@@ -268,6 +268,16 @@ type UpdateAutoResponse struct {
 	Auto app.UpdateAutoResult `json:"auto"`
 }
 
+// UpdateSourceRequest requests an explicit administrator-confirmed source build update.
+type UpdateSourceRequest struct {
+	Confirm bool `json:"confirm"`
+}
+
+// UpdateSourceResponse returns the bounded result of a source build update request.
+type UpdateSourceResponse struct {
+	Source app.UpdateAutoResult `json:"source"`
+}
+
 // RuntimeSettingsResponse returns the effective operator-managed configuration.
 type RuntimeSettingsResponse struct {
 	Settings app.RuntimeSettingsView `json:"settings"`

@@ -38,6 +38,8 @@ const (
 	UpdateStateIdle        = "idle"
 	UpdateStateChecking    = "checking"
 	UpdateStateAvailable   = "available"
+	UpdateStateFetching    = "fetching"
+	UpdateStateBuilding    = "building"
 	UpdateStateDownloading = "downloading"
 	UpdateStateStaged      = "staged"
 	UpdateStateApplying    = "applying"

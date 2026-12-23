@@ -919,8 +919,8 @@ func (marker AuthorizationMarker) Validate() error {
 	if marker.SchemaVersion != AuthorizationMarkerSchemaVersion {
 		validationErrors = append(validationErrors, fmt.Errorf("schema_version must be %d", AuthorizationMarkerSchemaVersion))
 	}
-	if marker.Operation != OperationApply && marker.Operation != OperationRollback {
-		validationErrors = append(validationErrors, fmt.Errorf("operation must be %q or %q", OperationApply, OperationRollback))
+	if marker.Operation != OperationApply && marker.Operation != OperationRollback && marker.Operation != OperationSourceApply {
+		validationErrors = append(validationErrors, fmt.Errorf("operation must be %q, %q, or %q", OperationApply, OperationRollback, OperationSourceApply))
 	}
 	if !validVersion(marker.Version) {
 		validationErrors = append(validationErrors, errors.New("version must be a semantic version"))
@@ -1108,6 +1108,20 @@ func (executor *Executor) Verify(ctx context.Context) (AuthorizationMarker, Veri
 		return AuthorizationMarker{}, VerifiedBundle{}, errors.New("staged bundle path is not a directory")
 	}
 
+	if marker.Operation == OperationSourceApply {
+		verified, err := VerifySourceStagedBundle(stagedDir, executor.limits)
+		if err != nil {
+			return AuthorizationMarker{}, VerifiedBundle{}, err
+		}
+		if verified.Version != marker.Version {
+			return AuthorizationMarker{}, VerifiedBundle{}, errors.New("source-build manifest version does not match the authorization marker")
+		}
+		if verified.ManifestHash != marker.ManifestHash {
+			return AuthorizationMarker{}, VerifiedBundle{}, errors.New("source-build manifest hash does not match the authorization marker")
+		}
+		return marker, verified, nil
+	}
+
 	stagedMarkerContents, err := readBoundedFile(filepath.Join(stagedDir, StagedMarkerName), executor.maxManifestBytes, executor.readFile)
 	if err != nil {
 		return AuthorizationMarker{}, VerifiedBundle{}, fmt.Errorf("read staged marker: %w", err)
@@ -1176,7 +1190,7 @@ func (executor *Executor) Execute(ctx context.Context) (VerifiedBundle, error) {
 		return VerifiedBundle{}, err
 	}
 	switch marker.Operation {
-	case OperationApply:
+	case OperationApply, OperationSourceApply:
 		if executor.applier == nil {
 			return verified, ErrApplyNotImplemented
 		}

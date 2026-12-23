@@ -294,6 +294,41 @@ update:
 	}
 }
 
+func TestValidateUpdateSourceBuild(t *testing.T) {
+	t.Parallel()
+
+	base := validConfiguration + `
+update:
+  enabled: true
+  channel: stable
+  staging_dir: /var/lib/nginx-guard/updates
+  max_bundle_bytes: 268435456
+  max_manifest_bytes: 1048576
+  check_interval: 6h
+  source_build:
+    enabled: true
+    repository_url: https://github.com/blackhiden/Nginx-Guard.git
+    branch: main
+    build_timeout: 30m
+`
+	if _, err := Parse([]byte(base)); err != nil {
+		t.Fatalf("Parse() rejected valid source build configuration: %v", err)
+	}
+
+	cases := map[string][2]string{
+		"missing repository":  {"    repository_url: https://github.com/blackhiden/Nginx-Guard.git", "    repository_url: \"\""},
+		"insecure repository": {"    repository_url: https://github.com/blackhiden/Nginx-Guard.git", "    repository_url: http://github.com/blackhiden/Nginx-Guard.git"},
+		"unsafe branch":       {"    branch: main", "    branch: -main"},
+		"short timeout":       {"    build_timeout: 30m", "    build_timeout: 1s"},
+	}
+	for name, replacement := range cases {
+		input := strings.Replace(base, replacement[0], replacement[1], 1)
+		if _, err := Parse([]byte(input)); err == nil {
+			t.Errorf("%s: Parse() accepted invalid source build configuration", name)
+		}
+	}
+}
+
 func TestExampleConfigurationValidates(t *testing.T) {
 	t.Parallel()
 

@@ -183,9 +183,16 @@ update:
   check_interval: 6h
   public_key: "" # base64 Ed25519 release public key
   allow_prerelease: false
+  source_build:
+    enabled: false
+    repository_url: https://github.com/blackhiden/Nginx-Guard.git
+    branch: main
+    build_timeout: 30m
 ```
 
 Enabling the feature requires an HTTPS (or absolute local) manifest source and a base64 Ed25519 public key. The daemon pins the public key in `update.public_key`; the helper reads the matching key from the fixed root-owned `/etc/nginx-guard/update-public-key`. Releases are described by a signed `release.json` and a detached `release.json.sig`; checksum-only verification is never accepted. The apply procedure backs up the database, installs into a versioned layout, flips the `current` symlinks, restarts the daemon, waits for `/readyz`, then starts the WebUI; a failed readiness check rolls back automatically. Migrations are forward-only and rollback restores binaries only. The release bundle and Debian installer do not yet package the helper, its units, or the public-key file, so install them separately until packaging is added. See `docs/OPERATIONS.md`, `docs/RELEASE.md`, `docs/SPECIFICATION.md` §15/§16, and `docs/MERGE-PRESERVATION.md`.
+
+The WebUI Updates view offers two administrator update methods. **Online update** ("Update now") checks the configured signed manifest, downloads and verifies the release bundle, stages it, and authorizes the privileged helper. **Fetch and build** ("Fetch & build") is an opt-in second method (`update.source_build.enabled: true`): the daemon fetches the configured HTTPS repository and branch (default `https://github.com/blackhiden/Nginx-Guard.git`, branch `main`), builds the three binaries and WebUI assets with fixed `git`, `go`, and `pnpm` commands, stages the result with a `source-build.json` manifest and artifact checksums, and authorizes the helper with a `source_apply` marker. The host must have `git`, Go (matching `go.mod`), Node.js, and pnpm installed, and the daemon's systemd sandbox must be able to run them under `/var/lib/nginx-guard/updates`. Fetch and build is a separate trust path: it does not verify the Ed25519 release signature and instead trusts the configured repository, branch, and host build toolchain. Both methods show a bounded progress bar in the WebUI and use the same backup, versioned-layout, readiness-gated apply, and rollback procedure.
 
 ## M4 manual mitigation workflow
 

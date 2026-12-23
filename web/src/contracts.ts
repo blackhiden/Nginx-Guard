@@ -283,8 +283,17 @@ export interface UpdateHistory {
   detail?: string;
 }
 
+export interface UpdateProgress {
+  stage: string;
+  percent: number;
+  message?: string;
+  updated_at: string;
+}
+
 export interface UpdateStatus {
   enabled: boolean;
+  online_available: boolean;
+  source_build_available: boolean;
   state: string;
   current_version: string;
   staged_version?: string;
@@ -292,6 +301,7 @@ export interface UpdateStatus {
   last_check_at?: string;
   last_error?: string;
   last_error_code?: string;
+  progress?: UpdateProgress;
   updated_at: string;
   history?: UpdateHistory[];
 }
@@ -444,4 +454,8 @@ export interface FirewallAuthorizationResponse {
 
 export interface UpdateAutoResponse {
   auto: { state: string };
+}
+
+export interface UpdateSourceResponse {
+  source: { state: string };
 }

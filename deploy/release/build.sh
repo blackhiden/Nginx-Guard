@@ -7,7 +7,7 @@ date=${NGINX_GUARD_BUILD_DATE:-unknown}
 channel=${NGINX_GUARD_CHANNEL:-stable}
 arch=${NGINX_GUARD_ARCH:-linux/amd64}
 min_schema=${NGINX_GUARD_MIN_SCHEMA:-1}
-max_schema=${NGINX_GUARD_MAX_SCHEMA:-5}
+max_schema=${NGINX_GUARD_MAX_SCHEMA:-7}
 ldflags="-s -w -X github.com/nginx-guard/nginx-guard/internal/build.Version=${version}"
 
 rm -rf dist

@@ -28,6 +28,7 @@ import type {
   FirewallAuthorizationResponse,
   FirewallStatus,
   UpdateAutoResponse,
+  UpdateSourceResponse,
 } from "./contracts";
 
 export class APIError extends Error {
@@ -234,6 +235,10 @@ export const api = {
     }),
   autoUpdate: () =>
     request<UpdateAutoResponse>("POST", "/api/v1/update/auto", {
+      confirm: true,
+    }),
+  sourceBuildUpdate: () =>
+    request<UpdateSourceResponse>("POST", "/api/v1/update/source", {
       confirm: true,
     }),
   settings: (signal?: AbortSignal) =>

@@ -322,6 +322,12 @@ func (client *Client) AutoUpdate(ctx context.Context, request UpdateAutoRequest)
 	return response, client.request(ctx, http.MethodPost, updatePath+"/auto", request, &response)
 }
 
+// SourceBuild requests an explicit administrator-confirmed source build update.
+func (client *Client) SourceBuild(ctx context.Context, request UpdateSourceRequest) (UpdateSourceResponse, error) {
+	var response UpdateSourceResponse
+	return response, client.request(ctx, http.MethodPost, updatePath+"/source", request, &response)
+}
+
 // RuntimeSettings retrieves the effective operator-managed configuration.
 func (client *Client) RuntimeSettings(ctx context.Context) (RuntimeSettingsResponse, error) {
 	var response RuntimeSettingsResponse
@@ -434,7 +440,7 @@ func allowedForwardPath(path string) bool {
 		automaticPath, reconcilePath, automaticPath + "/rollback",
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize", firewallPath + "/provision",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
-		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback", updatePath + "/auto",
+		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback", updatePath + "/auto", updatePath + "/source",
 		settingsPath, systemPath + "/restart",
 		authPath + "/login", authPath + "/session", authPath + "/logout":
 		return true

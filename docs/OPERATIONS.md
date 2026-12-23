@@ -24,6 +24,8 @@ The System view's ingestion check names each degraded source with its stable err
 
 The Updates view offers an "Update now" button for administrators. It checks the configured manifest, downloads the release bundle from the conventional location next to the manifest source (`nginx-guard-<version>-<arch>.tar.gz`), verifies and stages it, and authorizes the privileged helper to apply it. The download uses the same HTTPS-only, host-restricted redirect policy as the manifest and is bounded by `update.max_bundle_bytes`. Manual bundle staging remains available as an optional fallback for local or air-gapped bundles.
 
+The Updates view also offers an opt-in "Fetch & build" button when `update.source_build.enabled` is true. The daemon fetches the configured repository and branch (default `https://github.com/blackhiden/Nginx-Guard.git`, branch `main`), builds the release with fixed `git`, `go`, and `pnpm` commands, stages it with a `source-build.json` manifest, and authorizes the privileged helper with a `source_apply` marker. The host must provide `git`, Go, Node.js, and pnpm, and the daemon's systemd sandbox must allow the build under `/var/lib/nginx-guard/updates`. This mode does not use the signed release manifest; it trusts the configured repository, branch, and build toolchain. Both update methods show a bounded progress bar and use the same backup, versioned-layout, readiness-gated apply, and rollback procedure.
+
 ## Target-host restrictions
 
 - Run the daemon only on a validated Linux host where the Nginx logged client address is the address visible at the intended nftables input hook.

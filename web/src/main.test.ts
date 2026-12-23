@@ -1046,6 +1046,80 @@ describe("authenticated WebUI", () => {
     );
   });
 
+  it("lets an administrator start a fetch and build update and shows progress", async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    let updateState = "idle";
+    const fetchMock = vi.fn((input: string) => {
+      if (input === "/api/v1/auth/session")
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "admin",
+              username: "admin",
+              role: "admin",
+              session_id: "session",
+            },
+          }),
+        );
+      if (input === "/api/v1/update/source") {
+        updateState = "fetching";
+        return Promise.resolve(response({ source: { state: "fetching" } }));
+      }
+      if (input === "/api/v1/update")
+        return Promise.resolve(
+          response({
+            update: {
+              enabled: true,
+              online_available: true,
+              source_build_available: true,
+              state: updateState,
+              current_version: "v1.0.0",
+              channel: "stable",
+              progress: {
+                stage: "building",
+                percent: 55,
+                message: "Building WebUI assets",
+                updated_at: "2026-12-13T00:00:00Z",
+              },
+              updated_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+        );
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    await import("./main");
+    await vi.advanceTimersByTimeAsync(0);
+    window.location.hash = "#/update";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.textContent).toContain("FETCH AND BUILD");
+    expect(document.body.textContent).toContain("55%");
+    expect(document.body.textContent).toContain("Building WebUI assets");
+    const progressBar = document.querySelector("[role='progressbar']");
+    if (!progressBar) throw new Error("update progress bar missing");
+    expect(progressBar.getAttribute("aria-valuenow")).toBe("55");
+
+    const sourceButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='source-build-update']",
+    );
+    if (!sourceButton) throw new Error("source build button missing");
+    expect(sourceButton.disabled).toBe(false);
+    sourceButton.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/update/source",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(document.body.textContent).toContain(
+      "Source build update started (fetching)",
+    );
+  });
+
   it("shows the specific source error detail for a degraded ingestion source", async () => {
     document.body.innerHTML = '<div id="app"></div>';
     const fetchMock = vi.fn((input: string) => {
@@ -1111,7 +1185,7 @@ describe("authenticated WebUI", () => {
       table: {
         ownership: "structural_candidate",
         detail:
-          "the table matches the M3 structural signature; mutation remains disabled until a later ownership protocol authorizes it",
+          "the table matches the M3 structural signature; typed mutations require an explicit plan authorization",
       },
     };
     const plan = {

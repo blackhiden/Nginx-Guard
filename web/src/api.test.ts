@@ -476,6 +476,26 @@ describe("API client", () => {
     );
   });
 
+  it("requests a confirmed source build update", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ source: { state: "fetching" } }), {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.sourceBuildUpdate()).resolves.toEqual({
+      source: { state: "fetching" },
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/update/source",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+      }),
+    );
+  });
+
   it("authorizes the current firewall plan", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ plan_fingerprint: "fingerprint" }), {

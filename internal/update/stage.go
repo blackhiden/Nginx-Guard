@@ -209,7 +209,14 @@ func (stager *Stager) Stage(ctx context.Context, manifest Manifest, bundle io.Re
 
 // commit atomically renames the temporary directory into the versioned layout.
 func (stager *Stager) commit(tempDir, version string) (string, error) {
-	finalDir := filepath.Join(stager.stagingDir, stagedVersionsDir, version)
+	return commitStagedDir(stager.stagingDir, tempDir, version)
+}
+
+// commitStagedDir atomically renames a temporary bundle directory into the
+// versioned staging layout. It preserves an existing version directory until
+// the new directory is committed and restores it on failure.
+func commitStagedDir(stagingDir, tempDir, version string) (string, error) {
+	finalDir := filepath.Join(stagingDir, stagedVersionsDir, version)
 	if err := os.MkdirAll(filepath.Dir(finalDir), 0o750); err != nil {
 		return "", fmt.Errorf("create versions directory: %w", err)
 	}

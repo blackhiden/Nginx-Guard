@@ -478,13 +478,19 @@ Avoid labels containing IP addresses, full URIs, user-agent strings, or other un
 
 ## 15. Self-update and release lifecycle
 
-The self-update feature is a bounded domain (`internal/update`, `cmd/nginx-guard-update`, `deploy/update/`, migration `0005_update_state`) that lets an authorized administrator check for, download, verify, stage, apply, and roll back a complete signed release without manually reinstalling. It preserves the daemon-only privilege model and the safe-defaults rule (`update.enabled: false`).
+The self-update feature is a bounded domain (`internal/update`, `cmd/nginx-guard-update`, `deploy/update/`, migrations `0005_update_state` and `0007_update_source_build`) that lets an authorized administrator check for, download, verify, stage, apply, and roll back a complete signed release without manually reinstalling. It preserves the daemon-only privilege model and the safe-defaults rule (`update.enabled: false`).
 
 ### Trust boundary
 
 - The daemon performs check, download, verification, and staging because it owns `/var/lib/nginx-guard` and the audit trail. It gains an outbound HTTPS client only for the configured manifest URL; this is a new, explicitly configured trust boundary.
 - File replacement and service restart require root and run in a separate `nginx-guard-update` helper invoked by a root-owned systemd oneshot unit. The daemon authorizes the apply and writes a bounded authorization marker; the helper re-verifies the marker and bundle before acting.
 - The WebUI process never gains root or `CAP_NET_ADMIN`. The CLI and WebUI request an apply through the daemon; the daemon never executes the apply itself and never accepts arbitrary shell commands or filesystem paths.
+
+### Source build mode (opt-in)
+
+`update.source_build.enabled` adds a second, explicitly opt-in update method. The daemon fetches the configured HTTPS repository and branch (default `https://github.com/blackhiden/Nginx-Guard.git`, branch `main`), builds the three binaries and WebUI assets with fixed commands and fixed arguments (`git`, `go`, `pnpm`), packages the release layout, writes a `source-build.json` manifest with every artifact checksum, and stages the result under `update.staging_dir/versions/<version>`. It then writes a `source_apply` authorization marker and the root helper installs the staged bundle through the same backup, versioned-layout, readiness-gated apply, and rollback procedure.
+
+This mode is a separate trust path from the signed release manifest. It does not verify an Ed25519 release signature; it trusts the configured repository, branch, and host build toolchain instead. The helper still verifies the marker freshness, the source-build manifest hash, and every artifact checksum, and it still refuses unexpected files, symlinks, and oversized bundles. Enabling the mode is an explicit operator decision and is disabled by default. The daemon runs the build as its unprivileged user under its existing systemd sandbox; the WebUI never runs build tools and never gains privilege. The build environment sets `NODE_OPTIONS=--jitless` so the WebUI build works under `MemoryDenyWriteExecute=yes`, and keeps all caches under the staging directory.
 
 ### Authorization marker
 
