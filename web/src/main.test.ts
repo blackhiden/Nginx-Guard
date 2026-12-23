@@ -1046,14 +1046,76 @@ describe("authenticated WebUI", () => {
     );
   });
 
+  it("shows the specific source error detail for a degraded ingestion source", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    const fetchMock = vi.fn((input: string) => {
+      if (input === "/api/v1/auth/session")
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "viewer",
+              username: "viewer",
+              role: "viewer",
+              session_id: "session",
+            },
+          }),
+        );
+      if (input === "/api/v1/sources")
+        return Promise.resolve(
+          response({
+            sources: [
+              {
+                id: "nginx-main",
+                topology: "observe_only",
+                enabled: true,
+                state: "degraded",
+                offset: 0,
+                events_total: 0,
+                decisions_total: 0,
+                recommendations_total: 0,
+                invalid_total: 0,
+                dropped_total: 0,
+                read_errors_total: 3,
+                oversized_total: 0,
+                rotations_total: 0,
+                truncations_total: 0,
+                last_error_code: "source_not_found",
+                last_error_detail:
+                  "open /var/log/nginx/nginx-guard.json: no such file or directory",
+                last_error_at: "2026-12-22T21:00:00Z",
+              },
+            ],
+          }),
+        );
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("viewer · viewer"),
+    );
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("source_not_found"),
+    );
+    expect(document.body.textContent).toContain("no such file or directory");
+  });
+
   it("lets an administrator create the owned nftables foundation when the table is absent", async () => {
     document.body.innerHTML = '<div id="app"></div>';
     document.cookie = "nginx_guard_csrf=test-csrf; path=/";
     const firewallStatus = {
-      state: "ready",
+      state: "review_required",
       read_only: true,
       mutation_allowed: false,
       table: { ownership: "absent", detail: "the dedicated table is absent" },
+      conflicts: [
+        {
+          code: "no_eligible_direct_sources",
+          severity: "warning",
+          detail: "no enabled direct source is eligible",
+        },
+      ],
     };
     const plan = {
       result: {
@@ -1127,6 +1189,7 @@ describe("authenticated WebUI", () => {
         "Create owned nftables foundation",
       ),
     );
+    expect(document.body.textContent).toContain("no_eligible_direct_sources");
     const button = document.querySelector<HTMLButtonElement>(
       "[data-action='provision-firewall']",
     );

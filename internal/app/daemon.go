@@ -447,8 +447,8 @@ func (daemon *Daemon) ProvisionFirewallFoundation(ctx context.Context, actor mit
 		return errors.New("the reviewed firewall plan fingerprint does not match the current plan")
 	}
 	status := daemon.FirewallStatus(ctx)
-	if status.Table.Ownership != firewall.OwnershipAbsent || status.State != "ready" {
-		return errors.New("the firewall foundation is not absent and ready for safe provisioning")
+	if status.Table.Ownership != firewall.OwnershipAbsent || (status.State != "ready" && status.State != "review_required") {
+		return errors.New("the firewall foundation is not absent and safe for provisioning")
 	}
 	now := time.Now().UTC()
 	if err := daemon.recordFirewallAudit(ctx, actor, now, "firewall.provision.pending", currentFingerprint, "approved creation of an absent typed foundation", requestID); err != nil {
@@ -931,6 +931,7 @@ func (daemon *Daemon) Sources(_ context.Context) ([]SourceStatus, error) {
 			TruncationsTotal: health.TruncationsTotal,
 			LastEventAt:      lastEventAt,
 			LastErrorCode:    health.LastErrorCode,
+			LastErrorDetail:  health.LastErrorDetail,
 			LastErrorAt:      lastErrorAt,
 		})
 	}
@@ -1515,12 +1516,46 @@ func (daemon *Daemon) ingestionDiagnosticDetail() string {
 	case "running":
 		return "bounded source tailers and parser worker are running"
 	case "degraded":
-		return "one or more source readers have temporary errors"
+		return daemon.degradedSourcesDetail()
 	case "starting":
 		return "source workers are starting"
 	default:
 		return "source ingestion has not started"
 	}
+}
+
+// degradedSourcesDetail names each degraded source with its stable error code,
+// bounded error detail, and last error time so an operator can diagnose the
+// failure without reading daemon logs.
+func (daemon *Daemon) degradedSourcesDetail() string {
+	daemon.mu.RLock()
+	defer daemon.mu.RUnlock()
+	parts := make([]string, 0, 4)
+	for _, configured := range daemon.configuration.Sources {
+		health := daemon.sources[configured.ID]
+		if health.State != "degraded" {
+			continue
+		}
+		part := fmt.Sprintf("source %s: %s", configured.ID, health.LastErrorCode)
+		if health.LastErrorDetail != "" {
+			part += " (" + health.LastErrorDetail + ")"
+		}
+		if !health.LastErrorAt.IsZero() {
+			part += " at " + health.LastErrorAt.UTC().Format(time.RFC3339)
+		}
+		parts = append(parts, part)
+		if len(parts) == 4 {
+			break
+		}
+	}
+	if len(parts) == 0 {
+		return "one or more source readers have temporary errors"
+	}
+	detail := "degraded source readers: " + strings.Join(parts, "; ")
+	if len(detail) > 512 {
+		detail = detail[:512]
+	}
+	return detail
 }
 
 func (daemon *Daemon) threatIntelligenceStatus() ThreatIntelligenceStatus {

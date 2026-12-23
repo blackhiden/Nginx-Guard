@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nginx-guard/nginx-guard/internal/config"
 	"github.com/nginx-guard/nginx-guard/internal/mitigation"
+	"github.com/nginx-guard/nginx-guard/internal/source"
 	"github.com/nginx-guard/nginx-guard/internal/store"
 )
 
@@ -186,6 +188,37 @@ func TestRequestRestartUnavailableWithoutHook(t *testing.T) {
 
 	if err := daemon.RequestRestart(context.Background(), mitigation.Actor{ID: "user:admin"}, "request-5", true); !errors.Is(err, ErrRestartUnavailable) {
 		t.Fatalf("RequestRestart() error = %v, want ErrRestartUnavailable", err)
+	}
+}
+
+func TestIngestionDiagnosticDetailNamesDegradedSources(t *testing.T) {
+	t.Parallel()
+
+	daemon, err := New(context.Background(), validSettingsTestConfiguration(t))
+	if err != nil {
+		t.Fatalf("New() returned an error: %v", err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+
+	daemon.mu.Lock()
+	daemon.started = true
+	daemon.sources["nginx-main"] = source.Health{
+		SourceID:        "nginx-main",
+		State:           "degraded",
+		LastErrorCode:   "source_not_found",
+		LastErrorDetail: "open /var/log/nginx/access.json: no such file or directory",
+		LastErrorAt:     time.Date(2026, 12, 22, 21, 0, 0, 0, time.UTC),
+	}
+	daemon.mu.Unlock()
+
+	if state := daemon.ingestionDiagnosticState(); state != "warn" {
+		t.Fatalf("ingestionDiagnosticState() = %q, want warn", state)
+	}
+	detail := daemon.ingestionDiagnosticDetail()
+	for _, want := range []string{"nginx-main", "source_not_found", "no such file or directory", "2026-12-22T21:00:00Z"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("ingestionDiagnosticDetail() = %q, want %q", detail, want)
+		}
 	}
 }
 

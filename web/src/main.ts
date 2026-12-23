@@ -776,7 +776,10 @@ function automaticPlanSummary(): string {
 }
 
 function sourceRow(source: SourceStatus): string {
-  return `<article class="source-row"><div><h3>${escapeHTML(source.id)}</h3><p>${escapeHTML(source.default_vhost || "No default vhost")}</p></div><dl class="source-meta"><div><dt>Topology</dt><dd>${escapeHTML(source.topology)}</dd></div><div><dt>State</dt><dd>${escapeHTML(source.state)}</dd></div><div><dt>Events</dt><dd>${source.events_total}</dd></div><div><dt>Decisions</dt><dd>${source.decisions_total}</dd></div><div><dt>Recommendations</dt><dd>${source.recommendations_total}</dd></div><div><dt>Invalid</dt><dd>${source.invalid_total}</dd></div></dl></article>`;
+  const lastError = source.last_error_code
+    ? `<p class="source-error">Last error: <code>${escapeHTML(source.last_error_code)}</code>${source.last_error_detail ? ` — ${escapeHTML(source.last_error_detail)}` : ""}${source.last_error_at ? ` (${escapeHTML(formatTimestamp(source.last_error_at))})` : ""}</p>`
+    : "";
+  return `<article class="source-row"><div><h3>${escapeHTML(source.id)}</h3><p>${escapeHTML(source.default_vhost || "No default vhost")}</p>${lastError}</div><dl class="source-meta"><div><dt>Topology</dt><dd>${escapeHTML(source.topology)}</dd></div><div><dt>State</dt><dd>${escapeHTML(source.state)}</dd></div><div><dt>Events</dt><dd>${source.events_total}</dd></div><div><dt>Decisions</dt><dd>${source.decisions_total}</dd></div><div><dt>Recommendations</dt><dd>${source.recommendations_total}</dd></div><div><dt>Invalid</dt><dd>${source.invalid_total}</dd></div></dl></article>`;
 }
 
 function recommendationSummary(): string {
@@ -1144,18 +1147,28 @@ function firewallPlanView(plan: FirewallPlanResponse): string {
     .join("");
   const canProvision =
     principal?.role === "admin" &&
-    plan.result.preflight.state === "ready" &&
+    (plan.result.preflight.state === "ready" ||
+      plan.result.preflight.state === "review_required") &&
     plan.result.preflight.table.ownership === "absent" &&
     Boolean(plan.plan_fingerprint);
+  const conflicts = (plan.result.preflight.conflicts ?? [])
+    .map(
+      (conflict) =>
+        `<li><code>${escapeHTML(conflict.code)}</code> (${escapeHTML(conflict.severity)}) ${escapeHTML(conflict.detail)}</li>`,
+    )
+    .join("");
+  const conflictView = conflicts
+    ? `<ul class="firewall-conflict-list">${conflicts}</ul>`
+    : "";
   let control: string;
   if (canProvision) {
     control = `<div class="firewall-provision"><button class="primary-button" type="button" data-action="provision-firewall">Create owned nftables foundation</button><p class="form-error" data-provision-error aria-live="polite"></p></div>`;
   } else if (principal?.role === "admin") {
-    control = `<p class="settings-hint">The owned foundation can be created only when the dedicated table is absent and preflight is ready. Existing tables and rules are never modified.</p>`;
+    control = `<p class="settings-hint">The owned foundation can be created only when the dedicated table is absent and preflight has no error conflicts. Existing tables and rules are never modified.</p>`;
   } else {
     control = `<p class="settings-hint">Only administrators can create the owned nftables foundation.</p>`;
   }
-  return `<div class="firewall-plan"><p class="eyebrow">TYPED FIREWALL PLAN</p><dl class="service-facts"><div><dt>Table</dt><dd><code>${escapeHTML(definition.table.family)} ${escapeHTML(definition.table.name)}</code></dd></div><div><dt>Chain</dt><dd><code>${escapeHTML(integration.chain)}</code> (${escapeHTML(integration.mode)}${hook})</dd></div><div><dt>Plan fingerprint</dt><dd><code>${escapeHTML(plan.plan_fingerprint.slice(0, 16))}…</code></dd></div></dl><ul class="firewall-set-list">${sets}</ul><p class="settings-hint">Creating the foundation adds only the owned <code>${escapeHTML(definition.table.name)}</code> table, its chain, and its two timeout sets. Existing nftables tables, chains, and rules are left untouched.</p>${control}</div>`;
+  return `<div class="firewall-plan"><p class="eyebrow">TYPED FIREWALL PLAN</p><dl class="service-facts"><div><dt>Table</dt><dd><code>${escapeHTML(definition.table.family)} ${escapeHTML(definition.table.name)}</code></dd></div><div><dt>Chain</dt><dd><code>${escapeHTML(integration.chain)}</code> (${escapeHTML(integration.mode)}${hook})</dd></div><div><dt>Preflight</dt><dd>${escapeHTML(plan.result.preflight.state)}</dd></div><div><dt>Plan fingerprint</dt><dd><code>${escapeHTML(plan.plan_fingerprint.slice(0, 16))}…</code></dd></div></dl><ul class="firewall-set-list">${sets}</ul>${conflictView}<p class="settings-hint">Creating the foundation adds only the owned <code>${escapeHTML(definition.table.name)}</code> table, its chain, and its two timeout sets. Existing nftables tables, chains, and rules are left untouched.</p>${control}</div>`;
 }
 
 function automaticRollbackControl(): string {
