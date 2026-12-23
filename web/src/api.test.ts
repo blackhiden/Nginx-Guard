@@ -476,6 +476,26 @@ describe("API client", () => {
     );
   });
 
+  it("authorizes the current firewall plan", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ plan_fingerprint: "fingerprint" }), {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.authorizeFirewall()).resolves.toEqual({
+      plan_fingerprint: "fingerprint",
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/firewall/authorize",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    );
+  });
+
   it("sends the CSRF cookie value only on state-changing typed requests", async () => {
     document.cookie = "nginx_guard_csrf=test-csrf; path=/";
     const fetchMock = vi

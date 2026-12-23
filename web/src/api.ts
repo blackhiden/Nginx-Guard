@@ -25,6 +25,7 @@ import type {
   RuntimeSettingsUpdateRequest,
   SystemRestartResponse,
   FirewallPlanResponse,
+  FirewallAuthorizationResponse,
   FirewallStatus,
   UpdateAutoResponse,
 } from "./contracts";
@@ -184,6 +185,12 @@ export const api = {
     request<void>("POST", "/api/v1/firewall/provision", {
       plan_fingerprint: fingerprint,
     }),
+  authorizeFirewall: () =>
+    request<FirewallAuthorizationResponse>(
+      "POST",
+      "/api/v1/firewall/authorize",
+      {},
+    ),
   session: (signal?: AbortSignal) =>
     get<SessionResponse>("/api/v1/auth/session", signal),
   login: (username: string, password: string) =>

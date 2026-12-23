@@ -1145,12 +1145,18 @@ function firewallPlanView(plan: FirewallPlanResponse): string {
         `<li><code>${escapeHTML(set.name)}</code> ${escapeHTML(set.address_family)} timeout ${set.default_timeout_ms} ms, max ${set.maximum_elements}</li>`,
     )
     .join("");
+  const planAuthorized = dashboard.automaticPlan?.plan_authorized ?? false;
   const canProvision =
     principal?.role === "admin" &&
     (plan.result.preflight.state === "ready" ||
       plan.result.preflight.state === "review_required") &&
     plan.result.preflight.table.ownership === "absent" &&
     Boolean(plan.plan_fingerprint);
+  const canAuthorize =
+    principal?.role === "admin" &&
+    plan.result.preflight.table.ownership === "structural_candidate" &&
+    plan.result.preflight.state !== "conflict" &&
+    plan.result.preflight.state !== "unavailable";
   const conflicts = (plan.result.preflight.conflicts ?? [])
     .map(
       (conflict) =>
@@ -1163,12 +1169,16 @@ function firewallPlanView(plan: FirewallPlanResponse): string {
   let control: string;
   if (canProvision) {
     control = `<div class="firewall-provision"><button class="primary-button" type="button" data-action="provision-firewall">Create owned nftables foundation</button><p class="form-error" data-provision-error aria-live="polite"></p></div>`;
+  } else if (planAuthorized) {
+    control = `<p class="settings-hint">The current firewall plan is authorized for typed mutations.</p>`;
+  } else if (canAuthorize) {
+    control = `<div class="firewall-provision"><button class="secondary-button" type="button" data-action="authorize-firewall">Authorize firewall plan</button><p class="form-error" data-authorize-error aria-live="polite"></p></div>`;
   } else if (principal?.role === "admin") {
-    control = `<p class="settings-hint">The owned foundation can be created only when the dedicated table is absent and preflight has no error conflicts. Existing tables and rules are never modified.</p>`;
+    control = `<p class="settings-hint">Create the owned foundation when the dedicated table is absent and preflight has no error conflicts, then authorize the verified plan before typed mutations are allowed.</p>`;
   } else {
-    control = `<p class="settings-hint">Only administrators can create the owned nftables foundation.</p>`;
+    control = `<p class="settings-hint">Only administrators can create or authorize the owned nftables foundation.</p>`;
   }
-  return `<div class="firewall-plan"><p class="eyebrow">TYPED FIREWALL PLAN</p><dl class="service-facts"><div><dt>Table</dt><dd><code>${escapeHTML(definition.table.family)} ${escapeHTML(definition.table.name)}</code></dd></div><div><dt>Chain</dt><dd><code>${escapeHTML(integration.chain)}</code> (${escapeHTML(integration.mode)}${hook})</dd></div><div><dt>Preflight</dt><dd>${escapeHTML(plan.result.preflight.state)}</dd></div><div><dt>Plan fingerprint</dt><dd><code>${escapeHTML(plan.plan_fingerprint.slice(0, 16))}…</code></dd></div></dl><ul class="firewall-set-list">${sets}</ul>${conflictView}<p class="settings-hint">Creating the foundation adds only the owned <code>${escapeHTML(definition.table.name)}</code> table, its chain, and its two timeout sets. Existing nftables tables, chains, and rules are left untouched.</p>${control}</div>`;
+  return `<div class="firewall-plan"><p class="eyebrow">TYPED FIREWALL PLAN</p><dl class="service-facts"><div><dt>Table</dt><dd><code>${escapeHTML(definition.table.family)} ${escapeHTML(definition.table.name)}</code></dd></div><div><dt>Chain</dt><dd><code>${escapeHTML(integration.chain)}</code> (${escapeHTML(integration.mode)}${hook})</dd></div><div><dt>Preflight</dt><dd>${escapeHTML(plan.result.preflight.state)}</dd></div><div><dt>Authorization</dt><dd>${planAuthorized ? "authorized" : "not authorized"}</dd></div><div><dt>Plan fingerprint</dt><dd><code>${escapeHTML(plan.plan_fingerprint.slice(0, 16))}…</code></dd></div></dl><ul class="firewall-set-list">${sets}</ul>${conflictView}<p class="settings-hint">Creating the foundation adds only the owned <code>${escapeHTML(definition.table.name)}</code> table, its chain, and its two timeout sets. Existing nftables tables, chains, and rules are left untouched.</p>${control}</div>`;
 }
 
 function automaticRollbackControl(): string {
@@ -1386,6 +1396,9 @@ function bindInteractions(): void {
   document
     .querySelector<HTMLButtonElement>("[data-action='provision-firewall']")
     ?.addEventListener("click", () => void provisionFirewall());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='authorize-firewall']")
+    ?.addEventListener("click", () => void authorizeFirewall());
 }
 
 async function rollbackAutomatic(): Promise<void> {
@@ -1592,6 +1605,35 @@ async function provisionFirewall(): Promise<void> {
       errorElement.textContent = apiMessage(
         error,
         "The owned nftables foundation could not be created.",
+      );
+  }
+}
+
+async function authorizeFirewall(): Promise<void> {
+  if (principal?.role !== "admin") return;
+  const plan = dashboard.firewallPlan;
+  if (!plan || !plan.plan_fingerprint) return;
+  if (
+    !window.confirm(
+      `Authorize the current firewall plan (${plan.plan_fingerprint.slice(0, 16)}…) for typed set-element mutations?`,
+    )
+  )
+    return;
+  const errorElement = document.querySelector<HTMLElement>(
+    "[data-authorize-error]",
+  );
+  if (errorElement) errorElement.textContent = "";
+  try {
+    await api.authorizeFirewall();
+    await loadDashboard();
+    dashboard.notice =
+      "The current firewall plan is authorized for typed mutations.";
+    render();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "The firewall plan could not be authorized.",
       );
   }
 }
