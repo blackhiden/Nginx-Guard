@@ -117,14 +117,29 @@ type ThreatIntelligenceConfig struct {
 
 // UpdateConfig describes the optional signed self-update lifecycle.
 type UpdateConfig struct {
-	Enabled          bool          `yaml:"enabled"`
-	ManifestURL      string        `yaml:"manifest_url"`
-	Channel          string        `yaml:"channel"`
-	PinnedVersion    string        `yaml:"pinned_version"`
-	StagingDir       string        `yaml:"staging_dir"`
-	MaxBundleBytes   int64         `yaml:"max_bundle_bytes"`
-	MaxManifestBytes int64         `yaml:"max_manifest_bytes"`
-	CheckInterval    time.Duration `yaml:"check_interval"`
-	PublicKey        string        `yaml:"public_key"`
-	AllowPrerelease  bool          `yaml:"allow_prerelease"`
+	Enabled          bool              `yaml:"enabled"`
+	ManifestURL      string            `yaml:"manifest_url"`
+	Channel          string            `yaml:"channel"`
+	PinnedVersion    string            `yaml:"pinned_version"`
+	StagingDir       string            `yaml:"staging_dir"`
+	MaxBundleBytes   int64             `yaml:"max_bundle_bytes"`
+	MaxManifestBytes int64             `yaml:"max_manifest_bytes"`
+	CheckInterval    time.Duration     `yaml:"check_interval"`
+	PublicKey        string            `yaml:"public_key"`
+	AllowPrerelease  bool              `yaml:"allow_prerelease"`
+	SourceBuild      SourceBuildConfig `yaml:"source_build"`
+}
+
+// SourceBuildConfig describes the optional fetch-and-build update mode.
+//
+// It is disabled by default and is a separate, opt-in trust path from the
+// signed release manifest: the daemon fetches the configured repository and
+// branch, builds the release locally, and stages the result for the privileged
+// helper. Enabling it means trusting the configured repository, branch, and
+// host build toolchain instead of the release signing key.
+type SourceBuildConfig struct {
+	Enabled       bool          `yaml:"enabled"`
+	RepositoryURL string        `yaml:"repository_url"`
+	Branch        string        `yaml:"branch"`
+	BuildTimeout  time.Duration `yaml:"build_timeout"`
 }

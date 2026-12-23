@@ -470,6 +470,34 @@ async function autoUpdate(): Promise<void> {
   }
 }
 
+async function sourceBuildUpdate(): Promise<void> {
+  if (update.submitting) return;
+  if (
+    !window.confirm(
+      "Fetch the configured branch, build the release locally, and authorize the privileged helper to apply it?",
+    )
+  )
+    return;
+  update = { ...update, error: undefined, notice: undefined, submitting: true };
+  render();
+  try {
+    const response = await api.sourceBuildUpdate();
+    update = {
+      ...update,
+      submitting: false,
+      notice: `Source build update started (${response.source.state}). This page refreshes automatically.`,
+    };
+    await loadUpdate();
+  } catch (error) {
+    update = {
+      ...update,
+      submitting: false,
+      error: apiMessage(error, "The source build update could not be started."),
+    };
+    render();
+  }
+}
+
 async function performUpdateOperation(
   form: HTMLFormElement,
   operation: () => Promise<void>,
@@ -625,7 +653,11 @@ function stopPolling(): void {
 
 function isUpdateInFlight(state?: string): boolean {
   return (
-    state === "checking" || state === "downloading" || state === "applying"
+    state === "checking" ||
+    state === "fetching" ||
+    state === "building" ||
+    state === "downloading" ||
+    state === "applying"
   );
 }
 
@@ -943,7 +975,7 @@ function systemStateView(): string {
 
 function updateView(): string {
   const canManage = principal?.role === "admin";
-  return `<section class="page-heading compact" aria-labelledby="update-title"><div><p class="eyebrow">RELEASE LIFECYCLE</p><h1 id="update-title">Check, stage, apply, and roll back deliberately.</h1><p class="lede">The daemon verifies the signed manifest and every artifact checksum before staging. A privileged helper performs the apply and rollback; this process never gains root or firewall capability.</p></div><button class="primary-button" type="button" data-action="refresh-update">Refresh update state</button></section>${updateNotice()}${canManage ? updateControls() : permissionNote("Only administrators can check, stage, apply, or roll back a release. This view is read-only for your role.")}${updateStateView()}`;
+  return `<section class="page-heading compact" aria-labelledby="update-title"><div><p class="eyebrow">RELEASE LIFECYCLE</p><h1 id="update-title">Check, stage, apply, and roll back deliberately.</h1><p class="lede">The daemon verifies the signed manifest and every artifact checksum before staging an online update, or builds and verifies a source update when that opt-in mode is enabled. A privileged helper performs the apply and rollback; this process never gains root or firewall capability.</p></div><button class="primary-button" type="button" data-action="refresh-update">Refresh update state</button></section>${updateNotice()}${canManage ? updateControls() : permissionNote("Only administrators can check, stage, apply, or roll back a release. This view is read-only for your role.")}${updateStateView()}`;
 }
 
 function updateNotice(): string {
@@ -959,12 +991,30 @@ function updateControls(): string {
     isUpdateInFlight(status?.state) || Boolean(update.submitting);
   const staged = status?.state === "staged" && Boolean(status.staged_version);
   const applied = status?.state === "applied";
-  const autoDisabled = inFlight ? " disabled" : "";
-  const checkDisabled = inFlight ? " disabled" : "";
-  const stageDisabled = inFlight ? " disabled" : "";
+  const onlineAvailable = status?.online_available !== false;
+  const sourceAvailable = status?.source_build_available === true;
+  const autoDisabled = inFlight || !onlineAvailable ? " disabled" : "";
+  const sourceDisabled = inFlight || !sourceAvailable ? " disabled" : "";
+  const checkDisabled = inFlight || !onlineAvailable ? " disabled" : "";
+  const stageDisabled = inFlight || !onlineAvailable ? " disabled" : "";
   const applyDisabled = staged && !inFlight ? "" : " disabled";
   const rollbackDisabled = applied && !inFlight ? "" : " disabled";
-  return `<section class="operation-form"><div><p class="eyebrow">ADMIN CONTROLS</p><h2>Authorized release actions</h2><p>Update now checks the configured manifest, downloads and verifies the release bundle, stages it, and authorizes the privileged helper to apply it. Every action is authorized and audited by the daemon.</p></div><div class="update-controls"><div class="update-action-row"><button class="primary-button" type="button" data-action="auto-update"${autoDisabled}>Update now</button><button class="secondary-button" type="button" data-action="check-update"${checkDisabled}>Check for updates</button></div><form data-form="stage-update"><label>Manual bundle staging (optional)<input name="bundle" type="file" accept=".tar.gz,.tgz,application/gzip,application/octet-stream" required${stageDisabled}></label><p class="form-error" data-form-error aria-live="polite"></p><button class="secondary-button" type="submit"${stageDisabled}>Verify and stage bundle</button></form><div class="update-action-row"><button class="primary-button" type="button" data-action="apply-update"${applyDisabled}>Apply staged release</button><button class="secondary-button" type="button" data-action="rollback-update"${rollbackDisabled}>Roll back installed release</button></div><p class="form-error" data-update-error aria-live="polite"></p></div></section>`;
+  const onlineNote = onlineAvailable
+    ? "Download the signed release bundle, verify it, stage it, and authorize the privileged helper to apply it."
+    : "Online update is not configured. Set update.manifest_url and update.public_key to enable it.";
+  const sourceNote = sourceAvailable
+    ? "Fetch the configured branch, build the release locally, stage it, and authorize the privileged helper to apply it."
+    : "Fetch and build is disabled. Enable update.source_build in the daemon configuration.";
+  return `<section class="operation-form"><div><p class="eyebrow">ADMIN CONTROLS</p><h2>Authorized release actions</h2><p>Choose an update method. Both methods are authorized and audited by the daemon. The privileged helper performs the install and restart; this process never gains root or firewall capability.</p></div><div class="update-controls"><div class="update-option-grid"><article class="update-option"><p class="eyebrow">ONLINE UPDATE</p><h3>Download and install the signed bundle</h3><p>${onlineNote}</p><div class="update-action-row"><button class="primary-button" type="button" data-action="auto-update"${autoDisabled}>Update now</button><button class="secondary-button" type="button" data-action="check-update"${checkDisabled}>Check for updates</button></div></article><article class="update-option"><p class="eyebrow">FETCH AND BUILD</p><h3>Build from the configured branch</h3><p>${sourceNote}</p><div class="update-action-row"><button class="primary-button" type="button" data-action="source-build-update"${sourceDisabled}>Fetch &amp; build</button></div></article></div><form data-form="stage-update"><label>Manual bundle staging (optional)<input name="bundle" type="file" accept=".tar.gz,.tgz,application/gzip,application/octet-stream" required${stageDisabled}></label><p class="form-error" data-form-error aria-live="polite"></p><button class="secondary-button" type="submit"${stageDisabled}>Verify and stage bundle</button></form><div class="update-action-row"><button class="primary-button" type="button" data-action="apply-update"${applyDisabled}>Apply staged release</button><button class="secondary-button" type="button" data-action="rollback-update"${rollbackDisabled}>Roll back installed release</button></div><p class="form-error" data-update-error aria-live="polite"></p></div></section>`;
+}
+
+function updateProgressView(status: UpdateStatus): string {
+  const progress = status.progress;
+  if (!progress) return "";
+  const percent = Math.max(0, Math.min(100, Math.round(progress.percent)));
+  const stage = progress.stage || status.state;
+  const message = progress.message || "";
+  return `<section class="update-progress" role="status" aria-live="polite" aria-label="Update progress"><div class="update-progress-heading"><span class="eyebrow">UPDATE PROGRESS</span><span class="update-progress-percent">${percent}%</span></div><div class="update-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-valuetext="${escapeAttribute(stage)}"><div class="update-progress-fill" style="width: ${percent}%"></div></div><p class="update-progress-detail"><strong>${escapeHTML(stage)}</strong>${message ? ` — ${escapeHTML(message)}` : ""}</p></section>`;
 }
 
 function updateStateBanner(status: UpdateStatus): string {
@@ -977,6 +1027,18 @@ function updateStateBanner(status: UpdateStatus): string {
       title = "Checking for updates";
       detail =
         "The daemon is checking the configured manifest source. This page refreshes automatically.";
+      kind = "pending";
+      break;
+    case "fetching":
+      title = "Fetching the configured branch";
+      detail =
+        "The daemon is fetching the configured repository and branch. This page refreshes automatically.";
+      kind = "pending";
+      break;
+    case "building":
+      title = "Building the release";
+      detail =
+        "The daemon is building the binaries and WebUI assets, then staging the verified result.";
       kind = "pending";
       break;
     case "downloading":
@@ -1047,7 +1109,7 @@ function updateStateView(): string {
   const errorRow = status.last_error_code
     ? `<div><dt>Last error</dt><dd><code class="error-code">${escapeHTML(status.last_error_code)}</code>${status.last_error ? `<span class="error-detail">${escapeHTML(status.last_error)}</span>` : ""}</dd></div>`
     : `<div><dt>Last error</dt><dd>No error recorded</dd></div>`;
-  return `${updateStateBanner(status)}<section class="focus-panel" aria-labelledby="update-summary-title"><div class="focus-copy"><p class="eyebrow">CURRENT UPDATE STATE</p><h2 id="update-summary-title">${escapeHTML(status.state)}</h2><p>${status.enabled ? "The opt-in update feature is enabled." : "The opt-in update feature is disabled. Enable it in the daemon configuration before checking for releases."}</p></div><dl class="service-facts"><div><dt>Current version</dt><dd>${escapeHTML(status.current_version || "Unknown")}</dd></div><div><dt>Staged version</dt><dd>${escapeHTML(status.staged_version || "None")}</dd></div><div><dt>Channel</dt><dd>${escapeHTML(status.channel || "Unknown")}</dd></div><div><dt>Last check</dt><dd>${status.last_check_at ? escapeHTML(formatTimestamp(status.last_check_at)) : "Never"}</dd></div>${errorRow}<div><dt>Updated</dt><dd>${escapeHTML(formatTimestamp(status.updated_at))}</dd></div></dl></section>${availabilityView}${updateHistoryView(status)}`;
+  return `${updateProgressView(status)}${updateStateBanner(status)}<section class="focus-panel" aria-labelledby="update-summary-title"><div class="focus-copy"><p class="eyebrow">CURRENT UPDATE STATE</p><h2 id="update-summary-title">${escapeHTML(status.state)}</h2><p>${status.enabled ? "The opt-in update feature is enabled." : "The opt-in update feature is disabled. Enable it in the daemon configuration before checking for releases."}</p></div><dl class="service-facts"><div><dt>Current version</dt><dd>${escapeHTML(status.current_version || "Unknown")}</dd></div><div><dt>Staged version</dt><dd>${escapeHTML(status.staged_version || "None")}</dd></div><div><dt>Channel</dt><dd>${escapeHTML(status.channel || "Unknown")}</dd></div><div><dt>Last check</dt><dd>${status.last_check_at ? escapeHTML(formatTimestamp(status.last_check_at)) : "Never"}</dd></div>${errorRow}<div><dt>Updated</dt><dd>${escapeHTML(formatTimestamp(status.updated_at))}</dd></div></dl></section>${availabilityView}${updateHistoryView(status)}`;
 }
 
 function updateHistoryView(status: UpdateStatus): string {
@@ -1074,6 +1136,8 @@ function updateStateClass(state: string): string {
     case "available":
       return "state-ready";
     case "checking":
+    case "fetching":
+    case "building":
     case "downloading":
     case "applying":
       return "state-pending";
@@ -1393,6 +1457,9 @@ function bindInteractions(): void {
   document
     .querySelector<HTMLButtonElement>("[data-action='auto-update']")
     ?.addEventListener("click", () => void autoUpdate());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='source-build-update']")
+    ?.addEventListener("click", () => void sourceBuildUpdate());
   document
     .querySelector<HTMLButtonElement>("[data-action='provision-firewall']")
     ?.addEventListener("click", () => void provisionFirewall());

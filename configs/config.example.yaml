@@ -88,3 +88,13 @@ update:
   check_interval: 6h
   public_key: "hXGgD5b/Nuc4dD3ObJ86knzf4pIi2nqxsRlaU7klgxM="
   allow_prerelease: false
+  # Optional fetch-and-build update mode. Disabled by default. When enabled,
+  # the daemon fetches the configured repository and branch, builds the release
+  # locally, and stages it for the privileged helper. This is a separate trust
+  # path from the signed release manifest: it trusts the repository, branch, and
+  # host build toolchain (git, Go, Node.js, pnpm) instead of the release key.
+  source_build:
+    enabled: false
+    repository_url: https://github.com/blackhiden/Nginx-Guard.git
+    branch: main
+    build_timeout: 30m

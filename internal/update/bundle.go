@@ -145,6 +145,17 @@ func ValidateStagedBundleDirectory(directory string, limits BundleLimits) error 
 	return validateBundleDirectory(directory, limits, map[string]struct{}{StagedMarkerName: {}})
 }
 
+// ValidateSourceStagedBundleDirectory validates a staged source-built bundle
+// directory. It accepts the staged.json marker and the source-build.json
+// manifest in addition to the release bundle entries and rejects every other
+// unexpected file.
+func ValidateSourceStagedBundleDirectory(directory string, limits BundleLimits) error {
+	return validateBundleDirectory(directory, limits, map[string]struct{}{
+		StagedMarkerName:        {},
+		SourceBuildManifestName: {},
+	})
+}
+
 func validateBundleDirectory(directory string, limits BundleLimits, extraAllowed map[string]struct{}) error {
 	if limits.MaxBundleBytes <= 0 || limits.MaxFileBytes <= 0 {
 		return errors.New("bundle limits must be positive")

@@ -865,6 +865,79 @@ a:focus-visible {
   opacity: 0.5;
 }
 
+.update-option-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 1rem;
+}
+
+.update-option {
+  display: grid;
+  gap: 0.5rem;
+  align-content: start;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  background: var(--surface-elevated);
+}
+
+.update-option h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.update-option p:last-of-type {
+  margin: 0;
+  color: var(--on-surface-muted);
+  line-height: 1.5;
+}
+
+.update-progress {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0 0 1.5rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  background: var(--surface-elevated);
+}
+
+.update-progress-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.update-progress-percent {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.update-progress-track {
+  height: 0.65rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--outline) 55%, transparent);
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--info) 80%, transparent),
+    var(--info)
+  );
+  transition: width 0.35s ease;
+}
+
+.update-progress-detail {
+  margin: 0;
+  color: var(--on-surface-muted);
+  line-height: 1.5;
+}
+
 .update-banner {
   display: flex;
   align-items: center;

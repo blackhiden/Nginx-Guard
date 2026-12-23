@@ -58,21 +58,36 @@ var ErrUpdateNotAvailable = errors.New("no newer release is available")
 // ErrUpdateInProgress indicates an update operation is already running.
 var ErrUpdateInProgress = errors.New("an update operation is already in progress")
 
+// ErrSourceBuildDisabled indicates the opt-in source build update mode is not enabled.
+var ErrSourceBuildDisabled = errors.New("the source build update mode is disabled")
+
+// UpdateProgress is the bounded, non-sensitive progress view of an in-flight
+// update. It is derived from the durable state or the active source build.
+type UpdateProgress struct {
+	Stage     string    `json:"stage"`
+	Percent   int       `json:"percent"`
+	Message   string    `json:"message,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // UpdateStatus is the transport-safe update lifecycle view. It never exposes
 // the manifest URL, the staging path, or raw artifact bytes. LastError is
 // sanitized before it leaves the daemon and LastErrorCode is a stable,
 // non-sensitive code derived from it.
 type UpdateStatus struct {
-	Enabled        bool                `json:"enabled"`
-	State          string              `json:"state"`
-	CurrentVersion string              `json:"current_version"`
-	StagedVersion  string              `json:"staged_version,omitempty"`
-	Channel        string              `json:"channel"`
-	LastCheckAt    *time.Time          `json:"last_check_at,omitempty"`
-	LastError      string              `json:"last_error,omitempty"`
-	LastErrorCode  string              `json:"last_error_code,omitempty"`
-	UpdatedAt      time.Time           `json:"updated_at"`
-	History        []UpdateHistoryView `json:"history,omitempty"`
+	Enabled              bool                `json:"enabled"`
+	OnlineAvailable      bool                `json:"online_available"`
+	SourceBuildAvailable bool                `json:"source_build_available"`
+	State                string              `json:"state"`
+	CurrentVersion       string              `json:"current_version"`
+	StagedVersion        string              `json:"staged_version,omitempty"`
+	Channel              string              `json:"channel"`
+	LastCheckAt          *time.Time          `json:"last_check_at,omitempty"`
+	LastError            string              `json:"last_error,omitempty"`
+	LastErrorCode        string              `json:"last_error_code,omitempty"`
+	Progress             *UpdateProgress     `json:"progress,omitempty"`
+	UpdatedAt            time.Time           `json:"updated_at"`
+	History              []UpdateHistoryView `json:"history,omitempty"`
 }
 
 // UpdateHistoryView is the transport-safe view of one append-only update
@@ -135,19 +150,23 @@ type UpdateService struct {
 	configuration config.UpdateConfig
 	checker       *update.Checker
 	stager        *update.Stager
+	sourceBuilder *update.SourceBuilder
 	repository    store.UpdateRepository
 	audit         store.AuditWriter
 	now           func() time.Time
 	autoMu        sync.Mutex
 	autoRunning   bool
+	progressMu    sync.Mutex
+	progress      *UpdateProgress
 }
 
 // NewUpdateService binds the update domain to durable state and audit.
-func NewUpdateService(configuration config.UpdateConfig, checker *update.Checker, stager *update.Stager, repository store.UpdateRepository, audit store.AuditWriter) *UpdateService {
+func NewUpdateService(configuration config.UpdateConfig, checker *update.Checker, stager *update.Stager, sourceBuilder *update.SourceBuilder, repository store.UpdateRepository, audit store.AuditWriter) *UpdateService {
 	return &UpdateService{
 		configuration: configuration,
 		checker:       checker,
 		stager:        stager,
+		sourceBuilder: sourceBuilder,
 		repository:    repository,
 		audit:         audit,
 		now:           time.Now,
@@ -161,14 +180,17 @@ func (service *UpdateService) UpdateStatus(ctx context.Context) (UpdateStatus, e
 		return UpdateStatus{}, fmt.Errorf("read update state: %w", err)
 	}
 	status := UpdateStatus{
-		Enabled:        service.configuration.Enabled,
-		State:          state.State,
-		CurrentVersion: state.CurrentVersion,
-		StagedVersion:  state.StagedVersion,
-		Channel:        service.configuration.Channel,
-		LastError:      sanitizeUpdateDetail(state.LastError),
-		LastErrorCode:  updateErrorCode(state.LastError),
-		UpdatedAt:      state.UpdatedAt,
+		Enabled:              service.configuration.Enabled,
+		OnlineAvailable:      service.checker != nil && service.stager != nil,
+		SourceBuildAvailable: service.sourceBuilder != nil,
+		State:                state.State,
+		CurrentVersion:       state.CurrentVersion,
+		StagedVersion:        state.StagedVersion,
+		Channel:              service.configuration.Channel,
+		LastError:            sanitizeUpdateDetail(state.LastError),
+		LastErrorCode:        updateErrorCode(state.LastError),
+		Progress:             service.currentProgress(state.State),
+		UpdatedAt:            state.UpdatedAt,
 	}
 	if !state.LastCheckAt.IsZero() {
 		checkedAt := state.LastCheckAt
@@ -364,6 +386,8 @@ func updateErrorCode(detail string) string {
 	// secrets; these keywords cover the documented failure modes.
 	lower := strings.ToLower(trimmed)
 	switch {
+	case strings.Contains(lower, "source build") || strings.Contains(lower, "git clone") || strings.Contains(lower, "pnpm") || strings.Contains(lower, "go build"):
+		return "source_build_failed"
 	case strings.Contains(lower, "readiness") || strings.Contains(lower, "ready"):
 		return "readiness_failed"
 	case strings.Contains(lower, "already current"):
@@ -572,6 +596,7 @@ func (service *UpdateService) ApplyUpdate(ctx context.Context, actor mitigation.
 		return UpdateApplyResult{}, fmt.Errorf("validate authorization marker: %w", err)
 	}
 
+	service.clearProgress()
 	applying := state
 	applying.State = store.UpdateStateApplying
 	applying.LastError = ""
@@ -633,6 +658,7 @@ func (service *UpdateService) AutoUpdate(ctx context.Context, actor mitigation.A
 	}
 	service.autoRunning = true
 	service.autoMu.Unlock()
+	service.clearProgress()
 
 	now := service.now().UTC()
 	checking := state
@@ -730,6 +756,16 @@ func (service *UpdateService) runAutoUpdate(actor mitigation.Actor, requestID st
 // entry. It uses a fresh bounded context so a cancelled download cannot prevent
 // the failure from being recorded.
 func (service *UpdateService) recordAutoOutcome(actor mitigation.Actor, requestID, state, detail, reason string) {
+	service.recordOutcome(actor, requestID, state, detail, reason, "update.auto.result")
+}
+
+// recordSourceOutcome persists a terminal source-build outcome and its audit
+// entry.
+func (service *UpdateService) recordSourceOutcome(actor mitigation.Actor, requestID, state, detail, reason string) {
+	service.recordOutcome(actor, requestID, state, detail, reason, "update.source.result")
+}
+
+func (service *UpdateService) recordOutcome(actor mitigation.Actor, requestID, state, detail, reason, operation string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	now := service.now().UTC()
@@ -746,11 +782,248 @@ func (service *UpdateService) recordAutoOutcome(actor mitigation.Actor, requestI
 	current.UpdatedAt = now
 	_ = service.repository.SetState(ctx, current)
 	_ = service.recordHistory(ctx, current.CurrentVersion, "", state, actor, now, reason)
-	_ = service.recordAudit(ctx, actor, now, "update.auto.result", "", reason, requestID)
+	_ = service.recordAudit(ctx, actor, now, operation, "", reason, requestID)
+}
+
+// SourceBuild fetches the configured repository and branch, builds the release
+// locally, stages it, and authorizes the privileged helper to apply it. It runs
+// in the background so the control request returns immediately; the durable
+// state moves through fetching, building, staged, and applying. It requires an
+// explicit confirmation and never executes the apply procedure itself.
+func (service *UpdateService) SourceBuild(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateAutoResult, error) {
+	if !service.configuration.Enabled || service.sourceBuilder == nil {
+		return UpdateAutoResult{}, ErrSourceBuildDisabled
+	}
+	if err := validateUpdateActor(actor); err != nil {
+		return UpdateAutoResult{}, err
+	}
+	if !confirm {
+		return UpdateAutoResult{}, ErrUpdateConfirmationRequired
+	}
+	state, err := service.repository.GetState(ctx)
+	if err != nil {
+		return UpdateAutoResult{}, fmt.Errorf("read update state: %w", err)
+	}
+	if updateStateInFlight(state.State) {
+		return UpdateAutoResult{}, ErrUpdateInProgress
+	}
+	service.autoMu.Lock()
+	if service.autoRunning {
+		service.autoMu.Unlock()
+		return UpdateAutoResult{}, ErrUpdateInProgress
+	}
+	service.autoRunning = true
+	service.autoMu.Unlock()
+	service.clearProgress()
+
+	now := service.now().UTC()
+	fetching := state
+	fetching.State = store.UpdateStateFetching
+	fetching.LastError = ""
+	fetching.UpdatedAt = now
+	if err := service.repository.SetState(ctx, fetching); err != nil {
+		service.finishAuto()
+		return UpdateAutoResult{}, fmt.Errorf("persist fetching update: %w", err)
+	}
+	if err := service.recordHistory(ctx, state.CurrentVersion, "", store.UpdateStateFetching, actor, now, "source build update requested"); err != nil {
+		service.finishAuto()
+		return UpdateAutoResult{}, err
+	}
+	if err := service.recordAudit(ctx, actor, now, "update.source", "", "source build update requested", requestID); err != nil {
+		service.finishAuto()
+		return UpdateAutoResult{}, err
+	}
+	service.setProgress("fetching", 5, "Fetching "+service.configuration.SourceBuild.Branch+" from the configured repository")
+	go service.runSourceBuild(actor, requestID)
+	return UpdateAutoResult{State: store.UpdateStateFetching}, nil
+}
+
+func (service *UpdateService) runSourceBuild(actor mitigation.Actor, requestID string) {
+	defer service.finishAuto()
+	ctx, cancel := context.WithTimeout(context.Background(), sourceBuildTimeout(service.configuration.SourceBuild))
+	defer cancel()
+
+	lastStage := ""
+	progress := func(updateProgress update.SourceBuildProgress) {
+		service.setProgress(updateProgress.Stage, updateProgress.Percent, updateProgress.Message)
+		if updateProgress.Stage == lastStage {
+			return
+		}
+		lastStage = updateProgress.Stage
+		switch updateProgress.Stage {
+		case "fetching":
+			service.updateSourceState(store.UpdateStateFetching)
+		case "building", "packaging", "staging":
+			service.updateSourceState(store.UpdateStateBuilding)
+		}
+	}
+	staged, err := service.sourceBuilder.Build(ctx, progress)
+	if err != nil {
+		service.recordSourceOutcome(actor, requestID, store.UpdateStateFailed, "source build failed", "source_build_failed")
+		return
+	}
+	now := service.now().UTC()
+	stagedState := store.UpdateState{
+		CurrentVersion: build.Version,
+		StagedVersion:  staged.Version,
+		StagedPath:     staged.Path,
+		StagedSHA256:   staged.ManifestHash,
+		State:          store.UpdateStateStaged,
+		LastCheckAt:    now,
+		UpdatedAt:      now,
+	}
+	if err := service.repository.SetState(ctx, stagedState); err != nil {
+		service.recordSourceOutcome(actor, requestID, store.UpdateStateFailed, "could not persist the staged source build", "stage_failed")
+		return
+	}
+	if err := service.recordHistory(ctx, build.Version, staged.Version, store.UpdateStateStaged, actor, now, "staged verified source build"); err != nil {
+		service.recordSourceOutcome(actor, requestID, store.UpdateStateFailed, "could not record the staged source build", "stage_failed")
+		return
+	}
+	if err := service.recordAudit(ctx, actor, now, "update.source.staged", staged.Version, "staged verified source build", requestID); err != nil {
+		service.recordSourceOutcome(actor, requestID, store.UpdateStateFailed, "could not record the staged source build", "stage_failed")
+		return
+	}
+	if _, err := service.authorizeSourceApply(ctx, actor, requestID, stagedState); err != nil {
+		service.recordSourceOutcome(actor, requestID, store.UpdateStateFailed, "the staged source build could not be authorized for apply", "apply_failed")
+		return
+	}
+}
+
+func (service *UpdateService) updateSourceState(state string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	current, err := service.repository.GetState(ctx)
+	if err != nil || current.State == state {
+		return
+	}
+	current.State = state
+	current.UpdatedAt = service.now().UTC()
+	_ = service.repository.SetState(ctx, current)
 }
 
 func updateStateInFlight(state string) bool {
-	return state == store.UpdateStateChecking || state == store.UpdateStateDownloading || state == store.UpdateStateApplying
+	return state == store.UpdateStateChecking || state == store.UpdateStateFetching || state == store.UpdateStateBuilding || state == store.UpdateStateDownloading || state == store.UpdateStateApplying
+}
+
+func (service *UpdateService) authorizeSourceApply(ctx context.Context, actor mitigation.Actor, requestID string, state store.UpdateState) (UpdateApplyResult, error) {
+	limits := update.BundleLimits{MaxBundleBytes: service.configuration.MaxBundleBytes, MaxFileBytes: service.configuration.MaxBundleBytes}
+	if limits.MaxBundleBytes <= 0 || limits.MaxFileBytes <= 0 {
+		limits = update.BundleLimits{MaxBundleBytes: update.DefaultMaxBundleBytes, MaxFileBytes: update.DefaultMaxFileBytes}
+	}
+	verified, err := update.VerifySourceStagedBundle(state.StagedPath, limits)
+	if err != nil {
+		return UpdateApplyResult{}, fmt.Errorf("re-verify staged source build: %w", err)
+	}
+	if verified.Version != state.StagedVersion || verified.ManifestHash != state.StagedSHA256 {
+		return UpdateApplyResult{}, errors.New("staged source build does not match durable state")
+	}
+	now := service.now().UTC()
+	nonce, err := newMarkerNonce()
+	if err != nil {
+		return UpdateApplyResult{}, err
+	}
+	marker := update.AuthorizationMarker{
+		SchemaVersion: update.AuthorizationMarkerSchemaVersion,
+		Operation:     update.OperationSourceApply,
+		Version:       verified.Version,
+		ManifestHash:  verified.ManifestHash,
+		Nonce:         nonce,
+		IssuedAt:      now.Format(time.RFC3339),
+		Actor:         actor.ID,
+	}
+	if err := marker.Validate(); err != nil {
+		return UpdateApplyResult{}, fmt.Errorf("validate authorization marker: %w", err)
+	}
+	applying := state
+	applying.State = store.UpdateStateApplying
+	applying.LastError = ""
+	applying.UpdatedAt = now
+	if err := service.repository.SetState(ctx, applying); err != nil {
+		return UpdateApplyResult{}, fmt.Errorf("persist applying source build: %w", err)
+	}
+	service.setProgress("applying", 90, "Applying the update")
+	revert := func() {
+		state.UpdatedAt = service.now().UTC()
+		_ = service.repository.SetState(ctx, state)
+	}
+	if err := service.recordHistory(ctx, state.CurrentVersion, verified.Version, store.UpdateStateApplying, actor, now, "authorized apply of verified source build"); err != nil {
+		revert()
+		return UpdateApplyResult{}, err
+	}
+	if err := service.recordAudit(ctx, actor, now, "update.source.apply", verified.Version, "authorized apply of verified source build", requestID); err != nil {
+		revert()
+		return UpdateApplyResult{}, err
+	}
+	if err := writeAuthorizationMarker(service.configuration.StagingDir, marker); err != nil {
+		revert()
+		_ = service.recordAudit(ctx, actor, service.now().UTC(), "update.source.apply.failed", verified.Version, "authorization marker could not be written", requestID)
+		return UpdateApplyResult{}, err
+	}
+	return UpdateApplyResult{
+		State:        store.UpdateStateApplying,
+		Version:      verified.Version,
+		ManifestHash: verified.ManifestHash,
+		IssuedAt:     now,
+	}, nil
+}
+
+func sourceBuildTimeout(configuration config.SourceBuildConfig) time.Duration {
+	if configuration.BuildTimeout <= 0 {
+		return update.DefaultSourceBuildTimeout
+	}
+	return configuration.BuildTimeout
+}
+
+func (service *UpdateService) setProgress(stage string, percent int, message string) {
+	service.progressMu.Lock()
+	defer service.progressMu.Unlock()
+	service.progress = &UpdateProgress{Stage: stage, Percent: percent, Message: message, UpdatedAt: service.now().UTC()}
+}
+
+func (service *UpdateService) clearProgress() {
+	service.progressMu.Lock()
+	defer service.progressMu.Unlock()
+	service.progress = nil
+}
+
+func (service *UpdateService) currentProgress(state string) *UpdateProgress {
+	service.progressMu.Lock()
+	defer service.progressMu.Unlock()
+	if service.progress != nil && updateStateInFlight(state) {
+		progress := *service.progress
+		return &progress
+	}
+	percent, stage, message := progressForState(state)
+	if percent < 0 {
+		return nil
+	}
+	return &UpdateProgress{Stage: stage, Percent: percent, Message: message, UpdatedAt: service.now().UTC()}
+}
+
+func progressForState(state string) (int, string, string) {
+	switch state {
+	case store.UpdateStateChecking:
+		return 10, "checking", "Checking the configured release source"
+	case store.UpdateStateFetching:
+		return 10, "fetching", "Fetching the configured branch"
+	case store.UpdateStateBuilding:
+		return 50, "building", "Building the release"
+	case store.UpdateStateDownloading:
+		return 40, "downloading", "Downloading and verifying the release bundle"
+	case store.UpdateStateStaged:
+		return 70, "staged", "Verified bundle staged and ready to apply"
+	case store.UpdateStateApplying:
+		return 90, "applying", "Applying the update"
+	case store.UpdateStateApplied:
+		return 100, "applied", "Update applied"
+	case store.UpdateStateFailed:
+		return 100, "failed", "Update failed"
+	case store.UpdateStateRolledBack:
+		return 100, "rolled_back", "Update rolled back"
+	default:
+		return -1, "", ""
+	}
 }
 
 // RollbackUpdate re-verifies the staged bundle for the currently installed
@@ -810,6 +1083,7 @@ func (service *UpdateService) RollbackUpdate(ctx context.Context, actor mitigati
 		return UpdateRollbackResult{}, fmt.Errorf("validate authorization marker: %w", err)
 	}
 
+	service.clearProgress()
 	applying := state
 	applying.State = store.UpdateStateApplying
 	applying.LastError = ""
@@ -1091,32 +1365,51 @@ func updateStateForAvailability(availability update.Availability) string {
 // remains readable without constructing an outbound client.
 func buildUpdateService(configuration config.UpdateConfig, repository store.UpdateRepository, audit store.AuditWriter) (*UpdateService, error) {
 	if !configuration.Enabled {
-		return NewUpdateService(configuration, nil, nil, repository, audit), nil
+		return NewUpdateService(configuration, nil, nil, nil, repository, audit), nil
 	}
-	publicKey, err := update.ParsePublicKey(configuration.PublicKey)
-	if err != nil {
-		return nil, fmt.Errorf("parse update public key: %w", err)
+	var checker *update.Checker
+	var stager *update.Stager
+	if configuration.ManifestURL != "" && configuration.PublicKey != "" {
+		publicKey, err := update.ParsePublicKey(configuration.PublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("parse update public key: %w", err)
+		}
+		checker, err = update.NewChecker(update.CheckerOptions{
+			Client:           &http.Client{Timeout: update.DefaultRequestTimeout},
+			Source:           configuration.ManifestURL,
+			Channel:          configuration.Channel,
+			PinnedVersion:    configuration.PinnedVersion,
+			PublicKey:        publicKey,
+			CurrentVersion:   build.Version,
+			AllowPrerelease:  configuration.AllowPrerelease,
+			MaxManifestBytes: configuration.MaxManifestBytes,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create update checker: %w", err)
+		}
+		stager, err = update.NewStager(update.StagerOptions{
+			StagingDir:     configuration.StagingDir,
+			Limits:         update.BundleLimits{MaxBundleBytes: configuration.MaxBundleBytes, MaxFileBytes: configuration.MaxBundleBytes},
+			MaxBundleBytes: configuration.MaxBundleBytes,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create update stager: %w", err)
+		}
 	}
-	checker, err := update.NewChecker(update.CheckerOptions{
-		Client:           &http.Client{Timeout: update.DefaultRequestTimeout},
-		Source:           configuration.ManifestURL,
-		Channel:          configuration.Channel,
-		PinnedVersion:    configuration.PinnedVersion,
-		PublicKey:        publicKey,
-		CurrentVersion:   build.Version,
-		AllowPrerelease:  configuration.AllowPrerelease,
-		MaxManifestBytes: configuration.MaxManifestBytes,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create update checker: %w", err)
+	var sourceBuilder *update.SourceBuilder
+	if configuration.SourceBuild.Enabled {
+		builder, err := update.NewSourceBuilder(update.SourceBuilderOptions{
+			StagingDir:     configuration.StagingDir,
+			RepositoryURL:  configuration.SourceBuild.RepositoryURL,
+			Branch:         configuration.SourceBuild.Branch,
+			Limits:         update.BundleLimits{MaxBundleBytes: configuration.MaxBundleBytes, MaxFileBytes: configuration.MaxBundleBytes},
+			MaxBundleBytes: configuration.MaxBundleBytes,
+			Timeout:        configuration.SourceBuild.BuildTimeout,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create source builder: %w", err)
+		}
+		sourceBuilder = builder
 	}
-	stager, err := update.NewStager(update.StagerOptions{
-		StagingDir:     configuration.StagingDir,
-		Limits:         update.BundleLimits{MaxBundleBytes: configuration.MaxBundleBytes, MaxFileBytes: configuration.MaxBundleBytes},
-		MaxBundleBytes: configuration.MaxBundleBytes,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create update stager: %w", err)
-	}
-	return NewUpdateService(configuration, checker, stager, repository, audit), nil
+	return NewUpdateService(configuration, checker, stager, sourceBuilder, repository, audit), nil
 }

@@ -33,7 +33,7 @@ The rolling counters used by detection live in memory. Do not persist every requ
 
 ### Foundation implementation status
 
-Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. M5 adds forward-only migrations `0003_automatic_control` and `0004_reconciliation_counts`, which create durable `operating_mode` and `reconciliation_state` records, extend decision records with mode, eligibility, enforcement reason, and duration metadata, and add bounded reconciliation element counts. Fresh `operating_mode` state is explicitly inserted as `observe`. `nginx-guardd` is the only current binary that opens SQLite. It creates and reasserts the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally. M6 documents backup-before-migration, restore verification, and forward-only recovery; it does not add destructive downgrade migrations.
+Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. M5 adds forward-only migrations `0003_automatic_control` and `0004_reconciliation_counts`, which create durable `operating_mode` and `reconciliation_state` records, extend decision records with mode, eligibility, enforcement reason, and duration metadata, and add bounded reconciliation element counts. Fresh `operating_mode` state is explicitly inserted as `observe`. M8 adds `0005_update_state`, `0006_runtime_settings`, and `0007_update_source_build`; the last expands the update state constraint with `fetching` and `building` while preserving existing rows. `nginx-guardd` is the only current binary that opens SQLite. It creates and reasserts the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally. M6 documents backup-before-migration, restore verification, and forward-only recovery; it does not add destructive downgrade migrations.
 
 M4 implements repositories for policy snapshots, decision events, bans, audit records, users, browser sessions, allowlists, and typed-plan authorization. Policy snapshots and bounded decision explanations are persisted asynchronously; the live in-memory decision buffer remains bounded. Ban creation records `pending`, then becomes `active` only after confirmed kernel state; failed/revoked/expired records are preserved. Raw access-log lines are transient parser input and are never inserted into SQLite. Retention cleanup beyond expiry state remains later hardening work.
 
@@ -390,6 +390,17 @@ VALUES (1, 0, '');
 
 A `NULL` column keeps the YAML value effective; a non-`NULL` value is an explicit operator override. `sources_json` holds the complete source list as a bounded JSON array when the operator saved sources from the WebUI. The daemon applies the overrides to the loaded YAML configuration, re-validates the merged configuration with the same rules as `config validate`, and uses the result at startup. The running daemon keeps its startup configuration until it is restarted; `GET /v1/settings` reports `restart_required` while the persisted overrides differ from the applied ones. Every change is recorded as a `settings.update` audit record with bounded before/after JSON. The table never stores credentials, session tokens, or raw log lines.
 
+### Source build migration additions
+
+Migration `0007_update_source_build` is forward-only. SQLite cannot alter a `CHECK` constraint in place, so the migration recreates `update_state` and `update_history` with the expanded state set and copies every existing row. The new states are `fetching` and `building`, used by the opt-in fetch-and-build update mode:
+
+```sql
+state IN ('disabled', 'idle', 'checking', 'available', 'fetching', 'building',
+          'downloading', 'staged', 'applying', 'applied', 'failed', 'rolled_back')
+```
+
+The migration preserves the single-row `update_state` invariant, the append-only `update_history` rows, and the `idx_update_history_time` index. It adds no columns and stores no new data. The source-build manifest and artifact checksums live only in the staged bundle under `update.staging_dir/versions/<version>`; the database stores only the staged version, path, and manifest hash as before.
+
 ### DDL notes
 
 - The partial unique index prevents two simultaneously pending / active entries for the same family and CIDR. If a block is re-applied after expiration, create a new history row.
@@ -527,9 +538,14 @@ update:
   check_interval: 6h
   public_key: ""
   allow_prerelease: false
+  source_build:
+    enabled: false
+    repository_url: https://github.com/blackhiden/Nginx-Guard.git
+    branch: main
+    build_timeout: 30m
 ```
 
-`enabled` defaults to `false`. When enabled, `manifest_url` must be an HTTPS URL or an absolute local path, `public_key` must be a base64 Ed25519 key, `staging_dir` must be absolute, `max_bundle_bytes` must be positive and at most 1 GiB, `max_manifest_bytes` must be positive and at most 16 MiB (default 1 MiB), and `check_interval` must be within `1m..24h`. `channel` is `stable` or `prerelease`; `pinned_version` is an optional semantic version. The manifest URL and raw artifact bytes are never persisted. The daemon-owned `update_state` row stores the staged version, staging path, and staged SHA-256 so the daemon can re-verify the staged bundle before an apply or rollback; the control API never returns the manifest URL, staging path, or artifact bytes.
+`enabled` defaults to `false`. When enabled, `manifest_url` must be an HTTPS URL or an absolute local path, `public_key` must be a base64 Ed25519 key, `staging_dir` must be absolute, `max_bundle_bytes` must be positive and at most 1 GiB, `max_manifest_bytes` must be positive and at most 16 MiB (default 1 MiB), and `check_interval` must be within `1m..24h`. `channel` is `stable` or `prerelease`; `pinned_version` is an optional semantic version. When `source_build.enabled` is true, `manifest_url` and `public_key` may be omitted (source-only mode); when either is present, both are validated. `source_build.repository_url` must be an HTTPS URL without embedded credentials, `source_build.branch` must be a safe branch name, and `source_build.build_timeout` must be within `1m..2h`. The manifest URL and raw artifact bytes are never persisted. The daemon-owned `update_state` row stores the staged version, staging path, and staged SHA-256 so the daemon can re-verify the staged bundle before an apply or rollback; the control API never returns the manifest URL, staging path, or artifact bytes. The source-build manifest and artifact checksums live only in the staged bundle under `update.staging_dir/versions/<version>`.
 
 ## 6. Nginx normalized event schema
 

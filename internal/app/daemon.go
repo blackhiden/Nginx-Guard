@@ -394,6 +394,11 @@ func (daemon *Daemon) AutoUpdate(ctx context.Context, actor mitigation.Actor, re
 	return daemon.updateService.AutoUpdate(ctx, actor, requestID, confirm)
 }
 
+// SourceBuild fetches, builds, stages, and authorizes a source-built update.
+func (daemon *Daemon) SourceBuild(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateAutoResult, error) {
+	return daemon.updateService.SourceBuild(ctx, actor, requestID, confirm)
+}
+
 // EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.
 func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitigation.Actor, requestID string) error {
 	if !daemon.firewallOn || daemon.disabler == nil {
