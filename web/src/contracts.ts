@@ -438,6 +438,10 @@ export interface FirewallPlanResponse {
   plan_fingerprint: string;
 }
 
+export interface FirewallAuthorizationResponse {
+  plan_fingerprint: string;
+}
+
 export interface UpdateAutoResponse {
   auto: { state: string };
 }

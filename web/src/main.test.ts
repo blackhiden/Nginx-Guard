@@ -984,7 +984,7 @@ describe("authenticated WebUI", () => {
       "Only administrators can restart the daemon service.",
     );
     expect(document.body.textContent).toContain(
-      "Only administrators can create the owned nftables foundation.",
+      "Only administrators can create or authorize the owned nftables foundation.",
     );
   });
 
@@ -1099,6 +1099,111 @@ describe("authenticated WebUI", () => {
       expect(document.body.textContent).toContain("source_not_found"),
     );
     expect(document.body.textContent).toContain("no such file or directory");
+  });
+
+  it("lets an administrator authorize the verified firewall plan", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    const firewallStatus = {
+      state: "review_required",
+      read_only: true,
+      mutation_allowed: false,
+      table: {
+        ownership: "structural_candidate",
+        detail:
+          "the table matches the M3 structural signature; mutation remains disabled until a later ownership protocol authorizes it",
+      },
+    };
+    const plan = {
+      result: {
+        plan: {
+          table: {
+            family: "inet",
+            name: "nginx_guard",
+            ownership_marker: "nginx-guard:owned",
+          },
+          integration: {
+            mode: "managed_base_chain",
+            chain: "input",
+            hook: "input",
+            priority: -10,
+          },
+          sets: [],
+          rules: [],
+          eligible_direct_sources: 1,
+          ineligible_source_count: 0,
+          dry_run: true,
+          mutation_allowed: false,
+        },
+        preflight: firewallStatus,
+      },
+      plan_fingerprint: "fingerprint-1234567890",
+    };
+    let planAuthorized = false;
+    const fetchMock = vi.fn((input: string) => {
+      if (input === "/api/v1/auth/session")
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "admin",
+              username: "admin",
+              role: "admin",
+              session_id: "session",
+            },
+          }),
+        );
+      if (input === "/api/v1/firewall/status")
+        return Promise.resolve(response({ firewall: firewallStatus }));
+      if (input === "/api/v1/firewall/plan")
+        return Promise.resolve(response(plan));
+      if (input === "/api/v1/firewall/authorize") {
+        planAuthorized = true;
+        return Promise.resolve(
+          response({ plan_fingerprint: "fingerprint-1234567890" }),
+        );
+      }
+      if (input === "/api/v1/automatic?limit=50") {
+        const base = dashboardResponses["/api/v1/automatic?limit=50"] as {
+          plan: Record<string, unknown>;
+        };
+        return Promise.resolve(
+          response({ plan: { ...base.plan, plan_authorized: planAuthorized } }),
+        );
+      }
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("admin · admin"),
+    );
+    window.location.hash = "#/system";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("Authorize firewall plan"),
+    );
+    expect(document.body.textContent).toContain("not authorized");
+    const button = document.querySelector<HTMLButtonElement>(
+      "[data-action='authorize-firewall']",
+    );
+    if (!button) throw new Error("authorize button missing");
+    button.click();
+    await vi.waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/firewall/authorize",
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "The current firewall plan is authorized for typed mutations.",
+      ),
+    );
+    expect(
+      document.querySelector("[data-action='authorize-firewall']"),
+    ).toBeNull();
   });
 
   it("lets an administrator create the owned nftables foundation when the table is absent", async () => {
