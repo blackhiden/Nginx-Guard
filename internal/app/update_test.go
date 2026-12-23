@@ -709,6 +709,24 @@ func waitForUpdateState(t *testing.T, daemon *Daemon, want string) store.UpdateS
 	}
 }
 
+// waitForFile polls until the file exists and returns its contents. The
+// authorization marker is written after the durable state moves to applying,
+// so a test that observes the state must still wait for the marker.
+func waitForFile(t *testing.T, path string) []byte {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		contents, err := os.ReadFile(path)
+		if err == nil {
+			return contents
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("read %s: %v", filepath.Base(path), err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestAutoUpdateDownloadsStagesAndAuthorizesApply(t *testing.T) {
 	t.Parallel()
 
@@ -728,10 +746,7 @@ func TestAutoUpdateDownloadsStagesAndAuthorizesApply(t *testing.T) {
 	if state.StagedVersion != "v1.1.0" {
 		t.Fatalf("applying state = %#v, want staged v1.1.0", state)
 	}
-	contents, err := os.ReadFile(filepath.Join(stagingDir, update.AuthorizationMarkerName))
-	if err != nil {
-		t.Fatalf("read authorization marker: %v", err)
-	}
+	contents := waitForFile(t, filepath.Join(stagingDir, update.AuthorizationMarkerName))
 	marker, err := update.ParseAuthorizationMarker(contents)
 	if err != nil {
 		t.Fatalf("ParseAuthorizationMarker() returned an error: %v", err)
