@@ -24,6 +24,9 @@ import type {
   RuntimeSettingsResponse,
   RuntimeSettingsUpdateRequest,
   SystemRestartResponse,
+  FirewallPlanResponse,
+  FirewallStatus,
+  UpdateAutoResponse,
 } from "./contracts";
 
 export class APIError extends Error {
@@ -174,14 +177,13 @@ export const api = {
   reconcile: (signal?: AbortSignal) =>
     get<ReconciliationResponse>("/api/v1/firewall/reconcile", signal),
   firewallStatus: (signal?: AbortSignal) =>
-    get<{
-      firewall: {
-        state: string;
-        read_only: boolean;
-        mutation_allowed: boolean;
-        table: { ownership: string; detail: string };
-      };
-    }>("/api/v1/firewall/status", signal),
+    get<{ firewall: FirewallStatus }>("/api/v1/firewall/status", signal),
+  firewallPlan: (signal?: AbortSignal) =>
+    get<FirewallPlanResponse>("/api/v1/firewall/plan", signal),
+  provisionFirewall: (fingerprint: string) =>
+    request<void>("POST", "/api/v1/firewall/provision", {
+      plan_fingerprint: fingerprint,
+    }),
   session: (signal?: AbortSignal) =>
     get<SessionResponse>("/api/v1/auth/session", signal),
   login: (username: string, password: string) =>
@@ -221,6 +223,10 @@ export const api = {
     }),
   rollbackUpdate: () =>
     request<UpdateRollbackResponse>("POST", "/api/v1/update/rollback", {
+      confirm: true,
+    }),
+  autoUpdate: () =>
+    request<UpdateAutoResponse>("POST", "/api/v1/update/auto", {
       confirm: true,
     }),
   settings: (signal?: AbortSignal) =>

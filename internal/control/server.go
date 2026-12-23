@@ -114,6 +114,10 @@ type updateRollbackService interface {
 	RollbackUpdate(context.Context, mitigation.Actor, string, bool) (app.UpdateRollbackResult, error)
 }
 
+type updateAutoService interface {
+	AutoUpdate(context.Context, mitigation.Actor, string, bool) (app.UpdateAutoResult, error)
+}
+
 type settingsService interface {
 	RuntimeSettings(context.Context) (app.RuntimeSettingsView, error)
 }
@@ -976,6 +980,42 @@ func registerUpdateRoutes(mux *http.ServeMux, service ReadService, policy PeerPo
 		}
 		writeJSON(writer, http.StatusOK, UpdateRollbackResponse{Rollback: result})
 	})
+	mux.HandleFunc(updatePath+"/auto", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		autoService, ok := service.(updateAutoService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageUpdates)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		var body UpdateAutoRequest
+		if err := decodeJSON(request, &body); err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		if !body.Confirm {
+			writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
+			return
+		}
+		result, err := autoService.AutoUpdate(request.Context(), actor, requestID(request), body.Confirm)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, UpdateAutoResponse{Auto: result})
+	})
 }
 
 func registerSettingsRoutes(mux *http.ServeMux, service ReadService, policy PeerPolicy) {
@@ -1283,6 +1323,10 @@ func writeOperationError(writer http.ResponseWriter, err error) {
 		writeError(writer, http.StatusConflict, "update_not_staged", stableMessage("update_not_staged"))
 	case errors.Is(err, app.ErrUpdateNotApplied):
 		writeError(writer, http.StatusConflict, "update_not_applied", stableMessage("update_not_applied"))
+	case errors.Is(err, app.ErrUpdateInProgress):
+		writeError(writer, http.StatusConflict, "update_in_progress", stableMessage("update_in_progress"))
+	case errors.Is(err, app.ErrUpdateNotAvailable):
+		writeError(writer, http.StatusConflict, "update_not_available", stableMessage("update_not_available"))
 	case errors.Is(err, app.ErrInvalidSettings):
 		writeError(writer, http.StatusBadRequest, "invalid_request", stableMessage("invalid_request"))
 	case errors.Is(err, app.ErrRestartConfirmationRequired):
@@ -1318,6 +1362,10 @@ func stableMessage(code string) string {
 		return "no verified update bundle is staged"
 	case "update_not_applied":
 		return "no applied update is available to roll back"
+	case "update_in_progress":
+		return "an update operation is already in progress"
+	case "update_not_available":
+		return "no newer release is available"
 	case "restart_unavailable":
 		return "the daemon cannot restart itself in this process"
 	default:

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -432,6 +433,75 @@ func TestCheckerIsRepeatable(t *testing.T) {
 	second := checker.Check(context.Background())
 	if first.Status != second.Status || first.Reason != second.Reason || first.ManifestVersion != second.ManifestVersion {
 		t.Fatalf("Check() is not repeatable: %#v vs %#v", first, second)
+	}
+}
+
+func TestCheckerDerivesBundleSourceAndOpensLocalBundle(t *testing.T) {
+	t.Parallel()
+
+	publicKey, privateKey := testKeyPair(t)
+	contents := signedManifestBytes(t, privateKey, nil)
+	directory := t.TempDir()
+	manifestPath := filepath.Join(directory, "release.json")
+	if err := os.WriteFile(manifestPath, contents, 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	bundlePath := filepath.Join(directory, "nginx-guard-v1.2.3-linux-amd64.tar.gz")
+	if err := os.WriteFile(bundlePath, []byte("bundle-bytes"), 0o600); err != nil {
+		t.Fatalf("write bundle: %v", err)
+	}
+	checker, err := NewChecker(CheckerOptions{
+		Client:         &http.Client{},
+		Source:         manifestPath,
+		PublicKey:      publicKey,
+		CurrentVersion: "v1.2.0",
+		Arch:           "linux/amd64",
+	})
+	if err != nil {
+		t.Fatalf("NewChecker: %v", err)
+	}
+	availability, manifest := checker.CheckWithManifest(context.Background())
+	if availability.Status != AvailabilityAvailable || manifest.Version != "v1.2.3" {
+		t.Fatalf("CheckWithManifest() = %#v, %#v", availability, manifest)
+	}
+	source, err := checker.BundleSource(manifest)
+	if err != nil {
+		t.Fatalf("BundleSource() returned an error: %v", err)
+	}
+	if source != bundlePath {
+		t.Fatalf("BundleSource() = %q, want %q", source, bundlePath)
+	}
+	reader, err := checker.OpenBundle(context.Background(), manifest)
+	if err != nil {
+		t.Fatalf("OpenBundle() returned an error: %v", err)
+	}
+	defer reader.Close()
+	body, err := io.ReadAll(reader)
+	if err != nil || string(body) != "bundle-bytes" {
+		t.Fatalf("OpenBundle() body = %q, %v", body, err)
+	}
+}
+
+func TestCheckerDerivesHTTPSBundleSource(t *testing.T) {
+	t.Parallel()
+
+	publicKey, _ := testKeyPair(t)
+	checker, err := NewChecker(CheckerOptions{
+		Client:         &http.Client{},
+		Source:         "https://releases.example.test/nginx-guard/release.json",
+		PublicKey:      publicKey,
+		CurrentVersion: "v1.2.0",
+		Arch:           "linux/amd64",
+	})
+	if err != nil {
+		t.Fatalf("NewChecker: %v", err)
+	}
+	source, err := checker.BundleSource(Manifest{Version: "v1.2.3", Arch: "linux/amd64"})
+	if err != nil {
+		t.Fatalf("BundleSource() returned an error: %v", err)
+	}
+	if source != "https://releases.example.test/nginx-guard/nginx-guard-v1.2.3-linux-amd64.tar.gz" {
+		t.Fatalf("BundleSource() = %q", source)
 	}
 }
 

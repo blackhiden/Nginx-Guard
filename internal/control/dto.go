@@ -258,6 +258,16 @@ type UpdateRollbackResponse struct {
 	Rollback app.UpdateRollbackResult `json:"rollback"`
 }
 
+// UpdateAutoRequest requests an explicit administrator-confirmed automatic update.
+type UpdateAutoRequest struct {
+	Confirm bool `json:"confirm"`
+}
+
+// UpdateAutoResponse returns the bounded result of an automatic update request.
+type UpdateAutoResponse struct {
+	Auto app.UpdateAutoResult `json:"auto"`
+}
+
 // RuntimeSettingsResponse returns the effective operator-managed configuration.
 type RuntimeSettingsResponse struct {
 	Settings app.RuntimeSettingsView `json:"settings"`

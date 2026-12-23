@@ -13,6 +13,7 @@ import type {
   RuntimeSettings,
   SourceSettings,
   RuntimeSettingsUpdateRequest,
+  FirewallPlanResponse,
   SourceStatus,
   UpdateAvailability,
   UpdateStatus,
@@ -41,6 +42,7 @@ interface DashboardModel {
     table: { ownership: string; detail: string };
   };
   settings?: RuntimeSettings;
+  firewallPlan?: FirewallPlanResponse;
   notice?: string;
   error?: string;
 }
@@ -206,6 +208,7 @@ async function loadDashboard(): Promise<void> {
       reconciliationResponse,
       firewallResponse,
       settingsResponse,
+      firewallPlanResponse,
     ] = await Promise.all([
       api.status(activeRequest.signal),
       api.sources(activeRequest.signal),
@@ -216,6 +219,7 @@ async function loadDashboard(): Promise<void> {
       api.reconcile(activeRequest.signal),
       api.firewallStatus(activeRequest.signal),
       api.settings(activeRequest.signal),
+      api.firewallPlan(activeRequest.signal),
     ]);
     dashboard = {
       state: sourcesResponse.sources.length === 0 ? "empty" : "ready",
@@ -229,6 +233,7 @@ async function loadDashboard(): Promise<void> {
       reconciliation: reconciliationResponse.reconciliation,
       firewall: firewallResponse.firewall,
       settings: settingsResponse.settings,
+      firewallPlan: firewallPlanResponse,
     };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") return;
@@ -432,6 +437,34 @@ async function rollbackUpdate(): Promise<void> {
       ...update,
       submitting: false,
       error: apiMessage(error, "The rollback could not be completed."),
+    };
+    render();
+  }
+}
+
+async function autoUpdate(): Promise<void> {
+  if (update.submitting) return;
+  if (
+    !window.confirm(
+      "Check for a newer release, download and verify it, and authorize the privileged helper to apply it?",
+    )
+  )
+    return;
+  update = { ...update, error: undefined, notice: undefined, submitting: true };
+  render();
+  try {
+    const response = await api.autoUpdate();
+    update = {
+      ...update,
+      submitting: false,
+      notice: `Automatic update started (${response.auto.state}). This page refreshes automatically.`,
+    };
+    await loadUpdate();
+  } catch (error) {
+    update = {
+      ...update,
+      submitting: false,
+      error: apiMessage(error, "The automatic update could not be started."),
     };
     render();
   }
@@ -923,11 +956,12 @@ function updateControls(): string {
     isUpdateInFlight(status?.state) || Boolean(update.submitting);
   const staged = status?.state === "staged" && Boolean(status.staged_version);
   const applied = status?.state === "applied";
+  const autoDisabled = inFlight ? " disabled" : "";
   const checkDisabled = inFlight ? " disabled" : "";
   const stageDisabled = inFlight ? " disabled" : "";
   const applyDisabled = staged && !inFlight ? "" : " disabled";
   const rollbackDisabled = applied && !inFlight ? "" : " disabled";
-  return `<section class="operation-form"><div><p class="eyebrow">ADMIN CONTROLS</p><h2>Authorized release actions</h2><p>Check the configured manifest, stage a verified bundle, apply the staged release, or roll back the installed version. Every action is authorized and audited by the daemon.</p></div><div class="update-controls"><button class="secondary-button" type="button" data-action="check-update"${checkDisabled}>Check for updates</button><form data-form="stage-update"><label>Release bundle<input name="bundle" type="file" accept=".tar.gz,.tgz,application/gzip,application/octet-stream" required${stageDisabled}></label><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit"${stageDisabled}>Verify and stage bundle</button></form><div class="update-action-row"><button class="primary-button" type="button" data-action="apply-update"${applyDisabled}>Apply staged release</button><button class="secondary-button" type="button" data-action="rollback-update"${rollbackDisabled}>Roll back installed release</button></div><p class="form-error" data-update-error aria-live="polite"></p></div></section>`;
+  return `<section class="operation-form"><div><p class="eyebrow">ADMIN CONTROLS</p><h2>Authorized release actions</h2><p>Update now checks the configured manifest, downloads and verifies the release bundle, stages it, and authorizes the privileged helper to apply it. Every action is authorized and audited by the daemon.</p></div><div class="update-controls"><div class="update-action-row"><button class="primary-button" type="button" data-action="auto-update"${autoDisabled}>Update now</button><button class="secondary-button" type="button" data-action="check-update"${checkDisabled}>Check for updates</button></div><form data-form="stage-update"><label>Manual bundle staging (optional)<input name="bundle" type="file" accept=".tar.gz,.tgz,application/gzip,application/octet-stream" required${stageDisabled}></label><p class="form-error" data-form-error aria-live="polite"></p><button class="secondary-button" type="submit"${stageDisabled}>Verify and stage bundle</button></form><div class="update-action-row"><button class="primary-button" type="button" data-action="apply-update"${applyDisabled}>Apply staged release</button><button class="secondary-button" type="button" data-action="rollback-update"${rollbackDisabled}>Roll back installed release</button></div><p class="form-error" data-update-error aria-live="polite"></p></div></section>`;
 }
 
 function updateStateBanner(status: UpdateStatus): string {
@@ -1091,7 +1125,37 @@ function firewallPosture(): string {
   const firewall = dashboard.firewall;
   const reconciliation = dashboard.reconciliation;
   if (!firewall || !reconciliation) return "";
-  return `<section class="content-section" aria-labelledby="firewall-posture-title"><div class="section-heading"><div><p class="eyebrow">FIREWALL POSTURE</p><h2 id="firewall-posture-title">Owned resources and drift</h2></div></div><div class="focus-panel posture-panel"><dl class="service-facts"><div><dt>Inspection</dt><dd>${escapeHTML(firewall.state)}</dd></div><div><dt>Ownership</dt><dd>${escapeHTML(firewall.table.ownership)}</dd></div><div><dt>Reconciliation</dt><dd>${escapeHTML(reconciliation.state)}</dd></div><div><dt>Desired</dt><dd>${reconciliation.desired_elements}</dd></div><div><dt>Observed</dt><dd>${reconciliation.observed_elements}</dd></div><div><dt>Unknown</dt><dd>${reconciliation.unknown_elements}</dd></div></dl><p class="posture-detail">${escapeHTML(reconciliation.detail || firewall.table.detail)}</p></div></section>`;
+  const plan = dashboard.firewallPlan;
+  const planView = plan ? firewallPlanView(plan) : "";
+  return `<section class="content-section" aria-labelledby="firewall-posture-title"><div class="section-heading"><div><p class="eyebrow">FIREWALL POSTURE</p><h2 id="firewall-posture-title">Owned resources and drift</h2></div></div><div class="focus-panel posture-panel"><dl class="service-facts"><div><dt>Inspection</dt><dd>${escapeHTML(firewall.state)}</dd></div><div><dt>Ownership</dt><dd>${escapeHTML(firewall.table.ownership)}</dd></div><div><dt>Reconciliation</dt><dd>${escapeHTML(reconciliation.state)}</dd></div><div><dt>Desired</dt><dd>${reconciliation.desired_elements}</dd></div><div><dt>Observed</dt><dd>${reconciliation.observed_elements}</dd></div><div><dt>Unknown</dt><dd>${reconciliation.unknown_elements}</dd></div></dl><p class="posture-detail">${escapeHTML(reconciliation.detail || firewall.table.detail)}</p></div>${planView}</section>`;
+}
+
+function firewallPlanView(plan: FirewallPlanResponse): string {
+  const definition = plan.result.plan;
+  const integration = definition.integration;
+  const hook = integration.hook
+    ? ` hook ${escapeHTML(integration.hook)} priority ${integration.priority ?? 0}`
+    : "";
+  const sets = definition.sets
+    .map(
+      (set) =>
+        `<li><code>${escapeHTML(set.name)}</code> ${escapeHTML(set.address_family)} timeout ${set.default_timeout_ms} ms, max ${set.maximum_elements}</li>`,
+    )
+    .join("");
+  const canProvision =
+    principal?.role === "admin" &&
+    plan.result.preflight.state === "ready" &&
+    plan.result.preflight.table.ownership === "absent" &&
+    Boolean(plan.plan_fingerprint);
+  let control: string;
+  if (canProvision) {
+    control = `<div class="firewall-provision"><button class="primary-button" type="button" data-action="provision-firewall">Create owned nftables foundation</button><p class="form-error" data-provision-error aria-live="polite"></p></div>`;
+  } else if (principal?.role === "admin") {
+    control = `<p class="settings-hint">The owned foundation can be created only when the dedicated table is absent and preflight is ready. Existing tables and rules are never modified.</p>`;
+  } else {
+    control = `<p class="settings-hint">Only administrators can create the owned nftables foundation.</p>`;
+  }
+  return `<div class="firewall-plan"><p class="eyebrow">TYPED FIREWALL PLAN</p><dl class="service-facts"><div><dt>Table</dt><dd><code>${escapeHTML(definition.table.family)} ${escapeHTML(definition.table.name)}</code></dd></div><div><dt>Chain</dt><dd><code>${escapeHTML(integration.chain)}</code> (${escapeHTML(integration.mode)}${hook})</dd></div><div><dt>Plan fingerprint</dt><dd><code>${escapeHTML(plan.plan_fingerprint.slice(0, 16))}…</code></dd></div></dl><ul class="firewall-set-list">${sets}</ul><p class="settings-hint">Creating the foundation adds only the owned <code>${escapeHTML(definition.table.name)}</code> table, its chain, and its two timeout sets. Existing nftables tables, chains, and rules are left untouched.</p>${control}</div>`;
 }
 
 function automaticRollbackControl(): string {
@@ -1303,6 +1367,12 @@ function bindInteractions(): void {
   document
     .querySelector<HTMLButtonElement>("[data-action='restart-service']")
     ?.addEventListener("click", () => void restartService());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='auto-update']")
+    ?.addEventListener("click", () => void autoUpdate());
+  document
+    .querySelector<HTMLButtonElement>("[data-action='provision-firewall']")
+    ?.addEventListener("click", () => void provisionFirewall());
 }
 
 async function rollbackAutomatic(): Promise<void> {
@@ -1482,6 +1552,35 @@ function addSourceRow(): void {
   added
     ?.querySelector<HTMLButtonElement>("[data-action='remove-source']")
     ?.addEventListener("click", () => added.remove());
+}
+
+async function provisionFirewall(): Promise<void> {
+  if (principal?.role !== "admin") return;
+  const plan = dashboard.firewallPlan;
+  if (!plan || !plan.plan_fingerprint) return;
+  if (
+    !window.confirm(
+      "Create the owned inet nginx_guard table, chain, and timeout sets? Existing nftables tables and rules are not modified.",
+    )
+  )
+    return;
+  const errorElement = document.querySelector<HTMLElement>(
+    "[data-provision-error]",
+  );
+  if (errorElement) errorElement.textContent = "";
+  try {
+    await api.provisionFirewall(plan.plan_fingerprint);
+    await loadDashboard();
+    dashboard.notice =
+      "The owned nftables foundation was created and confirmed.";
+    render();
+  } catch (error) {
+    if (errorElement)
+      errorElement.textContent = apiMessage(
+        error,
+        "The owned nftables foundation could not be created.",
+      );
+  }
 }
 
 function escapeHTML(value: string): string {

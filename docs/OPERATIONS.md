@@ -12,6 +12,12 @@ The "Restart nginx-guardd.service" control records a `system.restart` audit entr
 
 The YAML configuration remains the base configuration. A WebUI-saved value is an override stored in SQLite; editing the YAML file later does not change an overridden value until the override is replaced from the WebUI. The settings view shows `nftables_source` as `yaml` or `webui` so the effective source is visible.
 
+## WebUI firewall foundation and automatic update
+
+When `nftables.enabled` is true and the dedicated `inet nginx_guard` table is absent, the System view shows the typed firewall plan and a "Create owned nftables foundation" button for administrators. The button sends the current plan fingerprint to `POST /v1/firewall/provision`; the daemon re-checks the fingerprint, refuses conflicts, creates only the owned table, chain, and timeout sets, confirms the structural signature, and audits the result. Existing nftables tables, chains, and rules are never modified. If the table exists with a different signature, the daemon refuses and reports a conflict.
+
+The Updates view offers an "Update now" button for administrators. It checks the configured manifest, downloads the release bundle from the conventional location next to the manifest source (`nginx-guard-<version>-<arch>.tar.gz`), verifies and stages it, and authorizes the privileged helper to apply it. The download uses the same HTTPS-only, host-restricted redirect policy as the manifest and is bounded by `update.max_bundle_bytes`. Manual bundle staging remains available as an optional fallback for local or air-gapped bundles.
+
 ## Target-host restrictions
 
 - Run the daemon only on a validated Linux host where the Nginx logged client address is the address visible at the intended nftables input hook.

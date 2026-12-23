@@ -385,3 +385,58 @@ export interface RuntimeSettingsUpdateRequest {
 export interface SystemRestartResponse {
   restarting: boolean;
 }
+
+export interface FirewallPlan {
+  table: { family: string; name: string; ownership_marker: string };
+  integration: {
+    mode: string;
+    chain: string;
+    hook?: string;
+    priority?: number;
+  };
+  sets: {
+    name: string;
+    address_family: string;
+    default_timeout_ms: number;
+    maximum_elements: number;
+  }[];
+  rules: { address_family: string; set_name: string; action: string }[];
+  eligible_direct_sources: number;
+  ineligible_source_count: number;
+  dry_run: boolean;
+  mutation_allowed: boolean;
+}
+
+export interface FirewallStatus {
+  state: string;
+  read_only: boolean;
+  mutation_allowed: boolean;
+  table: {
+    exists?: boolean;
+    ownership: string;
+    detail: string;
+    chains?: {
+      name: string;
+      base: boolean;
+      hook?: string;
+      priority?: number;
+    }[];
+    sets?: {
+      name: string;
+      address_family?: string;
+      has_timeout?: boolean;
+      default_timeout_ms?: number;
+      element_count?: number;
+    }[];
+  };
+  conflicts?: { code: string; severity: string; detail: string }[];
+}
+
+export interface FirewallPlanResponse {
+  result: { plan: FirewallPlan; preflight: FirewallStatus };
+  plan_fingerprint: string;
+}
+
+export interface UpdateAutoResponse {
+  auto: { state: string };
+}

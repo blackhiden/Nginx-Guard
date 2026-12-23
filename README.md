@@ -287,6 +287,10 @@ The `firewall_plan_built` record lists the expected table, chain, hook, priority
 
 The WebUI System view lets an administrator edit `nftables.enabled`, the bounded `ingestion` values, and the configured sources, and restart `nginx-guardd.service` without SSH. Changes are validated against the YAML configuration, stored as durable operator overrides in SQLite (migration `0006_runtime_settings`), audited, and applied on the next daemon start; the view reports `restart_required` until then. Enabling `nftables.enabled` makes M3 inspection and planning available but never enables automatic enforcement. The restart control records an audit entry and asks the daemon to exit cleanly; the packaged unit uses `Restart=always` so systemd starts it again. The WebUI process remains unprivileged and never writes the YAML configuration or calls systemd directly. See `docs/OPERATIONS.md`.
 
+When `nftables.enabled` is true and the dedicated `inet nginx_guard` table is absent, the System view shows the typed firewall plan and a "Create owned nftables foundation" button for administrators. The daemon re-checks the exact plan fingerprint, refuses conflicts, creates only the owned table, chain, and timeout sets, and never modifies existing nftables resources.
+
+The Updates view offers an "Update now" button that checks the configured manifest, downloads the release bundle from the conventional location next to the manifest source (`nginx-guard-<version>-<arch>.tar.gz`), verifies and stages it, and authorizes the privileged helper to apply it, so no manual bundle upload is required. Manual bundle staging remains available as an optional fallback.
+
 ## WebUI design decisions
 
 The WebUI follows `docs/DESIGN.md`:

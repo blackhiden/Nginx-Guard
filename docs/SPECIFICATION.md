@@ -227,6 +227,7 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 - The daemon never applies an update itself. An authorized administrator requests an apply through the CLI or WebUI; the daemon writes a bounded signed authorization marker, and a root-owned `nginx-guard-update` helper re-verifies the marker and bundle before replacing files and restarting services.
 - Apply is health-gated: the helper backs up the database and current binaries/assets, stops the WebUI then the daemon, swaps the versioned layout, restarts the daemon, waits for readiness, then starts the WebUI. A failed readiness check triggers automatic rollback.
 - Apply and rollback require the `admin` role, CSRF, and explicit confirmation, and are audited.
+- The daemon may download the release bundle itself from the conventional location next to the manifest source (`nginx-guard-<version>-<arch>.tar.gz`) when an administrator requests an automatic update. The download uses the same HTTPS-only, host-restricted redirect policy as the manifest, is bounded by `update.max_bundle_bytes`, and is verified against the signed manifest before staging. `POST /v1/update/auto` requires the `admin` role, CSRF for browser peers, and `confirm: true`; it runs in the background and moves the durable state through `checking`, `downloading`, `staged`, and `applying`.
 - The WebUI process never gains root or `CAP_NET_ADMIN`; the daemon never accepts arbitrary shell commands or filesystem paths.
 - Migrations are forward-only; rollback restores binaries only, never the schema.
 
@@ -238,6 +239,7 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 - `GET /v1/settings` returns the desired configuration (the YAML base with the persisted overrides applied) and whether a restart is required to apply it; it is readable by any authenticated role. `POST /v1/settings` requires the `admin` role, CSRF for browser peers, and records a `settings.update` audit entry with bounded before/after values.
 - `POST /v1/system/restart` requires the `admin` role, CSRF for browser peers, and an explicit `confirm: true` body. It records a `system.restart` audit entry and asks the daemon to exit cleanly so the service manager restarts it. The daemon never invokes `systemctl` or a shell, and the WebUI process never gains privilege.
 - Enabling `nftables.enabled` from the WebUI never enables automatic enforcement: the durable operating mode remains authoritative and `enforce` still requires an explicit administrator transition and plan authorization.
+- The WebUI System view shows the typed firewall plan and, for administrators, a control that creates the owned nftables foundation when the dedicated table is absent and preflight is ready. `POST /v1/firewall/provision` requires the `admin` role, CSRF for browser peers, and the exact current plan fingerprint; the daemon refuses conflicts and never modifies existing nftables tables, chains, or rules.
 - The WebUI System view exposes the settings form and restart control to administrators and a read-only summary to other roles. The server remains authoritative for authorization.
 
 ### M2 policy document

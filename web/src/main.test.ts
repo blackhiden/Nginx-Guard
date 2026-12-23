@@ -121,6 +121,53 @@ const dashboardResponses: Record<string, unknown> = {
       table: { ownership: "not_inspected", detail: "nftables disabled" },
     },
   },
+  "/api/v1/firewall/plan": {
+    result: {
+      plan: {
+        table: {
+          family: "inet",
+          name: "nginx_guard",
+          ownership_marker: "nginx-guard:owned",
+        },
+        integration: {
+          mode: "managed_base_chain",
+          chain: "input",
+          hook: "input",
+          priority: -10,
+        },
+        sets: [
+          {
+            name: "blocked_v4",
+            address_family: "ipv4",
+            default_timeout_ms: 600000,
+            maximum_elements: 500,
+          },
+          {
+            name: "blocked_v6",
+            address_family: "ipv6",
+            default_timeout_ms: 600000,
+            maximum_elements: 500,
+          },
+        ],
+        rules: [
+          { address_family: "ipv4", set_name: "blocked_v4", action: "drop" },
+          { address_family: "ipv6", set_name: "blocked_v6", action: "drop" },
+        ],
+        eligible_direct_sources: 1,
+        ineligible_source_count: 0,
+        dry_run: true,
+        mutation_allowed: false,
+      },
+      preflight: {
+        state: "disabled",
+        read_only: true,
+        mutation_allowed: false,
+        table: { ownership: "not_inspected", detail: "nftables disabled" },
+      },
+    },
+    plan_fingerprint:
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  },
   "/api/v1/settings": {
     settings: {
       nftables_enabled: false,
@@ -930,8 +977,169 @@ describe("authenticated WebUI", () => {
     expect(
       document.querySelector("[data-action='restart-service']"),
     ).toBeNull();
+    expect(
+      document.querySelector("[data-action='provision-firewall']"),
+    ).toBeNull();
     expect(document.body.textContent).toContain(
       "Only administrators can restart the daemon service.",
+    );
+    expect(document.body.textContent).toContain(
+      "Only administrators can create the owned nftables foundation.",
+    );
+  });
+
+  it("lets an administrator start an automatic update without uploading a bundle", async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    let updateState = "idle";
+    const fetchMock = vi.fn((input: string) => {
+      if (input === "/api/v1/auth/session")
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "admin",
+              username: "admin",
+              role: "admin",
+              session_id: "session",
+            },
+          }),
+        );
+      if (input === "/api/v1/update/auto") {
+        updateState = "checking";
+        return Promise.resolve(response({ auto: { state: "checking" } }));
+      }
+      if (input === "/api/v1/update")
+        return Promise.resolve(
+          response({
+            update: {
+              enabled: true,
+              state: updateState,
+              current_version: "v1.0.0",
+              channel: "stable",
+              updated_at: "2026-12-13T00:00:00Z",
+            },
+          }),
+        );
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    await import("./main");
+    await vi.advanceTimersByTimeAsync(0);
+    window.location.hash = "#/update";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.advanceTimersByTimeAsync(0);
+    const autoButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='auto-update']",
+    );
+    if (!autoButton) throw new Error("auto update button missing");
+    autoButton.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/update/auto",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(document.body.textContent).toContain(
+      "Automatic update started (checking)",
+    );
+  });
+
+  it("lets an administrator create the owned nftables foundation when the table is absent", async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    document.cookie = "nginx_guard_csrf=test-csrf; path=/";
+    const firewallStatus = {
+      state: "ready",
+      read_only: true,
+      mutation_allowed: false,
+      table: { ownership: "absent", detail: "the dedicated table is absent" },
+    };
+    const plan = {
+      result: {
+        plan: {
+          table: {
+            family: "inet",
+            name: "nginx_guard",
+            ownership_marker: "nginx-guard:owned",
+          },
+          integration: {
+            mode: "managed_base_chain",
+            chain: "input",
+            hook: "input",
+            priority: -10,
+          },
+          sets: [
+            {
+              name: "blocked_v4",
+              address_family: "ipv4",
+              default_timeout_ms: 600000,
+              maximum_elements: 500,
+            },
+            {
+              name: "blocked_v6",
+              address_family: "ipv6",
+              default_timeout_ms: 600000,
+              maximum_elements: 500,
+            },
+          ],
+          rules: [],
+          eligible_direct_sources: 1,
+          ineligible_source_count: 0,
+          dry_run: true,
+          mutation_allowed: false,
+        },
+        preflight: firewallStatus,
+      },
+      plan_fingerprint: "fingerprint-1234567890",
+    };
+    const fetchMock = vi.fn((input: string) => {
+      if (input === "/api/v1/auth/session")
+        return Promise.resolve(
+          response({
+            principal: {
+              user_id: "admin",
+              username: "admin",
+              role: "admin",
+              session_id: "session",
+            },
+          }),
+        );
+      if (input === "/api/v1/firewall/status")
+        return Promise.resolve(response({ firewall: firewallStatus }));
+      if (input === "/api/v1/firewall/plan")
+        return Promise.resolve(response(plan));
+      if (input === "/api/v1/firewall/provision")
+        return Promise.resolve(new Response(null, { status: 204 }));
+      return Promise.resolve(response(dashboardResponses[input]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    await import("./main");
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("admin · admin"),
+    );
+    window.location.hash = "#/system";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "Create owned nftables foundation",
+      ),
+    );
+    const button = document.querySelector<HTMLButtonElement>(
+      "[data-action='provision-firewall']",
+    );
+    if (!button) throw new Error("provision button missing");
+    button.click();
+    await vi.waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/firewall/provision",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ plan_fingerprint: "fingerprint-1234567890" }),
+        }),
+      ),
     );
   });
 });
