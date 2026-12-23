@@ -360,7 +360,8 @@ func TestPeerAuthorizationExtractsLinuxUnixCredentials(t *testing.T) {
 }
 
 type mutationStubService struct {
-	added mitigation.AddRequest
+	added          mitigation.AddRequest
+	provisionError error
 }
 
 func (service mutationStubService) BootstrapAdmin(context.Context, string, string, string, string) (app.User, error) {
@@ -405,7 +406,7 @@ func (service mutationStubService) AuthorizeFirewallPlan(context.Context, mitiga
 	return "plan", nil
 }
 func (service mutationStubService) ProvisionFirewallFoundation(context.Context, mitigation.Actor, string, string) error {
-	return nil
+	return service.provisionError
 }
 func (service mutationStubService) EmergencyDisableFirewall(context.Context, mitigation.Actor, string) error {
 	return nil
@@ -606,6 +607,50 @@ func TestUpdateRoutesRequireAuthenticationAndAdmin(t *testing.T) {
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, check)
 	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+func TestFirewallProvisionRouteRequiresAdminAndMapsProvisioningErrors(t *testing.T) {
+	t.Parallel()
+
+	service := &mutationStubService{}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	request := httptest.NewRequest(http.MethodPost, firewallPath+"/provision", strings.NewReader(`{"plan_fingerprint":"fingerprint"}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "operator")
+	request.Header.Set(CSRFHeader, "csrf")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	request = httptest.NewRequest(http.MethodPost, firewallPath+"/provision", strings.NewReader(`{"plan_fingerprint":"fingerprint"}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("admin provision = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	service.provisionError = app.ErrFirewallNotProvisionable
+	request = httptest.NewRequest(http.MethodPost, firewallPath+"/provision", strings.NewReader(`{"plan_fingerprint":"fingerprint"}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusConflict, "firewall_not_provisionable")
+
+	service.provisionError = app.ErrFirewallProvisionFailed
+	request = httptest.NewRequest(http.MethodPost, firewallPath+"/provision", strings.NewReader(`{"plan_fingerprint":"fingerprint"}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusServiceUnavailable, "firewall_provision_failed")
 }
 
 func TestUpdateAutoRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {

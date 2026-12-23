@@ -134,6 +134,65 @@ func testFoundationInPrivateNetworkNamespace(t *testing.T) {
 	}
 }
 
+func TestFoundationProvisionAcceptsReviewRequiredPlan(t *testing.T) {
+	if os.Getenv(networkNamespaceChild) == "1" {
+		testFoundationProvisionAcceptsReviewRequiredPlan(t)
+		return
+	}
+	if _, err := exec.LookPath("unshare"); err != nil {
+		t.Skip("unshare is not available")
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("nft is not available")
+	}
+	command := exec.Command("unshare", "--user", "--map-root-user", "--net", os.Args[0], "-test.run=^TestFoundationProvisionAcceptsReviewRequiredPlan$", "-test.v")
+	command.Env = append(os.Environ(), networkNamespaceChild+"=1")
+	output, err := command.CombinedOutput()
+	if err == nil {
+		return
+	}
+	if isNamespaceUnavailable(output) {
+		t.Skipf("private user/network namespace is unavailable: %s", strings.TrimSpace(string(output)))
+	}
+	t.Fatalf("private namespace integration test failed: %v\n%s", err, output)
+}
+
+func testFoundationProvisionAcceptsReviewRequiredPlan(t *testing.T) {
+	plan, err := firewall.NewPlan(firewall.PlanInput{
+		TableName:             firewall.DedicatedTableName,
+		ChainName:             "input",
+		Integration:           firewall.IntegrationManagedBaseChain,
+		Hook:                  firewall.HookInput,
+		Priority:              -10,
+		IPv4SetName:           "blocked_v4",
+		IPv6SetName:           "blocked_v6",
+		DefaultTimeout:        time.Minute,
+		MaximumElements:       16,
+		EligibleDirectSources: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := nftadapter.NewAdapter()
+	status, err := adapter.Inspect(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("Inspect() returned an error: %v", err)
+	}
+	if status.State != "review_required" || status.Table.Ownership != firewall.OwnershipAbsent {
+		t.Fatalf("status = %#v, want review_required with an absent table", status)
+	}
+	if err := adapter.ProvisionOwnedFoundation(context.Background(), plan); err != nil {
+		t.Fatalf("ProvisionOwnedFoundation() returned an error for a review_required plan: %v", err)
+	}
+	status, err = adapter.Inspect(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("Inspect() after provisioning returned an error: %v", err)
+	}
+	if status.Table.Ownership != firewall.OwnershipCandidate {
+		t.Fatalf("status after provisioning = %#v, want structural candidate", status)
+	}
+}
+
 func namespacePlan(t *testing.T) firewall.Plan {
 	t.Helper()
 	plan, err := firewall.NewPlan(firewall.PlanInput{
