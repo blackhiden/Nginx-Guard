@@ -399,6 +399,83 @@ describe("API client", () => {
     );
   });
 
+  it("requests the firewall plan, provisions the owned foundation, and starts an automatic update", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            result: {
+              plan: {
+                table: {
+                  family: "inet",
+                  name: "nginx_guard",
+                  ownership_marker: "nginx-guard:owned",
+                },
+                integration: {
+                  mode: "managed_base_chain",
+                  chain: "input",
+                  hook: "input",
+                  priority: -10,
+                },
+                sets: [],
+                rules: [],
+                eligible_direct_sources: 1,
+                ineligible_source_count: 0,
+                dry_run: true,
+                mutation_allowed: false,
+              },
+              preflight: {
+                state: "ready",
+                read_only: true,
+                mutation_allowed: false,
+                table: { ownership: "absent", detail: "absent" },
+              },
+            },
+            plan_fingerprint: "fingerprint",
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ auto: { state: "checking" } }), {
+          status: 200,
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.firewallPlan()).resolves.toMatchObject({
+      plan_fingerprint: "fingerprint",
+    });
+    await expect(api.provisionFirewall("fingerprint")).resolves.toBeUndefined();
+    await expect(api.autoUpdate()).resolves.toEqual({
+      auto: { state: "checking" },
+    });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/v1/firewall/plan",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/v1/firewall/provision",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ plan_fingerprint: "fingerprint" }),
+      }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/v1/update/auto",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+      }),
+    );
+  });
+
   it("sends the CSRF cookie value only on state-changing typed requests", async () => {
     document.cookie = "nginx_guard_csrf=test-csrf; path=/";
     const fetchMock = vi

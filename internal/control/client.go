@@ -316,6 +316,12 @@ func (client *Client) RollbackUpdate(ctx context.Context, request UpdateRollback
 	return response, client.request(ctx, http.MethodPost, updatePath+"/rollback", request, &response)
 }
 
+// AutoUpdate requests an explicit administrator-confirmed automatic update.
+func (client *Client) AutoUpdate(ctx context.Context, request UpdateAutoRequest) (UpdateAutoResponse, error) {
+	var response UpdateAutoResponse
+	return response, client.request(ctx, http.MethodPost, updatePath+"/auto", request, &response)
+}
+
 // RuntimeSettings retrieves the effective operator-managed configuration.
 func (client *Client) RuntimeSettings(ctx context.Context) (RuntimeSettingsResponse, error) {
 	var response RuntimeSettingsResponse
@@ -426,9 +432,9 @@ func allowedForwardPath(path string) bool {
 		readinessPath,
 		modePath, auditPath,
 		automaticPath, reconcilePath, automaticPath + "/rollback",
-		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize",
+		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize", firewallPath + "/provision",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
-		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback",
+		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback", updatePath + "/auto",
 		settingsPath, systemPath + "/restart",
 		authPath + "/login", authPath + "/session", authPath + "/logout":
 		return true

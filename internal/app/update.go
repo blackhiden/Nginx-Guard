@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,6 +36,8 @@ const (
 	maxUpdateResultBytes = 64 << 10
 	// maxUpdateResultDetail bounds the stored result detail.
 	maxUpdateResultDetail = 512
+	// autoUpdateTimeout bounds one automatic check, download, stage, and apply authorization.
+	autoUpdateTimeout = 15 * time.Minute
 )
 
 // ErrUpdateDisabled indicates the opt-in update feature is not enabled.
@@ -48,6 +51,12 @@ var ErrUpdateNotApplied = errors.New("no applied update is available to roll bac
 
 // ErrUpdateConfirmationRequired indicates the apply request lacked explicit confirmation.
 var ErrUpdateConfirmationRequired = errors.New("explicit apply confirmation is required")
+
+// ErrUpdateNotAvailable indicates the manifest does not offer a newer release.
+var ErrUpdateNotAvailable = errors.New("no newer release is available")
+
+// ErrUpdateInProgress indicates an update operation is already running.
+var ErrUpdateInProgress = errors.New("an update operation is already in progress")
 
 // UpdateStatus is the transport-safe update lifecycle view. It never exposes
 // the manifest URL, the staging path, or raw artifact bytes. LastError is
@@ -116,6 +125,11 @@ type UpdateRollbackResult struct {
 	IssuedAt     time.Time `json:"issued_at"`
 }
 
+// UpdateAutoResult is the transport-safe result of an automatic update request.
+type UpdateAutoResult struct {
+	State string `json:"state"`
+}
+
 // UpdateService exposes the bounded update lifecycle through the control API.
 type UpdateService struct {
 	configuration config.UpdateConfig
@@ -124,6 +138,8 @@ type UpdateService struct {
 	repository    store.UpdateRepository
 	audit         store.AuditWriter
 	now           func() time.Time
+	autoMu        sync.Mutex
+	autoRunning   bool
 }
 
 // NewUpdateService binds the update domain to durable state and audit.
@@ -586,6 +602,155 @@ func (service *UpdateService) ApplyUpdate(ctx context.Context, actor mitigation.
 		ManifestHash: verified.ManifestHash,
 		IssuedAt:     now,
 	}, nil
+}
+
+// AutoUpdate checks the manifest, downloads and stages the release bundle from
+// the configured release source, and authorizes the apply. It runs in the
+// background so the control request returns immediately; the durable state
+// moves through checking, downloading, staged, and applying. It requires an
+// explicit confirmation and never executes the apply procedure itself.
+func (service *UpdateService) AutoUpdate(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateAutoResult, error) {
+	if !service.configuration.Enabled || service.checker == nil || service.stager == nil {
+		return UpdateAutoResult{}, ErrUpdateDisabled
+	}
+	if err := validateUpdateActor(actor); err != nil {
+		return UpdateAutoResult{}, err
+	}
+	if !confirm {
+		return UpdateAutoResult{}, ErrUpdateConfirmationRequired
+	}
+	state, err := service.repository.GetState(ctx)
+	if err != nil {
+		return UpdateAutoResult{}, fmt.Errorf("read update state: %w", err)
+	}
+	if updateStateInFlight(state.State) {
+		return UpdateAutoResult{}, ErrUpdateInProgress
+	}
+	service.autoMu.Lock()
+	if service.autoRunning {
+		service.autoMu.Unlock()
+		return UpdateAutoResult{}, ErrUpdateInProgress
+	}
+	service.autoRunning = true
+	service.autoMu.Unlock()
+
+	now := service.now().UTC()
+	checking := state
+	checking.State = store.UpdateStateChecking
+	checking.LastError = ""
+	checking.UpdatedAt = now
+	if err := service.repository.SetState(ctx, checking); err != nil {
+		service.finishAuto()
+		return UpdateAutoResult{}, fmt.Errorf("persist checking update: %w", err)
+	}
+	if err := service.recordHistory(ctx, state.CurrentVersion, "", store.UpdateStateChecking, actor, now, "automatic update requested"); err != nil {
+		service.finishAuto()
+		return UpdateAutoResult{}, err
+	}
+	if err := service.recordAudit(ctx, actor, now, "update.auto", "", "automatic update requested", requestID); err != nil {
+		service.finishAuto()
+		return UpdateAutoResult{}, err
+	}
+	go service.runAutoUpdate(actor, requestID)
+	return UpdateAutoResult{State: store.UpdateStateChecking}, nil
+}
+
+func (service *UpdateService) finishAuto() {
+	service.autoMu.Lock()
+	service.autoRunning = false
+	service.autoMu.Unlock()
+}
+
+func (service *UpdateService) runAutoUpdate(actor mitigation.Actor, requestID string) {
+	defer service.finishAuto()
+	ctx, cancel := context.WithTimeout(context.Background(), autoUpdateTimeout)
+	defer cancel()
+
+	availability, manifest := service.checker.CheckWithManifest(ctx)
+	if availability.Status != update.AvailabilityAvailable {
+		service.recordAutoOutcome(actor, requestID, updateStateForAvailability(availability), availability.Detail, availability.Reason)
+		return
+	}
+	now := service.now().UTC()
+	downloading := store.UpdateState{
+		CurrentVersion: availability.CurrentVersion,
+		StagedVersion:  manifest.Version,
+		State:          store.UpdateStateDownloading,
+		LastCheckAt:    availability.CheckedAt,
+		UpdatedAt:      now,
+	}
+	if err := service.repository.SetState(ctx, downloading); err != nil {
+		service.recordAutoOutcome(actor, requestID, store.UpdateStateFailed, "could not persist the downloading state", "download_failed")
+		return
+	}
+	if err := service.recordHistory(ctx, availability.CurrentVersion, manifest.Version, store.UpdateStateDownloading, actor, now, "downloading release bundle"); err != nil {
+		service.recordAutoOutcome(actor, requestID, store.UpdateStateFailed, "could not record the downloading state", "download_failed")
+		return
+	}
+	bundle, err := service.checker.OpenBundle(ctx, manifest)
+	if err != nil {
+		service.recordAutoOutcome(actor, requestID, store.UpdateStateFailed, "release bundle could not be downloaded", "download_failed")
+		return
+	}
+	defer bundle.Close()
+	staged, err := service.stager.Stage(ctx, manifest, bundle)
+	if err != nil {
+		service.recordAutoOutcome(actor, requestID, store.UpdateStateFailed, "release bundle could not be verified and staged", "stage_failed")
+		return
+	}
+	now = service.now().UTC()
+	stagedState := store.UpdateState{
+		CurrentVersion: availability.CurrentVersion,
+		StagedVersion:  staged.Version,
+		StagedPath:     staged.Path,
+		StagedSHA256:   staged.ArchiveSHA256,
+		State:          store.UpdateStateStaged,
+		LastCheckAt:    availability.CheckedAt,
+		UpdatedAt:      now,
+	}
+	if err := service.repository.SetState(ctx, stagedState); err != nil {
+		service.recordAutoOutcome(actor, requestID, store.UpdateStateFailed, "could not persist the staged state", "stage_failed")
+		return
+	}
+	if err := service.recordHistory(ctx, availability.CurrentVersion, staged.Version, store.UpdateStateStaged, actor, now, "staged verified bundle"); err != nil {
+		service.recordAutoOutcome(actor, requestID, store.UpdateStateFailed, "could not record the staged state", "stage_failed")
+		return
+	}
+	if err := service.recordAudit(ctx, actor, now, "update.download", staged.Version, "staged verified bundle", requestID); err != nil {
+		service.recordAutoOutcome(actor, requestID, store.UpdateStateFailed, "could not record the staged bundle", "stage_failed")
+		return
+	}
+	if _, err := service.ApplyUpdate(ctx, actor, requestID, true); err != nil {
+		service.recordAutoOutcome(actor, requestID, store.UpdateStateFailed, "the staged release could not be authorized for apply", "apply_failed")
+		return
+	}
+}
+
+// recordAutoOutcome persists a terminal automatic-update outcome and its audit
+// entry. It uses a fresh bounded context so a cancelled download cannot prevent
+// the failure from being recorded.
+func (service *UpdateService) recordAutoOutcome(actor mitigation.Actor, requestID, state, detail, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := service.now().UTC()
+	current, err := service.repository.GetState(ctx)
+	if err != nil {
+		return
+	}
+	current.State = state
+	if state == store.UpdateStateFailed {
+		current.LastError = detail
+	} else {
+		current.LastError = ""
+	}
+	current.UpdatedAt = now
+	_ = service.repository.SetState(ctx, current)
+	_ = service.recordHistory(ctx, current.CurrentVersion, "", state, actor, now, reason)
+	_ = service.recordAudit(ctx, actor, now, "update.auto.result", "", reason, requestID)
+}
+
+func updateStateInFlight(state string) bool {
+	return state == store.UpdateStateChecking || state == store.UpdateStateDownloading || state == store.UpdateStateApplying
 }
 
 // RollbackUpdate re-verifies the staged bundle for the currently installed

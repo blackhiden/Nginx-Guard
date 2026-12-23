@@ -389,6 +389,11 @@ func (daemon *Daemon) RollbackUpdate(ctx context.Context, actor mitigation.Actor
 	return daemon.updateService.RollbackUpdate(ctx, actor, requestID, confirm)
 }
 
+// AutoUpdate checks, downloads, stages, and authorizes an automatic update.
+func (daemon *Daemon) AutoUpdate(ctx context.Context, actor mitigation.Actor, requestID string, confirm bool) (UpdateAutoResult, error) {
+	return daemon.updateService.AutoUpdate(ctx, actor, requestID, confirm)
+}
+
 // EmergencyDisableFirewall removes only the verified owned foundation after explicit authorization.
 func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitigation.Actor, requestID string) error {
 	if !daemon.firewallOn || daemon.disabler == nil {

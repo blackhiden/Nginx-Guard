@@ -614,6 +614,172 @@ func TestDaemonRecoversFailedUpdateResult(t *testing.T) {
 	}
 }
 
+// writeLocalRelease writes a signed manifest and its conventional bundle next
+// to each other so the checker can derive the bundle source from the manifest.
+func writeLocalRelease(t *testing.T, directory string) (string, string) {
+	t.Helper()
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	entries := make(map[string][]byte, len(update.RequiredBundleEntries)+2)
+	for _, name := range update.RequiredBundleEntries {
+		entries[name] = []byte("content of " + name)
+	}
+	manifest := update.Manifest{
+		SchemaVersion:    update.ManifestSchemaVersion,
+		Version:          "v1.1.0",
+		Commit:           "0123456789abcdef",
+		BuildDate:        "2026-12-13T00:00:00Z",
+		Channel:          update.ChannelStable,
+		MinSchemaVersion: 1,
+		MaxSchemaVersion: 5,
+		Arch:             "linux/amd64",
+	}
+	for name, contents := range entries {
+		sum := sha256.Sum256(contents)
+		manifest.Artifacts = append(manifest.Artifacts, update.Artifact{Name: name, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(contents))})
+	}
+	sort.Slice(manifest.Artifacts, func(left, right int) bool {
+		return manifest.Artifacts[left].Name < manifest.Artifacts[right].Name
+	})
+	signed, err := update.SignManifest(manifest, privateKey)
+	if err != nil {
+		t.Fatalf("sign manifest: %v", err)
+	}
+	manifestJSON, err := json.MarshalIndent(signed, "", "  ")
+	if err != nil {
+		t.Fatalf("encode manifest: %v", err)
+	}
+	entries["release.json"] = append(manifestJSON, '\n')
+	entries["release.json.sig"] = []byte(signed.Signature + "\n")
+	bundle := buildTestBundle(t, entries)
+	manifestPath := filepath.Join(directory, "release.json")
+	if err := os.WriteFile(manifestPath, append(manifestJSON, '\n'), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	bundlePath := filepath.Join(directory, "nginx-guard-v1.1.0-linux-amd64.tar.gz")
+	if err := os.WriteFile(bundlePath, bundle, 0o600); err != nil {
+		t.Fatalf("write bundle: %v", err)
+	}
+	return manifestPath, base64.StdEncoding.EncodeToString(publicKey)
+}
+
+func newAutoUpdateTestDaemon(t *testing.T, manifestPath, stagingDir, publicKey string) *Daemon {
+	t.Helper()
+	configuration := config.Config{
+		Runtime: config.RuntimeConfig{Mode: config.ModeObserve, Database: filepath.Join(t.TempDir(), "guard.db")},
+		Policy:  config.PolicyConfig{DefaultBanDuration: time.Minute, MaximumActiveBans: 1},
+		Update: config.UpdateConfig{
+			Enabled:          true,
+			ManifestURL:      manifestPath,
+			Channel:          "stable",
+			StagingDir:       stagingDir,
+			MaxBundleBytes:   1 << 20,
+			MaxManifestBytes: 1 << 20,
+			PublicKey:        publicKey,
+		},
+	}
+	daemon, err := New(context.Background(), configuration)
+	if err != nil {
+		t.Fatalf("New() returned an error: %v", err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+	return daemon
+}
+
+func waitForUpdateState(t *testing.T, daemon *Daemon, want string) store.UpdateState {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		state, err := daemon.repositories.Update.GetState(context.Background())
+		if err != nil {
+			t.Fatalf("GetState() returned an error: %v", err)
+		}
+		if state.State == want {
+			return state
+		}
+		if state.State == store.UpdateStateFailed && want != store.UpdateStateFailed {
+			t.Fatalf("auto update failed: %#v", state)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("auto update did not reach %q: %#v", want, state)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAutoUpdateDownloadsStagesAndAuthorizesApply(t *testing.T) {
+	t.Parallel()
+
+	releaseDir := t.TempDir()
+	manifestPath, publicKey := writeLocalRelease(t, releaseDir)
+	stagingDir := t.TempDir()
+	daemon := newAutoUpdateTestDaemon(t, manifestPath, stagingDir, publicKey)
+
+	result, err := daemon.AutoUpdate(context.Background(), mitigation.Actor{ID: "user:admin"}, "request-1", true)
+	if err != nil {
+		t.Fatalf("AutoUpdate() returned an error: %v", err)
+	}
+	if result.State != store.UpdateStateChecking {
+		t.Fatalf("AutoUpdate() = %#v, want checking", result)
+	}
+	state := waitForUpdateState(t, daemon, store.UpdateStateApplying)
+	if state.StagedVersion != "v1.1.0" {
+		t.Fatalf("applying state = %#v, want staged v1.1.0", state)
+	}
+	contents, err := os.ReadFile(filepath.Join(stagingDir, update.AuthorizationMarkerName))
+	if err != nil {
+		t.Fatalf("read authorization marker: %v", err)
+	}
+	marker, err := update.ParseAuthorizationMarker(contents)
+	if err != nil {
+		t.Fatalf("ParseAuthorizationMarker() returned an error: %v", err)
+	}
+	if marker.Operation != update.OperationApply || marker.Version != "v1.1.0" {
+		t.Fatalf("marker = %#v, want apply v1.1.0", marker)
+	}
+}
+
+func TestAutoUpdateRequiresExplicitConfirmation(t *testing.T) {
+	t.Parallel()
+
+	releaseDir := t.TempDir()
+	manifestPath, publicKey := writeLocalRelease(t, releaseDir)
+	stagingDir := t.TempDir()
+	daemon := newAutoUpdateTestDaemon(t, manifestPath, stagingDir, publicKey)
+
+	if _, err := daemon.AutoUpdate(context.Background(), mitigation.Actor{ID: "user:admin"}, "request", false); !errors.Is(err, ErrUpdateConfirmationRequired) {
+		t.Fatalf("AutoUpdate() error = %v, want ErrUpdateConfirmationRequired", err)
+	}
+	if _, err := os.Stat(filepath.Join(stagingDir, update.AuthorizationMarkerName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("authorization marker exists without confirmation: %v", err)
+	}
+}
+
+func TestAutoUpdateRecordsFailureWhenBundleIsMissing(t *testing.T) {
+	t.Parallel()
+
+	releaseDir := t.TempDir()
+	manifestPath, publicKey := writeLocalRelease(t, releaseDir)
+	if err := os.Remove(filepath.Join(releaseDir, "nginx-guard-v1.1.0-linux-amd64.tar.gz")); err != nil {
+		t.Fatalf("remove bundle: %v", err)
+	}
+	stagingDir := t.TempDir()
+	daemon := newAutoUpdateTestDaemon(t, manifestPath, stagingDir, publicKey)
+
+	if _, err := daemon.AutoUpdate(context.Background(), mitigation.Actor{ID: "user:admin"}, "request", true); err != nil {
+		t.Fatalf("AutoUpdate() returned an error: %v", err)
+	}
+	state := waitForUpdateState(t, daemon, store.UpdateStateFailed)
+	if state.LastError == "" {
+		t.Fatalf("failed state = %#v, want a stable error detail", state)
+	}
+	if _, err := os.Stat(filepath.Join(stagingDir, update.AuthorizationMarkerName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("authorization marker exists after a failed download: %v", err)
+	}
+}
+
 // TestUpdateErrorCode verifies that durable last-error details map to stable,
 // non-sensitive codes and never leak a path or a raw error string.
 func TestUpdateErrorCode(t *testing.T) {

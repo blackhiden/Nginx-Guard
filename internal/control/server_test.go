@@ -531,6 +531,16 @@ func (service updateStubService) RollbackUpdate(_ context.Context, _ mitigation.
 	return app.UpdateRollbackResult{State: "applying", Version: "v1.1.0", ManifestHash: strings.Repeat("a", 64), IssuedAt: time.Now().UTC()}, nil
 }
 
+func (service updateStubService) AutoUpdate(_ context.Context, _ mitigation.Actor, _ string, confirm bool) (app.UpdateAutoResult, error) {
+	if service.disabled {
+		return app.UpdateAutoResult{}, app.ErrUpdateDisabled
+	}
+	if !confirm {
+		return app.UpdateAutoResult{}, app.ErrUpdateConfirmationRequired
+	}
+	return app.UpdateAutoResult{State: "checking"}, nil
+}
+
 func TestUpdateRoutesRequireAuthenticationAndAdmin(t *testing.T) {
 	t.Parallel()
 
@@ -595,6 +605,66 @@ func TestUpdateRoutesRequireAuthenticationAndAdmin(t *testing.T) {
 	check.Header.Set(SessionHeader, "admin")
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, check)
+	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+func TestUpdateAutoRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {
+	t.Parallel()
+
+	service := updateStubService{mutationStubService: &mutationStubService{}}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	request := httptest.NewRequest(http.MethodPost, updatePath+"/auto", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusUnauthorized, "unauthenticated")
+
+	request = httptest.NewRequest(http.MethodPost, updatePath+"/auto", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "operator")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	request = httptest.NewRequest(http.MethodPost, updatePath+"/auto", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "csrf_invalid")
+
+	request = httptest.NewRequest(http.MethodPost, updatePath+"/auto", strings.NewReader(`{"confirm":false}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusBadRequest, "confirmation_required")
+
+	request = httptest.NewRequest(http.MethodPost, updatePath+"/auto", strings.NewReader(`{"confirm":true}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin auto update = %d, body=%s", response.Code, response.Body.String())
+	}
+	var payload UpdateAutoResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode auto update: %v", err)
+	}
+	if payload.Auto.State != "checking" {
+		t.Fatalf("auto update state = %q, want checking", payload.Auto.State)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, updatePath+"/auto", nil).WithContext(browserContext)
+	request.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
 	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
 }
 

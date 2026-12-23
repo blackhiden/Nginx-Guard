@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -205,6 +206,14 @@ func NewChecker(options CheckerOptions) (*Checker, error) {
 // It never mutates state and never applies an update. The returned Availability
 // reports a stable status and reason code.
 func (checker *Checker) Check(ctx context.Context) Availability {
+	availability, _ := checker.CheckWithManifest(ctx)
+	return availability
+}
+
+// CheckWithManifest fetches, verifies, and evaluates the configured manifest
+// source and returns both the availability result and the verified manifest.
+// The manifest is zero when the fetch or verification failed.
+func (checker *Checker) CheckWithManifest(ctx context.Context) (Availability, Manifest) {
 	result := Availability{
 		CurrentVersion: checker.currentVersion,
 		Channel:        checker.channel,
@@ -217,11 +226,11 @@ func (checker *Checker) Check(ctx context.Context) Availability {
 		result.Status = AvailabilityError
 		result.Reason = reasonForFetchError(err)
 		result.Detail = fetchDetail(err)
-		return result
+		return result, Manifest{}
 	}
 	result.ManifestVersion = manifest.Version
 
-	return checker.evaluate(result, manifest)
+	return checker.evaluate(result, manifest), manifest
 }
 
 // Manifest fetches, parses, validates, and verifies the configured manifest
@@ -393,8 +402,23 @@ func (checker *Checker) readLocalFile() ([]byte, error) {
 // redirect policy. The injected client's transport and timeout are preserved.
 func (checker *Checker) httpClient() *http.Client {
 	client := *checker.client
+	client.CheckRedirect = checker.redirectPolicy()
+	return &client
+}
+
+// bundleHTTPClient returns a copy of the injected client without an overall
+// timeout so a large bundle can stream, while keeping the host-restricted
+// redirect policy. The caller bounds the download with its context.
+func (checker *Checker) bundleHTTPClient() *http.Client {
+	client := *checker.client
+	client.Timeout = 0
+	client.CheckRedirect = checker.redirectPolicy()
+	return &client
+}
+
+func (checker *Checker) redirectPolicy() func(*http.Request, []*http.Request) error {
 	allowedHost := checker.allowedHost
-	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+	return func(request *http.Request, via []*http.Request) error {
 		if len(via) >= maxRedirects {
 			return fmt.Errorf("%w: too many redirects", errRedirectRejected)
 		}
@@ -406,7 +430,79 @@ func (checker *Checker) httpClient() *http.Client {
 		}
 		return nil
 	}
-	return &client
+}
+
+// BundleSource returns the release bundle location derived from the manifest
+// source and the verified manifest. The bundle is expected next to the manifest
+// source with the conventional release asset name
+// nginx-guard-<version>-<arch>.tar.gz. The bundle is verified against the
+// signed manifest by the stager; this method only derives the location.
+func (checker *Checker) BundleSource(manifest Manifest) (string, error) {
+	if manifest.Version == "" || strings.ContainsAny(manifest.Version, "/\\") || strings.ContainsRune(manifest.Version, 0) {
+		return "", errors.New("manifest version is not a safe path segment")
+	}
+	arch := strings.ReplaceAll(manifest.Arch, "/", "-")
+	if arch == "" || strings.ContainsAny(arch, "/\\") || strings.ContainsRune(arch, 0) {
+		return "", errors.New("manifest arch is not a safe path segment")
+	}
+	name := "nginx-guard-" + manifest.Version + "-" + arch + ".tar.gz"
+	if strings.HasPrefix(checker.source, "https://") {
+		parsed, err := url.Parse(checker.source)
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", errSourceInvalid, err)
+		}
+		parsed.Path = path.Join(path.Dir(parsed.Path), name)
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		return parsed.String(), nil
+	}
+	source := checker.source
+	if strings.HasPrefix(source, "file://") {
+		parsed, err := url.Parse(source)
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", errSourceInvalid, err)
+		}
+		source = parsed.Path
+	}
+	return filepath.Join(filepath.Dir(source), name), nil
+}
+
+// OpenBundle opens the release bundle for a verified manifest from the derived
+// bundle source. The caller must close the returned reader. Remote bundles use
+// the same HTTPS-only, host-restricted redirect policy as the manifest; the
+// stager enforces the bundle size bound and verifies every artifact checksum.
+func (checker *Checker) OpenBundle(ctx context.Context, manifest Manifest) (io.ReadCloser, error) {
+	source, err := checker.BundleSource(manifest)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(source, "https://") {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errSourceInvalid, err)
+		}
+		response, err := checker.bundleHTTPClient().Do(request)
+		if err != nil {
+			return nil, classifyRequestError(err)
+		}
+		if response.StatusCode != http.StatusOK {
+			response.Body.Close()
+			return nil, fmt.Errorf("%w: status %d", errHTTPStatus, response.StatusCode)
+		}
+		return response.Body, nil
+	}
+	info, err := os.Lstat(source)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errFetchFailed, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: bundle source is not a regular file", errSourceInvalid)
+	}
+	file, err := os.Open(source)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errFetchFailed, err)
+	}
+	return file, nil
 }
 
 func readBounded(reader io.Reader, maxBytes int64) ([]byte, error) {
