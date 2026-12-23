@@ -14,7 +14,11 @@ The YAML configuration remains the base configuration. A WebUI-saved value is an
 
 ## WebUI firewall foundation and automatic update
 
-When `nftables.enabled` is true and the dedicated `inet nginx_guard` table is absent, the System view shows the typed firewall plan and a "Create owned nftables foundation" button for administrators. The button sends the current plan fingerprint to `POST /v1/firewall/provision`; the daemon re-checks the fingerprint, refuses conflicts, creates only the owned table, chain, and timeout sets, confirms the structural signature, and audits the result. Existing nftables tables, chains, and rules are never modified. If the table exists with a different signature, the daemon refuses and reports a conflict.
+When `nftables.enabled` is true and the dedicated `inet nginx_guard` table is absent, the System view shows the typed firewall plan, the preflight state, and each conflict, plus a "Create owned nftables foundation" button for administrators. The button is available when preflight is `ready` or `review_required` (warning-only conflicts such as no eligible direct source or a detected firewall manager); `conflict` (error) and `unavailable` preflights are refused. The button sends the current plan fingerprint to `POST /v1/firewall/provision`; the daemon re-checks the fingerprint, creates only the owned table, chain, and timeout sets, confirms the structural signature, and audits the result. Existing nftables tables, chains, and rules are never modified. If the table exists with a different signature, the daemon refuses and reports a conflict.
+
+## Ingestion diagnostics
+
+The System view's ingestion check names each degraded source with its stable error code (`source_not_found`, `source_permission_denied`, or `source_read_error`), a bounded single-line error detail, and the last error time. The overview source rows show the same last error. Correct the source path or permissions in the WebUI settings form (or disable the source) and restart the daemon to clear the warning.
 
 The Updates view offers an "Update now" button for administrators. It checks the configured manifest, downloads the release bundle from the conventional location next to the manifest source (`nginx-guard-<version>-<arch>.tar.gz`), verifies and stages it, and authorizes the privileged helper to apply it. The download uses the same HTTPS-only, host-restricted redirect policy as the manifest and is bounded by `update.max_bundle_bytes`. Manual bundle staging remains available as an optional fallback for local or air-gapped bundles.
 

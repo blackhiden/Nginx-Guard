@@ -48,6 +48,7 @@ export interface SourceStatus {
   truncations_total: number;
   last_event_at?: string;
   last_error_code?: string;
+  last_error_detail?: string;
   last_error_at?: string;
 }
 

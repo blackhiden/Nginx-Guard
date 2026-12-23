@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -87,7 +88,7 @@ func (tailer *Tailer) Run(ctx context.Context, emit source.Emit, report source.R
 
 	for {
 		if err := tailer.step(emit, report); err != nil {
-			tailer.recordReadError("source_read_error", report)
+			tailer.recordReadError(classifyReadError(err), err, report)
 		}
 		select {
 		case <-ctx.Done():
@@ -261,17 +262,55 @@ func (tailer *Tailer) setReady() {
 	tailer.health.Offset = tailer.offset
 	tailer.health.FileIdentity = tailer.identity.String()
 	tailer.health.LastErrorCode = ""
+	tailer.health.LastErrorDetail = ""
 	tailer.health.LastErrorAt = time.Time{}
 }
 
-func (tailer *Tailer) recordReadError(code string, report source.Report) {
+func (tailer *Tailer) recordReadError(code string, err error, report source.Report) {
 	tailer.mu.Lock()
 	tailer.health.State = "degraded"
 	tailer.health.ReadErrorsTotal++
 	tailer.health.LastErrorCode = code
+	tailer.health.LastErrorDetail = boundedErrorDetail(err)
 	tailer.health.LastErrorAt = time.Now().UTC()
 	tailer.mu.Unlock()
 	tailer.report(report)
+}
+
+// classifyReadError maps a source read failure to a stable, specific code.
+func classifyReadError(err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "source_not_found"
+	case errors.Is(err, os.ErrPermission):
+		return "source_permission_denied"
+	default:
+		return "source_read_error"
+	}
+}
+
+// boundedErrorDetail returns a single-line, bounded description of a read
+// failure. The detail is operator-facing diagnostic text and never contains
+// credentials or raw log lines.
+func boundedErrorDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	detail := strings.TrimSpace(err.Error())
+	detail = strings.Map(func(character rune) rune {
+		switch {
+		case character == '\n' || character == '\r' || character == '\t':
+			return ' '
+		case character < 0x20 || character == 0x7f:
+			return -1
+		default:
+			return character
+		}
+	}, detail)
+	if len(detail) > 256 {
+		detail = detail[:256]
+	}
+	return detail
 }
 
 func (tailer *Tailer) recordOversized(report source.Report) {

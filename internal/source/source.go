@@ -22,6 +22,7 @@ type Health struct {
 	OversizedTotal   uint64
 	DroppedTotal     uint64
 	LastErrorCode    string
+	LastErrorDetail  string
 	LastErrorAt      time.Time
 }
 

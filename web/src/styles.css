@@ -1235,6 +1235,22 @@ a:focus-visible {
   margin-top: 0.75rem;
 }
 
+.firewall-conflict-list {
+  margin: 0.75rem 0;
+  padding-left: 1.25rem;
+  color: var(--on-surface-muted);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+}
+
+.source-error {
+  margin: 0.35rem 0 0;
+  color: var(--danger);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 720px) {
   .settings-grid,
   .source-edit-row {

@@ -175,6 +175,7 @@ type SourceStatus struct {
 	TruncationsTotal uint64            `json:"truncations_total"`
 	LastEventAt      *time.Time        `json:"last_event_at,omitempty"`
 	LastErrorCode    string            `json:"last_error_code,omitempty"`
+	LastErrorDetail  string            `json:"last_error_detail,omitempty"`
 	LastErrorAt      *time.Time        `json:"last_error_at,omitempty"`
 }
 
