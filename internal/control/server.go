@@ -1333,6 +1333,16 @@ func writeOperationError(writer http.ResponseWriter, err error) {
 		writeError(writer, http.StatusBadRequest, "confirmation_required", stableMessage("confirmation_required"))
 	case errors.Is(err, app.ErrRestartUnavailable):
 		writeError(writer, http.StatusConflict, "restart_unavailable", stableMessage("restart_unavailable"))
+	case errors.Is(err, app.ErrFirewallDisabled):
+		writeError(writer, http.StatusConflict, "firewall_disabled", stableMessage("firewall_disabled"))
+	case errors.Is(err, app.ErrFirewallPlanMismatch):
+		writeError(writer, http.StatusConflict, "firewall_plan_mismatch", stableMessage("firewall_plan_mismatch"))
+	case errors.Is(err, app.ErrFirewallNotProvisionable):
+		writeError(writer, http.StatusConflict, "firewall_not_provisionable", stableMessage("firewall_not_provisionable"))
+	case errors.Is(err, app.ErrFirewallProvisionFailed):
+		writeError(writer, http.StatusServiceUnavailable, "firewall_provision_failed", stableMessage("firewall_provision_failed"))
+	case errors.Is(err, app.ErrFirewallSignatureUnconfirmed):
+		writeError(writer, http.StatusConflict, "firewall_signature_unconfirmed", stableMessage("firewall_signature_unconfirmed"))
 	default:
 		writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
 	}
@@ -1368,6 +1378,16 @@ func stableMessage(code string) string {
 		return "no newer release is available"
 	case "restart_unavailable":
 		return "the daemon cannot restart itself in this process"
+	case "firewall_disabled":
+		return "nftables mutation is disabled"
+	case "firewall_plan_mismatch":
+		return "the reviewed firewall plan fingerprint does not match the current plan"
+	case "firewall_not_provisionable":
+		return "the firewall foundation is not absent and safe for provisioning"
+	case "firewall_provision_failed":
+		return "the firewall foundation could not be created; review the audit record for details"
+	case "firewall_signature_unconfirmed":
+		return "the firewall foundation did not confirm the required owned structural signature"
 	default:
 		return "the daemon cannot complete this request"
 	}

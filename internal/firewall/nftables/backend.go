@@ -105,7 +105,7 @@ func (adapter *Adapter) ProvisionOwnedFoundation(ctx context.Context, plan firew
 	if err != nil {
 		return err
 	}
-	if status.State != "ready" || status.Table.Ownership != firewall.OwnershipAbsent {
+	if (status.State != "ready" && status.State != "review_required") || status.Table.Ownership != firewall.OwnershipAbsent {
 		return fmt.Errorf("refuse to provision conflicting firewall plan")
 	}
 	for _, conflict := range status.Conflicts {

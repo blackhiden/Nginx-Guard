@@ -434,21 +434,36 @@ func (daemon *Daemon) EmergencyDisableFirewall(ctx context.Context, actor mitiga
 	return daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.emergency_disable.active", fingerprint, "confirmed dedicated table removal", requestID)
 }
 
+// Firewall provisioning errors are stable sentinels so the control API can
+// return a specific, non-sensitive code instead of a generic failure.
+var (
+	// ErrFirewallDisabled indicates nftables mutation is disabled.
+	ErrFirewallDisabled = errors.New("nftables mutation is disabled")
+	// ErrFirewallPlanMismatch indicates the reviewed fingerprint does not match the current plan.
+	ErrFirewallPlanMismatch = errors.New("the reviewed firewall plan fingerprint does not match the current plan")
+	// ErrFirewallNotProvisionable indicates the foundation is not absent and safe to create.
+	ErrFirewallNotProvisionable = errors.New("the firewall foundation is not absent and safe for provisioning")
+	// ErrFirewallProvisionFailed indicates the adapter could not create the foundation.
+	ErrFirewallProvisionFailed = errors.New("the firewall foundation could not be created")
+	// ErrFirewallSignatureUnconfirmed indicates the created foundation did not confirm the owned signature.
+	ErrFirewallSignatureUnconfirmed = errors.New("the firewall foundation did not confirm the required owned structural signature")
+)
+
 // ProvisionFirewallFoundation creates the absent dedicated foundation after an administrator reviewed its exact typed plan.
 func (daemon *Daemon) ProvisionFirewallFoundation(ctx context.Context, actor mitigation.Actor, fingerprint, requestID string) error {
 	if !daemon.firewallOn || daemon.provisioner == nil {
-		return errors.New("nftables mutation is disabled")
+		return ErrFirewallDisabled
 	}
 	currentFingerprint, err := daemon.firewallPlan.Fingerprint()
 	if err != nil {
 		return err
 	}
 	if fingerprint == "" || fingerprint != currentFingerprint {
-		return errors.New("the reviewed firewall plan fingerprint does not match the current plan")
+		return ErrFirewallPlanMismatch
 	}
 	status := daemon.FirewallStatus(ctx)
 	if status.Table.Ownership != firewall.OwnershipAbsent || (status.State != "ready" && status.State != "review_required") {
-		return errors.New("the firewall foundation is not absent and safe for provisioning")
+		return ErrFirewallNotProvisionable
 	}
 	now := time.Now().UTC()
 	if err := daemon.recordFirewallAudit(ctx, actor, now, "firewall.provision.pending", currentFingerprint, "approved creation of an absent typed foundation", requestID); err != nil {
@@ -462,14 +477,14 @@ func (daemon *Daemon) ProvisionFirewallFoundation(ctx context.Context, actor mit
 		}
 		auditErr := daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.provision.failed", currentFingerprint, failure, requestID)
 		if auditErr != nil {
-			return fmt.Errorf("provision firewall foundation: %v; record failure: %w", err, auditErr)
+			return fmt.Errorf("%w: %v; record failure: %w", ErrFirewallProvisionFailed, err, auditErr)
 		}
-		return fmt.Errorf("provision firewall foundation: %w", err)
+		return fmt.Errorf("%w: %v", ErrFirewallProvisionFailed, err)
 	}
 	daemon.recordFirewallOperation("provision", "success")
 	status = daemon.FirewallStatus(ctx)
 	if status.Table.Ownership != firewall.OwnershipCandidate || status.State == "conflict" || status.State == "unavailable" {
-		return errors.New("the firewall foundation did not confirm the required owned structural signature")
+		return ErrFirewallSignatureUnconfirmed
 	}
 	return daemon.recordFirewallAudit(ctx, actor, time.Now().UTC(), "firewall.provision.active", currentFingerprint, "confirmed typed foundation", requestID)
 }
