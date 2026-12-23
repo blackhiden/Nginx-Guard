@@ -220,7 +220,7 @@ func assessOwnership(plan Plan, table ObservedTable) (string, string) {
 			return OwnershipConflict, fmt.Sprintf("required set %q is missing", expected.Name)
 		}
 	}
-	return OwnershipCandidate, "the table matches the M3 structural signature; mutation remains disabled until a later ownership protocol authorizes it"
+	return OwnershipCandidate, "the table matches the M3 structural signature; typed mutations require an explicit plan authorization"
 }
 
 func detectConflicts(plan Plan, baseChains []BaseChainObservation, tables []TableIdentity) []Conflict {

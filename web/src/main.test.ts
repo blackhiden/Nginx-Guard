@@ -1111,7 +1111,7 @@ describe("authenticated WebUI", () => {
       table: {
         ownership: "structural_candidate",
         detail:
-          "the table matches the M3 structural signature; mutation remains disabled until a later ownership protocol authorizes it",
+          "the table matches the M3 structural signature; typed mutations require an explicit plan authorization",
       },
     };
     const plan = {

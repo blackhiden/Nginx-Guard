@@ -899,6 +899,13 @@ func (daemon *Daemon) FirewallStatus(ctx context.Context) firewall.Status {
 		daemon.logger.Debug("firewall_inspect_failed", slog.String("error", err.Error()))
 		return firewall.UnavailableStatus()
 	}
+	if status.Table.Ownership == firewall.OwnershipCandidate {
+		if fingerprint, fingerprintErr := daemon.firewallPlan.Fingerprint(); fingerprintErr == nil {
+			if authorized, authErr := daemon.repositories.Firewalls.IsAuthorized(ctx, fingerprint); authErr == nil && authorized {
+				status.Table.Detail = "the table matches the M3 structural signature and the current plan is authorized for typed mutations"
+			}
+		}
+	}
 	return status
 }
 
