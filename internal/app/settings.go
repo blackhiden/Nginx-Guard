@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -65,20 +66,16 @@ type RuntimeSettingsUpdate struct {
 	Sources         []SourceSettingsView
 }
 
-// RuntimeSettings returns the desired configuration (the YAML base with the
-// persisted overrides applied) and whether a restart is required to apply it.
+// RuntimeSettings returns the authoritative SQLite configuration and whether a
+// restart is required to apply it in the running daemon.
 func (daemon *Daemon) RuntimeSettings(ctx context.Context) (RuntimeSettingsView, error) {
-	settings, err := daemon.repositories.Settings.Get(ctx)
-	if err != nil {
-		return RuntimeSettingsView{}, err
-	}
-	desired, err := applyRuntimeSettings(daemon.baseConfiguration, settings)
+	record, desired, err := daemon.storedConfiguration(ctx)
 	if err != nil {
 		return RuntimeSettingsView{}, err
 	}
 	view := RuntimeSettingsView{
 		NFTablesEnabled: desired.NFTables.Enabled,
-		NFTablesSource:  "yaml",
+		NFTablesSource:  "sqlite",
 		Ingestion: IngestionSettingsView{
 			QueueCapacity:  desired.Ingestion.QueueCapacity,
 			MaxRecordBytes: desired.Ingestion.MaxRecordBytes,
@@ -86,15 +83,12 @@ func (daemon *Daemon) RuntimeSettings(ctx context.Context) (RuntimeSettingsView,
 			RecentEvents:   desired.Ingestion.RecentEvents,
 		},
 		Sources:         make([]SourceSettingsView, 0, len(desired.Sources)),
-		RestartRequired: !runtimeSettingsEqual(settings, daemon.appliedSettings),
+		RestartRequired: !configurationEquivalentForApply(desired, daemon.appliedConfiguration),
 	}
-	if settings.NFTablesEnabled != nil {
-		view.NFTablesSource = "webui"
-	}
-	if !settings.UpdatedAt.IsZero() {
-		updatedAt := settings.UpdatedAt
+	if !record.UpdatedAt.IsZero() {
+		updatedAt := record.UpdatedAt
 		view.UpdatedAt = &updatedAt
-		view.UpdatedBy = settings.UpdatedBy
+		view.UpdatedBy = record.UpdatedBy
 	}
 	for _, source := range desired.Sources {
 		view.Sources = append(view.Sources, SourceSettingsView{
@@ -108,38 +102,54 @@ func (daemon *Daemon) RuntimeSettings(ctx context.Context) (RuntimeSettingsView,
 	return view, nil
 }
 
-// UpdateRuntimeSettings validates and persists operator-managed overrides and records an audit event.
-// The running daemon keeps its startup configuration until it is restarted.
+// UpdateRuntimeSettings validates and persists the complete effective
+// configuration in SQLite and records an audit event. The running daemon keeps
+// its startup configuration until it is restarted.
 func (daemon *Daemon) UpdateRuntimeSettings(ctx context.Context, update RuntimeSettingsUpdate, actor mitigation.Actor, requestID string) (RuntimeSettingsView, error) {
 	if strings.TrimSpace(actor.ID) == "" || len(actor.ID) > 256 {
 		return RuntimeSettingsView{}, errors.New("authenticated actor is invalid")
 	}
 	now := time.Now().UTC()
-	settings := store.RuntimeSettings{
-		NFTablesEnabled: boolPointer(update.NFTablesEnabled),
-		QueueCapacity:   intPointer(update.Ingestion.QueueCapacity),
-		MaxRecordBytes:  intPointer(update.Ingestion.MaxRecordBytes),
-		PollInterval:    durationPointer(time.Duration(update.Ingestion.PollIntervalMS) * time.Millisecond),
-		RecentEvents:    intPointer(update.Ingestion.RecentEvents),
-		Sources:         make([]store.SourceOverride, 0, len(update.Sources)),
-		UpdatedAt:       now,
-		UpdatedBy:       actor.ID,
+	previousRecord, previousConfiguration, err := daemon.storedConfiguration(ctx)
+	if err != nil {
+		return RuntimeSettingsView{}, err
 	}
+	desired := previousConfiguration
+	desired.NFTables.Enabled = update.NFTablesEnabled
+	desired.Ingestion = config.IngestionConfig{
+		QueueCapacity:  update.Ingestion.QueueCapacity,
+		MaxRecordBytes: update.Ingestion.MaxRecordBytes,
+		PollInterval:   time.Duration(update.Ingestion.PollIntervalMS) * time.Millisecond,
+		RecentEvents:   update.Ingestion.RecentEvents,
+	}
+	desired.Sources = make([]config.SourceConfig, 0, len(update.Sources))
 	for _, source := range update.Sources {
-		settings.Sources = append(settings.Sources, store.SourceOverride{
+		desired.Sources = append(desired.Sources, config.SourceConfig{
 			ID:           source.ID,
+			Type:         "file",
 			Path:         source.Path,
+			Format:       "nginx_guard_json",
 			Topology:     source.Topology,
 			Enabled:      source.Enabled,
 			DefaultVHost: source.DefaultVHost,
 		})
 	}
-	if _, err := daemon.baseConfiguration.ApplyOverrides(overridesFromSettings(settings)); err != nil {
+	if err := desired.Validate(); err != nil {
 		return RuntimeSettingsView{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
 	}
-	previous, err := daemon.repositories.Settings.Get(ctx)
+	encoded, err := config.MarshalStorage(desired)
 	if err != nil {
 		return RuntimeSettingsView{}, err
+	}
+	if len(encoded) > config.MaxStoredConfigurationBytes {
+		return RuntimeSettingsView{}, fmt.Errorf("%w: configuration exceeds %d bytes", ErrInvalidSettings, config.MaxStoredConfigurationBytes)
+	}
+	record := store.RuntimeConfiguration{
+		SchemaVersion:    config.CurrentVersion,
+		ConfigJSON:       string(encoded),
+		UpdatedAt:        now,
+		UpdatedBy:        actor.ID,
+		ImportedFromYAML: previousRecord.ImportedFromYAML,
 	}
 	audit := store.AuditRecord{
 		ID:          uuid.NewString(),
@@ -148,14 +158,14 @@ func (daemon *Daemon) UpdateRuntimeSettings(ctx context.Context, update RuntimeS
 		ActorUID:    actor.UID,
 		ActorUserID: actor.UserID,
 		Operation:   "settings.update",
-		TargetType:  "runtime_settings",
+		TargetType:  "runtime_configuration",
 		TargetID:    "effective",
-		Reason:      "operator updated runtime settings",
-		BeforeJSON:  settingsAuditJSON(previous),
-		AfterJSON:   settingsAuditJSON(settings),
+		Reason:      "operator updated stored configuration",
+		BeforeJSON:  settingsAuditJSON(previousConfiguration),
+		AfterJSON:   settingsAuditJSON(desired),
 		RequestID:   requestID,
 	}
-	if err := daemon.repositories.Settings.Set(ctx, settings, audit); err != nil {
+	if err := daemon.repositories.Configuration.Set(ctx, record, audit); err != nil {
 		return RuntimeSettingsView{}, err
 	}
 	daemon.logger.Debug("runtime_settings_updated",
@@ -212,6 +222,29 @@ func (daemon *Daemon) SetRestartFunc(restart func()) {
 	daemon.restartFunc = restart
 }
 
+func (daemon *Daemon) storedConfiguration(ctx context.Context) (store.RuntimeConfiguration, config.Config, error) {
+	record, err := daemon.repositories.Configuration.Get(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		daemon.mu.RLock()
+		applied := daemon.configuration
+		daemon.mu.RUnlock()
+		return store.RuntimeConfiguration{}, applied, nil
+	}
+	if err != nil {
+		return store.RuntimeConfiguration{}, config.Config{}, err
+	}
+	stored, err := config.UnmarshalStorage([]byte(record.ConfigJSON))
+	if err != nil {
+		return store.RuntimeConfiguration{}, config.Config{}, err
+	}
+	return record, stored, nil
+}
+
+func configurationEquivalentForApply(left, right config.Config) bool {
+	left.Runtime.Mode, right.Runtime.Mode = "", ""
+	return reflect.DeepEqual(left, right)
+}
+
 func applyRuntimeSettings(configuration config.Config, settings store.RuntimeSettings) (config.Config, error) {
 	return configuration.ApplyOverrides(overridesFromSettings(settings))
 }
@@ -241,88 +274,44 @@ func overridesFromSettings(settings store.RuntimeSettings) config.Overrides {
 	return overrides
 }
 
-func settingsAuditJSON(settings store.RuntimeSettings) string {
+func settingsAuditJSON(configuration config.Config) string {
 	payload := struct {
-		NFTablesEnabled *bool                  `json:"nftables_enabled,omitempty"`
-		QueueCapacity   *int                   `json:"queue_capacity,omitempty"`
-		MaxRecordBytes  *int                   `json:"max_record_bytes,omitempty"`
-		PollIntervalMS  *int64                 `json:"poll_interval_ms,omitempty"`
-		RecentEvents    *int                   `json:"recent_events,omitempty"`
-		Sources         []store.SourceOverride `json:"sources,omitempty"`
+		NFTablesEnabled bool                  `json:"nftables_enabled"`
+		Ingestion       IngestionSettingsView `json:"ingestion"`
+		Sources         []SourceSettingsView  `json:"sources"`
 	}{
-		NFTablesEnabled: settings.NFTablesEnabled,
-		QueueCapacity:   settings.QueueCapacity,
-		MaxRecordBytes:  settings.MaxRecordBytes,
-		RecentEvents:    settings.RecentEvents,
-		Sources:         settings.Sources,
+		NFTablesEnabled: configuration.NFTables.Enabled,
+		Ingestion: IngestionSettingsView{
+			QueueCapacity:  configuration.Ingestion.QueueCapacity,
+			MaxRecordBytes: configuration.Ingestion.MaxRecordBytes,
+			PollIntervalMS: configuration.Ingestion.PollInterval.Milliseconds(),
+			RecentEvents:   configuration.Ingestion.RecentEvents,
+		},
+		Sources: make([]SourceSettingsView, 0, len(configuration.Sources)),
 	}
-	if settings.PollInterval != nil {
-		value := settings.PollInterval.Milliseconds()
-		payload.PollIntervalMS = &value
+	for _, source := range configuration.Sources {
+		payload.Sources = append(payload.Sources, SourceSettingsView{
+			ID:           source.ID,
+			Path:         source.Path,
+			Enabled:      source.Enabled,
+			Topology:     source.Topology,
+			DefaultVHost: source.DefaultVHost,
+		})
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil || len(encoded) > maxSettingsAuditBytes {
-		return "{}"
+		fallback, _ := json.Marshal(struct {
+			NFTablesEnabled bool `json:"nftables_enabled"`
+			QueueCapacity   int  `json:"queue_capacity"`
+			Sources         int  `json:"sources"`
+			Truncated       bool `json:"truncated"`
+		}{
+			NFTablesEnabled: configuration.NFTables.Enabled,
+			QueueCapacity:   configuration.Ingestion.QueueCapacity,
+			Sources:         len(configuration.Sources),
+			Truncated:       true,
+		})
+		return string(fallback)
 	}
 	return string(encoded)
-}
-
-func runtimeSettingsEqual(left, right store.RuntimeSettings) bool {
-	if !boolPointerEqual(left.NFTablesEnabled, right.NFTablesEnabled) {
-		return false
-	}
-	if !intPointerEqual(left.QueueCapacity, right.QueueCapacity) {
-		return false
-	}
-	if !intPointerEqual(left.MaxRecordBytes, right.MaxRecordBytes) {
-		return false
-	}
-	if !durationPointerEqual(left.PollInterval, right.PollInterval) {
-		return false
-	}
-	if !intPointerEqual(left.RecentEvents, right.RecentEvents) {
-		return false
-	}
-	if len(left.Sources) != len(right.Sources) {
-		return false
-	}
-	for index := range left.Sources {
-		if left.Sources[index] != right.Sources[index] {
-			return false
-		}
-	}
-	return true
-}
-
-func boolPointerEqual(left, right *bool) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	return *left == *right
-}
-
-func intPointerEqual(left, right *int) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	return *left == *right
-}
-
-func durationPointerEqual(left, right *time.Duration) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	return *left == *right
-}
-
-func boolPointer(value bool) *bool {
-	return &value
-}
-
-func intPointer(value int) *int {
-	return &value
-}
-
-func durationPointer(value time.Duration) *time.Duration {
-	return &value
 }

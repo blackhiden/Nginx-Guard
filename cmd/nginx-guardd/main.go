@@ -14,7 +14,6 @@ import (
 	"github.com/nginx-guard/nginx-guard/internal/app"
 	"github.com/nginx-guard/nginx-guard/internal/config"
 	"github.com/nginx-guard/nginx-guard/internal/control"
-	"github.com/nginx-guard/nginx-guard/internal/logging"
 	"github.com/nginx-guard/nginx-guard/internal/metrics"
 )
 
@@ -32,28 +31,30 @@ func main() {
 }
 
 func run(configPath string) error {
-	configuration, err := config.LoadDaemon(configPath)
-	if err != nil {
-		return err
-	}
-	logger, err := logging.New(configuration.Runtime.LogLevel, os.Stderr)
+	bootstrap, err := config.LoadDaemonBootstrap(configPath)
 	if err != nil {
 		return err
 	}
 
 	runtimeContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	daemon, err := app.New(runtimeContext, bootstrap)
+	if err != nil {
+		return err
+	}
+	defer daemon.Close()
+	configuration := daemon.Configuration()
+	logger := daemon.Logger()
+	logger.Warn("yaml_configuration_deprecated",
+		slog.String("config_path", configPath),
+		slog.String("detail", "configuration is stored in SQLite; the YAML file is import-only and will be removed in the next release"),
+	)
 	logger.Debug("daemon_config_loaded",
 		slog.String("config_path", configPath),
 		slog.String("mode", configuration.Runtime.Mode),
 		slog.String("log_level", configuration.Runtime.LogLevel),
 		slog.Bool("metrics_enabled", configuration.Metrics.Enabled),
 	)
-	daemon, err := app.NewWithLogger(runtimeContext, configuration, logger)
-	if err != nil {
-		return err
-	}
-	defer daemon.Close()
 	daemon.SetRestartFunc(stop)
 	if err := daemon.Start(runtimeContext); err != nil {
 		return err

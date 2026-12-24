@@ -375,7 +375,7 @@ export interface SourceSettings {
 
 export interface RuntimeSettings {
   nftables_enabled: boolean;
-  nftables_source: "yaml" | "webui";
+  nftables_source: "sqlite";
   ingestion: IngestionSettings;
   sources: SourceSettings[];
   updated_at?: string;

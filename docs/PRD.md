@@ -207,7 +207,7 @@ The initial navigation should remain operational rather than becoming a generic 
 | Blocks | Active, expired, revoked, pending, and failed blocks | Add temporary block; revoke existing block |
 | Allowlists / protected ranges | Protected IPs and CIDRs with reasons | Add or remove an entry with confirmation |
 | Policies | Active version, scopes, signal thresholds, operating mode | Validate / preview; admin-only policy or mode changes |
-| Sources | Configured log sources, vhosts, status, last event, parser errors | Inspect diagnostics; configuration editing remains file-based in v1 unless specified later |
+| Sources | Configured log sources, vhosts, status, last event, parser errors | Inspect diagnostics; edit operational source settings through the stored SQLite configuration and restart the daemon |
 | Audit | Login outcomes and state-changing operations | Filter and inspect audit records |
 | Users / sessions | Local accounts, role, enabled state, active sessions | Admin user and session administration |
 | System / diagnostics | Daemon and firewall health, version, dependency checks | Run permitted diagnostics |

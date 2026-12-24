@@ -320,6 +320,22 @@ type SourceOverride struct {
 	DefaultVHost string `json:"default_vhost,omitempty"`
 }
 
+// RuntimeConfiguration stores the complete effective daemon configuration.
+// YAML is only an import/bootstrap input; this durable row is authoritative.
+type RuntimeConfiguration struct {
+	SchemaVersion    int
+	ConfigJSON       string
+	UpdatedAt        time.Time
+	UpdatedBy        string
+	ImportedFromYAML bool
+}
+
+// RuntimeConfigurationRepository owns the single authoritative configuration row.
+type RuntimeConfigurationRepository interface {
+	Get(context.Context) (RuntimeConfiguration, error)
+	Set(context.Context, RuntimeConfiguration, AuditRecord) error
+}
+
 // RuntimeSettings stores operator-managed overrides applied on top of the YAML
 // configuration. A nil field keeps the YAML value effective; a nil Sources
 // slice keeps the YAML source list effective.

@@ -1001,7 +1001,7 @@ type settingsStubService struct {
 func (service settingsStubService) RuntimeSettings(context.Context) (app.RuntimeSettingsView, error) {
 	return app.RuntimeSettingsView{
 		NFTablesEnabled: false,
-		NFTablesSource:  "yaml",
+		NFTablesSource:  "sqlite",
 		Ingestion:       app.IngestionSettingsView{QueueCapacity: 4096, MaxRecordBytes: 65536, PollIntervalMS: 250, RecentEvents: 512},
 		Sources:         []app.SourceSettingsView{{ID: "nginx-main", Path: "/var/log/nginx/nginx-guard.json", Enabled: true, Topology: "direct"}},
 	}, nil
@@ -1013,7 +1013,7 @@ func (service settingsStubService) UpdateRuntimeSettings(_ context.Context, upda
 	}
 	return app.RuntimeSettingsView{
 		NFTablesEnabled: update.NFTablesEnabled,
-		NFTablesSource:  "webui",
+		NFTablesSource:  "sqlite",
 		Ingestion:       update.Ingestion,
 		Sources:         update.Sources,
 		UpdatedBy:       actor.ID,
@@ -1054,8 +1054,8 @@ func TestSettingsRoutesRequireAuthenticationAndAdmin(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode settings: %v", err)
 	}
-	if payload.Settings.NFTablesSource != "yaml" || len(payload.Settings.Sources) != 1 {
-		t.Fatalf("settings payload = %#v, want effective YAML settings", payload.Settings)
+	if payload.Settings.NFTablesSource != "sqlite" || len(payload.Settings.Sources) != 1 {
+		t.Fatalf("settings payload = %#v, want stored SQLite settings", payload.Settings)
 	}
 
 	body := `{"nftables_enabled":true,"ingestion":{"queue_capacity":256,"max_record_bytes":4096,"poll_interval_ms":50,"recent_events":25},"sources":[{"id":"nginx-main","path":"/var/log/nginx/nginx-guard.json","enabled":true,"topology":"direct","default_vhost":"example.test"}]}`
@@ -1095,8 +1095,8 @@ func TestSettingsRoutesRequireAuthenticationAndAdmin(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode updated settings: %v", err)
 	}
-	if !payload.Settings.NFTablesEnabled || payload.Settings.NFTablesSource != "webui" || !payload.Settings.RestartRequired {
-		t.Fatalf("updated settings = %#v, want webui override with restart requirement", payload.Settings)
+	if !payload.Settings.NFTablesEnabled || payload.Settings.NFTablesSource != "sqlite" || !payload.Settings.RestartRequired {
+		t.Fatalf("updated settings = %#v, want stored SQLite update with restart requirement", payload.Settings)
 	}
 }
 

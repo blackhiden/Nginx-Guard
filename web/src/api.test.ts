@@ -312,7 +312,7 @@ describe("API client", () => {
           JSON.stringify({
             settings: {
               nftables_enabled: false,
-              nftables_source: "yaml",
+              nftables_source: "sqlite",
               ingestion: {
                 queue_capacity: 4096,
                 max_record_bytes: 65536,
@@ -331,7 +331,7 @@ describe("API client", () => {
           JSON.stringify({
             settings: {
               nftables_enabled: true,
-              nftables_source: "webui",
+              nftables_source: "sqlite",
               ingestion: {
                 queue_capacity: 256,
                 max_record_bytes: 4096,
@@ -351,7 +351,7 @@ describe("API client", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(api.settings()).resolves.toMatchObject({
-      settings: { nftables_source: "yaml" },
+      settings: { nftables_source: "sqlite" },
     });
     await expect(
       api.updateSettings({

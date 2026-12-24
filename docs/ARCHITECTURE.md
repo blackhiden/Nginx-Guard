@@ -363,9 +363,9 @@ The M7 threat-intelligence slice adds a separate in-memory store for an optional
 
 State model:
 
-- YAML configuration is the operator-managed desired policy configuration and safety bounds.
-- SQLite stores policy versions / hashes, the effective operating mode, decisions, active ban records, and audit history.
-- SQLite also stores bounded operator-managed runtime overrides (`runtime_settings`) for `nftables.enabled`, the ingestion bounds, and the configured sources. The daemon applies them to the loaded YAML configuration and re-validates the merged configuration at startup; the running daemon keeps its startup configuration until it is restarted.
+- SQLite stores the complete effective configuration (`runtime_configuration`, migration `0008_runtime_configuration`) including sources, topology, policies, protected CIDRs, nftables integration, logging, peer UIDs, and update settings.
+- SQLite also stores policy versions / hashes, the effective operating mode, decisions, active ban records, and audit history.
+- Legacy YAML under `/etc/nginx-guard/` is imported once into `runtime_configuration` on a fresh database, together with any pre-migration `runtime_settings` overrides. After import, SQLite is authoritative; later YAML edits are ignored except the bootstrap database path used to locate the database file in this release. YAML is deprecated for removal in the next release. The running daemon keeps its startup configuration until restarted.
 - nftables sets are the live kernel enforcement representation.
 - The daemon reconciler keeps SQLite desired state and nftables state aligned.
 
@@ -393,7 +393,7 @@ Each enabled file source has a polling tailer. It begins at the live end-of-file
 
 M5 adds fixed mode-preview, mode-transition, and audit forwarding routes to this bridge; they remain daemon-authorized and do not give the WebUI direct storage or firewall access.
 
-The System view also exposes administrator-only runtime settings and a daemon restart control. `GET /v1/settings` returns the desired configuration (the YAML base with persisted overrides applied) and whether a restart is required; `POST /v1/settings` validates the requested overrides against the YAML configuration, stores them in `runtime_settings`, and records a `settings.update` audit entry. `POST /v1/system/restart` records a `system.restart` audit entry and asks the daemon to exit cleanly; the packaged `nginx-guardd.service` uses `Restart=always` so systemd starts it again. The daemon never invokes `systemctl` or a shell, the WebUI never writes the YAML configuration, and enabling `nftables.enabled` never enables automatic enforcement.
+The System view also exposes administrator-only runtime settings and a daemon restart control. `GET /v1/settings` returns the effective stored configuration view (`nftables_source` is `sqlite`) and whether a restart is required; `POST /v1/settings` validates changes against the complete stored SQLite configuration, preserves unrelated fields, saves the complete document in `runtime_configuration`, and records a bounded `settings.update` audit entry. `POST /v1/system/restart` records a `system.restart` audit entry and asks the daemon to exit cleanly; the packaged `nginx-guardd.service` uses `Restart=always` so systemd starts it again. The daemon never invokes `systemctl` or a shell, the WebUI never opens SQLite or writes the bootstrap YAML, and enabling `nftables.enabled` never enables automatic enforcement.
 
 The System view also shows the typed firewall plan and, for administrators, a control that creates the owned `inet nginx_guard` foundation when the dedicated table is absent and preflight is ready; the daemon re-checks the exact plan fingerprint and never modifies existing nftables resources. The Updates view offers an "Update now" action that checks the manifest, downloads the bundle from the conventional location next to the manifest source, verifies and stages it, and authorizes the helper; manual bundle staging remains available.
 

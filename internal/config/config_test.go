@@ -340,3 +340,29 @@ func TestExampleConfigurationValidates(t *testing.T) {
 		t.Fatalf("example configuration is invalid: %v", err)
 	}
 }
+
+func TestLoadDaemonBootstrapAcceptsStoredConfigurationWithStaleSemanticFields(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(validConfiguration), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDaemonBootstrap(path); err != nil {
+		t.Fatalf("LoadDaemonBootstrap() rejected valid bootstrap: %v", err)
+	}
+	unusable := strings.Replace(validConfiguration, "  table: nginx_guard", "  table: filter", 1)
+	if err := os.WriteFile(path, []byte(unusable), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	bootstrap, err := LoadDaemonBootstrap(path)
+	if err != nil {
+		t.Fatalf("LoadDaemonBootstrap() validated ignored YAML fields: %v", err)
+	}
+	if bootstrap.Runtime.Database != "/tmp/nginx-guard/guard.db" {
+		t.Fatalf("bootstrap database = %q, want configured database path", bootstrap.Runtime.Database)
+	}
+	if _, err := Parse([]byte(unusable)); err == nil {
+		t.Fatal("Parse() accepted invalid configuration")
+	}
+}

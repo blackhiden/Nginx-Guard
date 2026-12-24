@@ -52,7 +52,7 @@ The product is designed for near-real-time mitigation. It does not inspect packe
 | `manual` | Yes | Yes | Yes | No |
 | `enforce` | Yes | Yes | Yes | Yes, only for enabled policy rules |
 
-Fresh installs and fresh SQLite databases must default to durable `observe`. The daemon restores the effective mode from SQLite; YAML mode is advisory for startup and cannot implicitly enable `enforce`. Changing to `manual` or `enforce` requires an explicit administrator-authorized CLI or WebUI action and is recorded in the audit log. `enforce` preview must report direct-source eligibility, ownership, and exact-plan authorization before a transition is accepted.
+Fresh installs and fresh SQLite databases must default to durable `observe`. The daemon restores the effective mode from SQLite; the stored configuration `runtime.mode` is advisory for startup and cannot implicitly enable `enforce`. Changing to `manual` or `enforce` requires an explicit administrator-authorized CLI or WebUI action and is recorded in the audit log. `enforce` preview must report direct-source eligibility, ownership, and exact-plan authorization before a transition is accepted.
 
 ## 6. Functional requirements
 
@@ -235,10 +235,9 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 
 ### FR-016: Runtime settings and service restart
 
-- The daemon may store operator-managed overrides for `nftables.enabled`, the bounded `ingestion` values, and the configured sources in durable daemon-owned state. The YAML configuration remains the base configuration; a `NULL` override keeps the YAML value effective.
-- Overrides are validated against the YAML configuration with the same rules as `config validate` before they are persisted. Invalid overrides are rejected and never stored.
-- Overrides take effect on the next daemon start. The running daemon never mutates its startup configuration, and the settings view reports `restart_required` while persisted overrides differ from the applied ones.
-- `GET /v1/settings` returns the desired configuration (the YAML base with the persisted overrides applied) and whether a restart is required to apply it; it is readable by any authenticated role. `POST /v1/settings` requires the `admin` role, CSRF for browser peers, and records a `settings.update` audit entry with bounded before/after values.
+- The complete effective configuration is stored in the daemon-owned SQLite row `runtime_configuration` (migration `0008_runtime_configuration`) and is validated with the same rules as `config validate`. On a fresh database the daemon imports the validated legacy YAML configuration plus any pre-migration `runtime_settings` overrides once, stores the complete configuration, and records a `configuration.import` audit entry. After import, SQLite is authoritative and later YAML edits are ignored except the bootstrap database path locator in this release; YAML is deprecated for removal in the next release.
+- `GET /v1/settings` returns the effective stored configuration view and whether a restart is required to apply it; `nftables_source` reports `sqlite`. It is readable by any authenticated role. `POST /v1/settings` edits `nftables.enabled`, the bounded `ingestion` values, and the configured sources within the complete stored configuration, preserving unrelated fields; it requires the `admin` role, CSRF for browser peers, rejects invalid requests without writing, and records a bounded `settings.update` audit entry with the complete configuration stored in one transaction.
+- Configuration changes take effect on the next daemon start. The running daemon never mutates its startup configuration, and the settings view reports `restart_required` while the stored configuration differs from the applied one (runtime mode changes continue through the durable `operating_mode`).
 - `POST /v1/system/restart` requires the `admin` role, CSRF for browser peers, and an explicit `confirm: true` body. It records a `system.restart` audit entry and asks the daemon to exit cleanly so the service manager restarts it. The daemon never invokes `systemctl` or a shell, and the WebUI process never gains privilege.
 - Enabling `nftables.enabled` from the WebUI never enables automatic enforcement: the durable operating mode remains authoritative and `enforce` still requires an explicit administrator transition and plan authorization.
 - The WebUI System view shows the typed firewall plan, the preflight state, the plan authorization state, and each conflict, and for administrators a control that creates the owned nftables foundation when the dedicated table is absent and preflight has no error conflicts (`ready` or `review_required`), plus an "Authorize firewall plan" control when the foundation is a verified structural candidate and the current plan is not yet authorized. `POST /v1/firewall/provision` requires the `admin` role, CSRF for browser peers, and the exact current plan fingerprint; the daemon refuses `conflict` and `unavailable` preflights and never modifies existing nftables tables, chains, or rules. `POST /v1/firewall/authorize` requires the `admin` role, CSRF for browser peers, and records a `firewall.authorize` audit entry bound to the exact plan fingerprint. Provisioning failures return stable codes (`firewall_disabled`, `firewall_plan_mismatch`, `firewall_not_provisionable`, `firewall_provision_failed`, `firewall_signature_unconfirmed`) and record the adapter failure detail in the `firewall.provision.failed` audit record.
@@ -304,7 +303,7 @@ CLI requirements:
 
 ## 8. Configuration contract
 
-Proposed configuration file: `/etc/nginx-guard/config.yaml`.
+Authoritative configuration: the SQLite `runtime_configuration` row (migration `0008_runtime_configuration`). The legacy YAML document below is a one-time import/bootstrap file, deprecated for removal in the next release; `nginx-guard config validate --file` validates that import file.
 
 Illustrative shape (not a frozen schema):
 
