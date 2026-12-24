@@ -171,7 +171,7 @@ const dashboardResponses: Record<string, unknown> = {
   "/api/v1/settings": {
     settings: {
       nftables_enabled: false,
-      nftables_source: "yaml",
+      nftables_source: "sqlite",
       ingestion: {
         queue_capacity: 4096,
         max_record_bytes: 65536,
@@ -821,7 +821,7 @@ describe("authenticated WebUI", () => {
     document.cookie = "nginx_guard_csrf=test-csrf; path=/";
     let savedSettings = {
       nftables_enabled: false,
-      nftables_source: "yaml",
+      nftables_source: "sqlite",
       ingestion: {
         queue_capacity: 4096,
         max_record_bytes: 65536,
@@ -860,7 +860,7 @@ describe("authenticated WebUI", () => {
         savedSettings = {
           ...savedSettings,
           nftables_enabled: body.nftables_enabled,
-          nftables_source: "webui",
+          nftables_source: "sqlite",
           ingestion: body.ingestion,
           sources: body.sources,
           restart_required: true,

@@ -25,21 +25,60 @@ func Load(path string) (Config, error) {
 // LoadDaemon reads a configuration file and rejects permissions that could
 // expose or allow replacement of daemon settings by unrelated users.
 func LoadDaemon(path string) (Config, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return Config{}, fmt.Errorf("inspect configuration %q: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return Config{}, fmt.Errorf("configuration %q is not a regular file", path)
-	}
-	if info.Mode().Perm()&0o037 != 0 || info.Mode().Perm()&0o111 != 0 {
-		return Config{}, fmt.Errorf("configuration %q must be readable by the daemon and not writable by group/other users", filepath.Clean(path))
+	if err := checkDaemonFile(path); err != nil {
+		return Config{}, err
 	}
 	return Load(path)
 }
 
+// LoadDaemonBootstrap reads the legacy YAML file far enough to locate the
+// SQLite database. Once a stored configuration exists, the remaining YAML
+// fields are ignored and only the database path remains a bootstrap input.
+func LoadDaemonBootstrap(path string) (Config, error) {
+	if err := checkDaemonFile(path); err != nil {
+		return Config{}, err
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read configuration %q: %w", path, err)
+	}
+	loaded, err := decode(contents)
+	if err != nil {
+		return Config{}, err
+	}
+	if !filepath.IsAbs(loaded.Runtime.Database) {
+		return Config{}, fmt.Errorf("bootstrap configuration %q must set runtime.database to an absolute path", filepath.Clean(path))
+	}
+	return loaded, nil
+}
+
+func checkDaemonFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("inspect configuration %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("configuration %q is not a regular file", path)
+	}
+	if info.Mode().Perm()&0o037 != 0 || info.Mode().Perm()&0o111 != 0 {
+		return fmt.Errorf("configuration %q must be readable by the daemon and not writable by group/other users", filepath.Clean(path))
+	}
+	return nil
+}
+
 // Parse strictly decodes and validates YAML configuration bytes.
 func Parse(contents []byte) (Config, error) {
+	loaded, err := decode(contents)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := loaded.Validate(); err != nil {
+		return Config{}, err
+	}
+	return loaded, nil
+}
+
+func decode(contents []byte) (Config, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(contents))
 	decoder.KnownFields(true)
 
@@ -50,12 +89,7 @@ func Parse(contents []byte) (Config, error) {
 	if err := rejectAdditionalDocuments(decoder); err != nil {
 		return Config{}, err
 	}
-
 	loaded.applyDefaults()
-	if err := loaded.Validate(); err != nil {
-		return Config{}, err
-	}
-
 	return loaded, nil
 }
 

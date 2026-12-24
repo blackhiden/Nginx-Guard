@@ -370,6 +370,59 @@ func TestRuntimeSettingsStorePersistsOverridesAndAudit(t *testing.T) {
 	}
 }
 
+func TestRuntimeConfigurationStorePersistsCompleteConfigurationAndAudit(t *testing.T) {
+	t.Parallel()
+
+	context := context.Background()
+	database, err := Open(context, filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repositories := NewRepositories(database)
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	if _, err := repositories.Configuration.Get(context); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("fresh Configuration.Get() error = %v, want ErrNotFound", err)
+	}
+	configuration := store.RuntimeConfiguration{
+		SchemaVersion:    1,
+		ConfigJSON:       `{"version":1,"sources":[]}`,
+		UpdatedAt:        now,
+		UpdatedBy:        "system:yaml-import",
+		ImportedFromYAML: true,
+	}
+	if err := repositories.Configuration.Set(context, configuration, audit("audit-configuration-import", now, "configuration.import", "effective")); err != nil {
+		t.Fatalf("Configuration.Set() returned an error: %v", err)
+	}
+	stored, err := repositories.Configuration.Get(context)
+	if err != nil {
+		t.Fatalf("Configuration.Get() returned an error: %v", err)
+	}
+	if stored.SchemaVersion != 1 || stored.ConfigJSON != configuration.ConfigJSON || stored.UpdatedBy != "system:yaml-import" || !stored.ImportedFromYAML || !stored.UpdatedAt.Equal(now) {
+		t.Fatalf("stored configuration = %#v, want complete configuration row", stored)
+	}
+	if count := countAuditOperation(t, database, "configuration.import"); count != 1 {
+		t.Fatalf("configuration.import audit count = %d, want 1", count)
+	}
+	configuration.ConfigJSON = `{"version":1,"sources":[{"id":"updated"}]}`
+	configuration.UpdatedBy = "user:admin"
+	configuration.UpdatedAt = now.Add(time.Minute)
+	if err := repositories.Configuration.Set(context, configuration, audit("audit-settings-update", now.Add(time.Minute), "settings.update", "effective")); err != nil {
+		t.Fatalf("Configuration.Set() update returned an error: %v", err)
+	}
+	stored, err = repositories.Configuration.Get(context)
+	if err != nil {
+		t.Fatalf("Configuration.Get() after update returned an error: %v", err)
+	}
+	if stored.ConfigJSON != configuration.ConfigJSON || stored.UpdatedBy != "user:admin" || !stored.UpdatedAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("updated configuration = %#v, want replaced row", stored)
+	}
+	if count := countAuditOperation(t, database, "configuration.import"); count != 1 {
+		t.Fatalf("configuration.import audit count after update = %d, want preserved 1", count)
+	}
+}
+
 func audit(id string, at time.Time, operation, targetID string) store.AuditRecord {
 	return store.AuditRecord{ID: id, OccurredAt: at, Actor: "local:1000", Operation: operation, TargetType: "test", TargetID: targetID}
 }

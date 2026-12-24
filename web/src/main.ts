@@ -780,7 +780,7 @@ function dashboardStateView(): string {
   if (dashboard.state === "empty")
     return panel(
       "No configured sources",
-      "The daemon is reachable but no sources are available to this session. Add a source in YAML, then restart the daemon.",
+      "The daemon is reachable but no sources are available to this session. Add a source in System settings, then restart the daemon.",
       "empty",
     );
   const status = dashboard.status;
@@ -1158,7 +1158,7 @@ function dashboardNotice(): string {
 function settingsPanel(): string {
   const settings = dashboard.settings;
   if (!settings) return "";
-  const description = `<div><p class="eyebrow">CONFIGURATION</p><h2>Ingestion and firewall settings</h2><p>Changes are validated by the daemon, stored as durable operator overrides, and audited. Restart the daemon to apply them. The YAML configuration remains the base configuration.</p></div>`;
+  const description = `<div><p class="eyebrow">CONFIGURATION</p><h2>Ingestion and firewall settings</h2><p>Changes are validated by the daemon, saved to the complete configuration stored in SQLite, and audited. Restart the daemon to apply them.</p></div>`;
   if (principal?.role !== "admin") {
     return `<section class="operation-form">${description}<div class="settings-readonly">${settingsSummary(settings)}</div></section>`;
   }

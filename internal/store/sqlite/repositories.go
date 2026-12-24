@@ -14,35 +14,37 @@ import (
 
 // Repositories provides the daemon-owned SQLite implementations of control-plane repositories.
 type Repositories struct {
-	Bans      *BanStore
-	Allows    *AllowStore
-	Policies  *PolicyStore
-	Decisions *DecisionStore
-	Audit     *AuditStore
-	Mode      *OperatingModeStore
-	Reconcile *ReconciliationStore
-	Firewalls *FirewallAuthorizationStore
-	Users     *UserStore
-	Sessions  *SessionStore
-	Update    *UpdateStore
-	Settings  *RuntimeSettingsStore
+	Bans          *BanStore
+	Allows        *AllowStore
+	Policies      *PolicyStore
+	Decisions     *DecisionStore
+	Audit         *AuditStore
+	Mode          *OperatingModeStore
+	Reconcile     *ReconciliationStore
+	Firewalls     *FirewallAuthorizationStore
+	Users         *UserStore
+	Sessions      *SessionStore
+	Update        *UpdateStore
+	Settings      *RuntimeSettingsStore
+	Configuration *RuntimeConfigurationStore
 }
 
 // NewRepositories binds durable control-plane repositories to an initialized daemon database.
 func NewRepositories(database *sql.DB) *Repositories {
 	return &Repositories{
-		Bans:      &BanStore{database: database},
-		Allows:    &AllowStore{database: database},
-		Policies:  &PolicyStore{database: database},
-		Decisions: &DecisionStore{database: database},
-		Audit:     &AuditStore{database: database},
-		Mode:      &OperatingModeStore{database: database},
-		Reconcile: &ReconciliationStore{database: database},
-		Firewalls: &FirewallAuthorizationStore{database: database},
-		Users:     &UserStore{database: database},
-		Sessions:  &SessionStore{database: database},
-		Update:    &UpdateStore{database: database},
-		Settings:  &RuntimeSettingsStore{database: database},
+		Bans:          &BanStore{database: database},
+		Allows:        &AllowStore{database: database},
+		Policies:      &PolicyStore{database: database},
+		Decisions:     &DecisionStore{database: database},
+		Audit:         &AuditStore{database: database},
+		Mode:          &OperatingModeStore{database: database},
+		Reconcile:     &ReconciliationStore{database: database},
+		Firewalls:     &FirewallAuthorizationStore{database: database},
+		Users:         &UserStore{database: database},
+		Sessions:      &SessionStore{database: database},
+		Update:        &UpdateStore{database: database},
+		Settings:      &RuntimeSettingsStore{database: database},
+		Configuration: &RuntimeConfigurationStore{database: database},
 	}
 }
 
@@ -78,6 +80,9 @@ type SessionStore struct{ database *sql.DB }
 
 // RuntimeSettingsStore persists operator-managed runtime overrides.
 type RuntimeSettingsStore struct{ database *sql.DB }
+
+// RuntimeConfigurationStore persists the complete effective configuration.
+type RuntimeConfigurationStore struct{ database *sql.DB }
 
 // CountActiveByFamily returns current unexpired desired blocks grouped by IP family.
 func (repositories *BanStore) CountActiveByFamily(ctx context.Context, at time.Time) (map[int]int, error) {
@@ -583,6 +588,61 @@ UPDATE runtime_settings
 SET nftables_enabled = ?, queue_capacity = ?, max_record_bytes = ?, poll_interval_ms = ?, recent_events = ?, sources_json = ?, updated_at_ms = ?, updated_by = ?
 WHERE id = 1`, nftablesEnabled, queueCapacity, maxRecordBytes, pollIntervalMS, recentEvents, sourcesJSON, milliseconds(settings.UpdatedAt), settings.UpdatedBy); err != nil {
 			return fmt.Errorf("set runtime settings: %w", err)
+		}
+		return insertAudit(ctx, transaction, audit)
+	})
+}
+
+// Get returns the authoritative stored configuration. ErrNotFound means the
+// database has not been initialized from legacy YAML yet.
+func (repositories *RuntimeConfigurationStore) Get(ctx context.Context) (store.RuntimeConfiguration, error) {
+	var configuration store.RuntimeConfiguration
+	var imported int
+	var updatedAt int64
+	err := repositories.database.QueryRowContext(ctx, `
+SELECT schema_version, config_json, updated_at_ms, updated_by, imported_from_yaml
+FROM runtime_configuration WHERE id = 1`).Scan(
+		&configuration.SchemaVersion,
+		&configuration.ConfigJSON,
+		&updatedAt,
+		&configuration.UpdatedBy,
+		&imported,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.RuntimeConfiguration{}, store.ErrNotFound
+		}
+		return store.RuntimeConfiguration{}, fmt.Errorf("get runtime configuration: %w", err)
+	}
+	configuration.UpdatedAt = timeFromMilliseconds(updatedAt)
+	configuration.ImportedFromYAML = imported != 0
+	return configuration, nil
+}
+
+// Set stores the complete effective configuration and its audit event atomically.
+func (repositories *RuntimeConfigurationStore) Set(ctx context.Context, configuration store.RuntimeConfiguration, audit store.AuditRecord) error {
+	imported := 0
+	if configuration.ImportedFromYAML {
+		imported = 1
+	}
+	return withTransaction(ctx, repositories.database, func(transaction *sql.Tx) error {
+		_, err := transaction.ExecContext(ctx, `
+INSERT INTO runtime_configuration(id, schema_version, config_json, updated_at_ms, updated_by, imported_from_yaml)
+VALUES (1, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    schema_version = excluded.schema_version,
+    config_json = excluded.config_json,
+    updated_at_ms = excluded.updated_at_ms,
+    updated_by = excluded.updated_by,
+    imported_from_yaml = excluded.imported_from_yaml`,
+			configuration.SchemaVersion,
+			configuration.ConfigJSON,
+			milliseconds(configuration.UpdatedAt),
+			configuration.UpdatedBy,
+			imported,
+		)
+		if err != nil {
+			return fmt.Errorf("set runtime configuration: %w", err)
 		}
 		return insertAudit(ctx, transaction, audit)
 	})

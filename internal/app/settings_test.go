@@ -90,11 +90,14 @@ func TestRuntimeSettingsReportsEffectiveConfigurationAndRestartRequirement(t *te
 	if err != nil {
 		t.Fatalf("RuntimeSettings() returned an error: %v", err)
 	}
-	if initial.NFTablesEnabled || initial.NFTablesSource != "yaml" || initial.RestartRequired {
-		t.Fatalf("initial settings = %#v, want YAML firewall value without restart requirement", initial)
+	if initial.NFTablesEnabled || initial.NFTablesSource != "sqlite" || initial.RestartRequired {
+		t.Fatalf("initial settings = %#v, want SQLite firewall value without restart requirement", initial)
 	}
 	if initial.Ingestion.QueueCapacity != 128 || initial.Ingestion.PollIntervalMS != 100 || len(initial.Sources) != 1 || initial.Sources[0].ID != "nginx-main" {
-		t.Fatalf("initial settings = %#v, want effective YAML ingestion and sources", initial)
+		t.Fatalf("initial settings = %#v, want imported effective ingestion and sources", initial)
+	}
+	if initial.UpdatedBy != "system:yaml-import" {
+		t.Fatalf("initial settings = %#v, want import actor", initial)
 	}
 
 	updated, err := daemon.UpdateRuntimeSettings(context.Background(), RuntimeSettingsUpdate{
@@ -110,8 +113,8 @@ func TestRuntimeSettingsReportsEffectiveConfigurationAndRestartRequirement(t *te
 	if !updated.RestartRequired {
 		t.Fatalf("updated settings = %#v, want restart_required", updated)
 	}
-	if updated.NFTablesSource != "webui" || updated.UpdatedBy != "user:admin" {
-		t.Fatalf("updated settings = %#v, want webui source and actor", updated)
+	if updated.NFTablesSource != "sqlite" || updated.UpdatedBy != "user:admin" {
+		t.Fatalf("updated settings = %#v, want sqlite source and actor", updated)
 	}
 	if !updated.NFTablesEnabled || updated.Ingestion.QueueCapacity != 256 || len(updated.Sources) != 1 || updated.Sources[0].ID != "nginx-fixed" {
 		t.Fatalf("updated settings = %#v, want persisted desired values", updated)
@@ -120,6 +123,24 @@ func TestRuntimeSettingsReportsEffectiveConfigurationAndRestartRequirement(t *te
 	records, err := daemon.Audit(context.Background(), AuditFilter{Operation: "settings.update", Limit: 10})
 	if err != nil || len(records) != 1 {
 		t.Fatalf("audit records = %#v, %v, want one settings.update record", records, err)
+	}
+	auditRecords, err := daemon.repositories.Audit.List(context.Background(), store.AuditFilter{Operation: "settings.update", Limit: 10})
+	if err != nil || len(auditRecords) != 1 {
+		t.Fatalf("stored audit records = %#v, %v, want one settings.update record", auditRecords, err)
+	}
+	if len(auditRecords[0].BeforeJSON) == 0 || len(auditRecords[0].AfterJSON) == 0 || len(auditRecords[0].BeforeJSON) > maxSettingsAuditBytes || len(auditRecords[0].AfterJSON) > maxSettingsAuditBytes {
+		t.Fatalf("settings audit payloads = %q / %q, want bounded before/after JSON", auditRecords[0].BeforeJSON, auditRecords[0].AfterJSON)
+	}
+	storedRecord, err := daemon.repositories.Configuration.Get(context.Background())
+	if err != nil {
+		t.Fatalf("Configuration.Get() returned an error: %v", err)
+	}
+	stored, err := config.UnmarshalStorage([]byte(storedRecord.ConfigJSON))
+	if err != nil {
+		t.Fatalf("UnmarshalStorage() returned an error: %v", err)
+	}
+	if len(stored.Network.ProtectedCIDRs) != 1 || stored.Network.ProtectedCIDRs[0] != "127.0.0.0/8" {
+		t.Fatalf("stored configuration lost unrelated fields after settings update: %#v", stored.Network)
 	}
 }
 
@@ -140,12 +161,16 @@ func TestUpdateRuntimeSettingsRejectsInvalidSettings(t *testing.T) {
 	if !errors.Is(err, ErrInvalidSettings) {
 		t.Fatalf("UpdateRuntimeSettings() error = %v, want ErrInvalidSettings", err)
 	}
-	settings, err := daemon.repositories.Settings.Get(context.Background())
+	record, err := daemon.repositories.Configuration.Get(context.Background())
 	if err != nil {
-		t.Fatalf("Settings.Get() returned an error: %v", err)
+		t.Fatalf("Configuration.Get() returned an error: %v", err)
 	}
-	if settings.NFTablesEnabled != nil || settings.QueueCapacity != nil {
-		t.Fatalf("stored settings = %#v, want no persisted overrides after rejection", settings)
+	stored, err := config.UnmarshalStorage([]byte(record.ConfigJSON))
+	if err != nil {
+		t.Fatalf("UnmarshalStorage() returned an error: %v", err)
+	}
+	if stored.NFTables.Enabled || stored.Ingestion.QueueCapacity != 128 {
+		t.Fatalf("stored configuration = %#v, want unchanged configuration after rejection", stored)
 	}
 }
 
@@ -222,17 +247,17 @@ func TestIngestionDiagnosticDetailNamesDegradedSources(t *testing.T) {
 	}
 }
 
-func TestRuntimeSettingsEqualComparesOverrides(t *testing.T) {
+func TestConfigurationEquivalentForApplyIgnoresModeOnly(t *testing.T) {
 	t.Parallel()
 
-	enabled := true
-	left := store.RuntimeSettings{NFTablesEnabled: &enabled, Sources: []store.SourceOverride{{ID: "nginx-main"}}}
-	right := store.RuntimeSettings{NFTablesEnabled: &enabled, Sources: []store.SourceOverride{{ID: "nginx-main"}}}
-	if !runtimeSettingsEqual(left, right) {
-		t.Fatal("runtimeSettingsEqual() = false, want true for equal overrides")
+	left := validSettingsTestConfiguration(t)
+	right := left
+	right.Runtime.Mode = config.ModeEnforce
+	if !configurationEquivalentForApply(left, right) {
+		t.Fatal("configurationEquivalentForApply() = false, want true when only mode differs")
 	}
-	right.Sources[0].Path = "/var/log/nginx/other.json"
-	if runtimeSettingsEqual(left, right) {
-		t.Fatal("runtimeSettingsEqual() = true, want false for changed source path")
+	right.NFTables.Enabled = !right.NFTables.Enabled
+	if configurationEquivalentForApply(left, right) {
+		t.Fatal("configurationEquivalentForApply() = true, want false when stored configuration differs")
 	}
 }

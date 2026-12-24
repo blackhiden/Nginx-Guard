@@ -2,7 +2,7 @@
 
 **Status:** Draft for brainstorming  
 **Primary persistence:** SQLite  
-**Configuration source:** YAML files under `/etc/nginx-guard/`  
+**Configuration source:** Authoritative SQLite `runtime_configuration` row; legacy `/etc/nginx-guard/config.yaml` is a one-time import/bootstrap file deprecated for removal in the next release
 **Runtime counters:** In-memory, bounded windows  
 **Raw request retention:** Disabled by default
 
@@ -12,8 +12,8 @@ The system has three distinct state layers:
 
 | Layer | Owns | Role |
 |---|---|---|
-| YAML configuration | Nginx sources, topology, policies, protected CIDRs, nftables integration | Operator-managed desired configuration |
-| SQLite | Policy snapshots, ban records, decisions, local users, web sessions, audit history, migrations | Durable control-plane and WebUI identity state |
+| Legacy YAML configuration | Database locator and initial complete configuration for import | Transitional bootstrap only; ignored after the SQLite row exists |
+| SQLite | Complete effective configuration, policy snapshots, ban records, decisions, local users, web sessions, audit history, migrations | Durable control-plane, configuration, and WebUI identity state |
 | nftables | Current kernel set elements and owned chain/table | Live packet enforcement |
 
 The rolling counters used by detection live in memory. Do not persist every request by default. SQLite is not intended to replace Loki, Elasticsearch, ClickHouse, or another log analytics system.
@@ -33,7 +33,7 @@ The rolling counters used by detection live in memory. Do not persist every requ
 
 ### Foundation implementation status
 
-Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. M5 adds forward-only migrations `0003_automatic_control` and `0004_reconciliation_counts`, which create durable `operating_mode` and `reconciliation_state` records, extend decision records with mode, eligibility, enforcement reason, and duration metadata, and add bounded reconciliation element counts. Fresh `operating_mode` state is explicitly inserted as `observe`. M8 adds `0005_update_state`, `0006_runtime_settings`, and `0007_update_source_build`; the last expands the update state constraint with `fetching` and `building` while preserving existing rows. `nginx-guardd` is the only current binary that opens SQLite. It creates and reasserts the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally. M6 documents backup-before-migration, restore verification, and forward-only recovery; it does not add destructive downgrade migrations.
+Migration `0001_foundation` is shipped and immutable. M4 adds forward-only migration `0002_manual_control_plane`, which creates `allow_entries` and `firewall_authorizations` and adds hash-only `csrf_hash` to `web_sessions`. M5 adds forward-only migrations `0003_automatic_control` and `0004_reconciliation_counts`, which create durable `operating_mode` and `reconciliation_state` records, extend decision records with mode, eligibility, enforcement reason, and duration metadata, and add bounded reconciliation element counts. Fresh `operating_mode` state is explicitly inserted as `observe`. M8 adds `0005_update_state`, `0006_runtime_settings`, `0007_update_source_build`, and `0008_runtime_configuration`; `0008` makes SQLite the authoritative complete-configuration store. `nginx-guardd` is the only current binary that opens SQLite. It creates and reasserts the database directory with mode `0750`, restricts the database file to mode `0600`, enables WAL and a five-second busy timeout, verifies foreign-key enforcement, and applies migrations transactionally. M6 documents backup-before-migration, restore verification, and forward-only recovery; it does not add destructive downgrade migrations.
 
 M4 implements repositories for policy snapshots, decision events, bans, audit records, users, browser sessions, allowlists, and typed-plan authorization. Policy snapshots and bounded decision explanations are persisted asynchronously; the live in-memory decision buffer remains bounded. Ban creation records `pending`, then becomes `active` only after confirmed kernel state; failed/revoked/expired records are preserved. Raw access-log lines are transient parser input and are never inserted into SQLite. Retention cleanup beyond expiry state remains later hardening work.
 
@@ -369,7 +369,7 @@ On daemon start, the daemon records the privileged helper's `result.json` outcom
 
 ### Runtime settings migration additions
 
-Migration `0006_runtime_settings` is forward-only. It creates the single-row `runtime_settings` table that stores operator-managed overrides applied on top of the YAML configuration:
+Migration `0006_runtime_settings` is forward-only. It created the legacy single-row `runtime_settings` override table used by the earlier YAML-base-plus-overrides design:
 
 ```sql
 CREATE TABLE runtime_settings (
@@ -388,7 +388,24 @@ INSERT INTO runtime_settings(id, updated_at_ms, updated_by)
 VALUES (1, 0, '');
 ```
 
-A `NULL` column keeps the YAML value effective; a non-`NULL` value is an explicit operator override. `sources_json` holds the complete source list as a bounded JSON array when the operator saved sources from the WebUI. The daemon applies the overrides to the loaded YAML configuration, re-validates the merged configuration with the same rules as `config validate`, and uses the result at startup. The running daemon keeps its startup configuration until it is restarted; `GET /v1/settings` reports `restart_required` while the persisted overrides differ from the applied ones. Every change is recorded as a `settings.update` audit record with bounded before/after JSON. The table never stores credentials, session tokens, or raw log lines.
+A `NULL` column kept a YAML value effective; a non-`NULL` value was an explicit operator override. On upgrade, `0008_runtime_configuration` imports any existing legacy override row once into the complete stored configuration. The legacy table is retained for forward migration history and is no longer consulted after `runtime_configuration` exists. The table never stores credentials, session tokens, or raw log lines.
+
+### Authoritative configuration migration additions
+
+Migration `0008_runtime_configuration` is forward-only. It creates the single-row `runtime_configuration` table:
+
+```sql
+CREATE TABLE runtime_configuration (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    schema_version      INTEGER NOT NULL CHECK (schema_version > 0),
+    config_json         TEXT NOT NULL CHECK (json_valid(config_json)),
+    updated_at_ms       INTEGER NOT NULL,
+    updated_by          TEXT NOT NULL DEFAULT '',
+    imported_from_yaml  INTEGER NOT NULL DEFAULT 0 CHECK (imported_from_yaml IN (0, 1))
+);
+```
+
+`config_json` stores the complete validated effective configuration (runtime, sources, ingestion, network, aggregation, policy, nftables, metrics, threat intelligence, and update settings) as one bounded JSON document. On a fresh database the daemon validates the legacy YAML bootstrap configuration, applies any legacy `runtime_settings` overrides, validates the result again, stores the complete row, and records a `configuration.import` audit entry. `imported_from_yaml` records that the row originated from the one-time YAML import. After that row exists, all effective configuration comes from SQLite; later YAML edits are ignored except the bootstrap `runtime.database` locator used to open the database file. Operator updates replace the complete validated document in one transaction with a bounded `settings.update` audit entry; `GET /v1/settings` reports `restart_required` while the stored document differs from the running daemon's applied configuration (mode differences are handled by `operating_mode`). The row never stores credentials, session tokens, or raw log lines.
 
 ### Source build migration additions
 
@@ -418,9 +435,9 @@ The migration preserves the single-row `update_state` invariant, the append-only
 - SQLite JSON functions are included in standard modern SQLite builds, but the application should check support at startup. If not guaranteed by the target, remove `json_valid` checks and validate JSON in Go.
 - Add triggers or application safeguards to prevent updates to historical audit rows. A database owner can still alter SQLite files, so this is tamper-evident operational history, not cryptographic non-repudiation.
 
-## 5. Configuration schema (YAML)
+## 5. Configuration schema
 
-YAML is the operator-facing configuration. It should be validated into typed Go structs before the daemon starts or reloads configuration.
+SQLite `runtime_configuration.config_json` is the operator-facing configuration and is validated into typed Go structs before the daemon starts or serves settings. The legacy YAML document uses the same schema only as the one-time bootstrap/import input until YAML is removed in the next release; `nginx-guard config validate --file` validates that import file.
 
 ### Top-level keys
 
