@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "version": "v0.1.5",
-  "commit": "6c7ddef0a107eef82c291246ba8cf9dea2491d37",
-  "build_date": "2026-12-23T10:33:09Z",
+  "version": "v1.0.0",
+  "commit": "72f36782aefb376c39e824c320a95a834c621773",
+  "build_date": "2026-12-24T17:16:31Z",
   "channel": "stable",
   "min_schema_version": 1,
   "max_schema_version": 7,
@@ -10,28 +10,28 @@
   "artifacts": [
     {
       "name": "BUILD-METADATA",
-      "sha256": "27dead74f2b43383f6657e88e2ddb126ca308966f6a0e8bb2062eaa5b3420be4",
+      "sha256": "5ced03b5166113e30fc433e2a873b3bc5331b154362db7b037fc96854b93b9eb",
       "size": 95
     },
     {
       "name": "bin/nginx-guard",
-      "sha256": "c17ec54440e5973f2f932957d468c8fa55655eac72e1cca4b38a5554fa3889dc",
-      "size": 11153673
+      "sha256": "1a56098ac26349d19f3f0be946252b26882026e098b15789cd3111ce5e6daa60",
+      "size": 11157769
     },
     {
       "name": "bin/nginx-guard-web",
-      "sha256": "fce1a32f4039417c5c4e310a62939f1776c6cc58f7655871b87c938cee9730a0",
+      "sha256": "2af1e5b06942bee45677bc11849aef8c666a32d64d2fbf95c71bd4e1f789ec48",
       "size": 11084041
     },
     {
       "name": "bin/nginx-guardd",
-      "sha256": "50910c74161ca718bbe244f796b71ed629caffb236e8f7268f52502919faa53b",
-      "size": 13488393
+      "sha256": "ada17e9031245d32a182d7b75428691c836e839e11f80fb1e3a0b93f6545929b",
+      "size": 13504777
     },
     {
       "name": "configs/config.example.yaml",
-      "sha256": "9665f8c4cca00714a778cdf94fcf3b72c0193930bb4b4df48502ba1c86f878cb",
-      "size": 2840
+      "sha256": "145573635e854139fb7ec07efd9677fb06a338fbc15e7ba6188c41c317cd80d1",
+      "size": 3156
     },
     {
       "name": "configs/policies.d/web-abuse-default.example.yaml",
@@ -74,15 +74,15 @@
       "size": 21519
     },
     {
-      "name": "web/assets/index-DcOjEPVt.js",
-      "sha256": "b3ff5a6aa04cdd1de3b75e4b8ef232d1108bc6c619bc6bcb6eab96e5adc95b76",
-      "size": 57979
+      "name": "web/assets/index-FbV95KEw.js",
+      "sha256": "e287cae26045ffefd8e7703f72ac280b8c05e2821c5d69b165b71d1d9ff1cbec",
+      "size": 57951
     },
     {
       "name": "web/index.html",
-      "sha256": "9057c039e2efb69b9fc9ec589e354392df3cee840b02c53961b5e8789acacb45",
+      "sha256": "ac2577038208aff97fbc9e9d817c9db513ff62c4140e1e2fff356fa734d112da",
       "size": 445
     }
   ],
-  "signature": "m+frHUPWT79L9fbGD+af65c1fM3DN1029jVWdt/IYlLF6RCnVH2HnOcRIPFH2WUI7G9HSxjfgAvjMT/NsbvNDA=="
+  "signature": "BZWrXdwKYNNix2t8TYiydu/taJzK+S3/Eau/xPgTs0KDb39tT98gCDJ5H+fHaZvIJvzWCAGKSWiuXrnPAQ/1Bw=="
 }
