@@ -371,6 +371,7 @@ describe("API client", () => {
           clear_api_key: false,
           timeout_seconds: 30,
           max_tokens: 512,
+          trigger_score: 45,
         },
       }),
     ).resolves.toMatchObject({ settings: { restart_required: true } });
@@ -403,6 +404,7 @@ describe("API client", () => {
             clear_api_key: false,
             timeout_seconds: 30,
             max_tokens: 512,
+            trigger_score: 45,
           },
         }),
       }),

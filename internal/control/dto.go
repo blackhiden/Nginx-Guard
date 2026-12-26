@@ -312,6 +312,7 @@ type AISettingsRequest struct {
 	ClearAPIKey    bool   `json:"clear_api_key"`
 	TimeoutSeconds int64  `json:"timeout_seconds"`
 	MaxTokens      int    `json:"max_tokens"`
+	TriggerScore   int    `json:"trigger_score"`
 }
 
 // RuntimeSettingsUpdateRequest replaces the operator-managed runtime settings.

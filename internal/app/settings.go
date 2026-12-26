@@ -57,6 +57,7 @@ type AISettingsView struct {
 	APIKeySet      bool   `json:"api_key_set"`
 	TimeoutSeconds int64  `json:"timeout_seconds"`
 	MaxTokens      int    `json:"max_tokens"`
+	TriggerScore   int    `json:"trigger_score"`
 }
 
 // RuntimeSettingsView is the desired operator-managed configuration view.
@@ -81,6 +82,7 @@ type AISettingsUpdate struct {
 	ClearAPIKey    bool
 	TimeoutSeconds int64
 	MaxTokens      int
+	TriggerScore   int
 }
 
 // RuntimeSettingsUpdate is the transport-safe request to replace operator-managed settings.
@@ -115,6 +117,7 @@ func (daemon *Daemon) RuntimeSettings(ctx context.Context) (RuntimeSettingsView,
 			APIKeySet:      desired.AI.APIKey != "",
 			TimeoutSeconds: int64(desired.AI.Timeout.Seconds()),
 			MaxTokens:      desired.AI.MaxTokens,
+			TriggerScore:   desired.AI.TriggerScore,
 		},
 		RestartRequired: !configurationEquivalentForApply(desired, daemon.appliedConfiguration),
 	}
@@ -168,18 +171,22 @@ func (daemon *Daemon) UpdateRuntimeSettings(ctx context.Context, update RuntimeS
 		})
 	}
 	desired.AI = config.AIConfig{
-		Enabled:   update.AI.Enabled,
-		BaseURL:   strings.TrimSpace(update.AI.BaseURL),
-		APIKey:    previousConfiguration.AI.APIKey,
-		Model:     strings.TrimSpace(update.AI.Model),
-		Timeout:   time.Duration(update.AI.TimeoutSeconds) * time.Second,
-		MaxTokens: update.AI.MaxTokens,
+		Enabled:      update.AI.Enabled,
+		BaseURL:      strings.TrimSpace(update.AI.BaseURL),
+		APIKey:       previousConfiguration.AI.APIKey,
+		Model:        strings.TrimSpace(update.AI.Model),
+		Timeout:      time.Duration(update.AI.TimeoutSeconds) * time.Second,
+		MaxTokens:    update.AI.MaxTokens,
+		TriggerScore: update.AI.TriggerScore,
 	}
 	if update.AI.TimeoutSeconds == 0 {
 		desired.AI.Timeout = config.DefaultAITimeout
 	}
 	if update.AI.MaxTokens == 0 {
 		desired.AI.MaxTokens = config.DefaultAIMaxTokens
+	}
+	if update.AI.TriggerScore == 0 {
+		desired.AI.TriggerScore = config.DefaultAITriggerScore
 	}
 	if update.AI.ClearAPIKey {
 		desired.AI.APIKey = ""
@@ -348,6 +355,7 @@ func settingsAuditJSON(configuration config.Config) string {
 			APIKeySet:      configuration.AI.APIKey != "",
 			TimeoutSeconds: int64(configuration.AI.Timeout.Seconds()),
 			MaxTokens:      configuration.AI.MaxTokens,
+			TriggerScore:   configuration.AI.TriggerScore,
 		},
 	}
 	for _, source := range configuration.Sources {

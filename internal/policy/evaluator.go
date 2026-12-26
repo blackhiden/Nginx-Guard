@@ -12,22 +12,25 @@ import (
 
 // Decision contains an explainable observe-only policy outcome.
 type Decision struct {
-	ID            string          `json:"id,omitempty"`
-	Mode          string          `json:"mode,omitempty"`
-	OccurredAt    time.Time       `json:"occurred_at"`
-	PolicyID      string          `json:"policy_id"`
-	PolicyVersion int             `json:"policy_version"`
-	SourceID      string          `json:"source_id"`
-	VHost         string          `json:"vhost,omitempty"`
-	Scope         string          `json:"scope"`
-	ClientIP      string          `json:"client_ip"`
-	PeerIP        string          `json:"peer_ip,omitempty"`
-	Action        string          `json:"action"`
-	Score         int             `json:"score"`
-	ReasonCode    string          `json:"reason_code"`
-	Explanation   string          `json:"explanation"`
-	Signals       []detect.Signal `json:"signals"`
-	ThreatMatches []ThreatMatch   `json:"threat_matches,omitempty"`
+	ID                string          `json:"id,omitempty"`
+	Mode              string          `json:"mode,omitempty"`
+	OccurredAt        time.Time       `json:"occurred_at"`
+	PolicyID          string          `json:"policy_id"`
+	PolicyVersion     int             `json:"policy_version"`
+	SourceID          string          `json:"source_id"`
+	VHost             string          `json:"vhost,omitempty"`
+	Scope             string          `json:"scope"`
+	ClientIP          string          `json:"client_ip"`
+	PeerIP            string          `json:"peer_ip,omitempty"`
+	Action            string          `json:"action"`
+	Score             int             `json:"score"`
+	ReasonCode        string          `json:"reason_code"`
+	Explanation       string          `json:"explanation"`
+	Signals           []detect.Signal `json:"signals"`
+	ThreatMatches     []ThreatMatch   `json:"threat_matches,omitempty"`
+	AIAdviceStatus    string          `json:"ai_advice_status,omitempty"`
+	AIAdvice          string          `json:"ai_advice,omitempty"`
+	AIAdviceErrorCode string          `json:"ai_advice_error_code,omitempty"`
 }
 
 // ThreatMatch is informational enrichment and never changes policy scoring.
@@ -203,6 +206,30 @@ func (buffer *Buffer) Snapshot(filter Filter) []Decision {
 		result = append(result, value)
 	}
 	return result
+}
+
+// UpdateAIAdvice replaces the advisory AI fields for one retained decision.
+// It reports false when the decision has already been evicted.
+func (buffer *Buffer) UpdateAIAdvice(id, status, advice, errorCode string) bool {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	count := buffer.next
+	if buffer.full {
+		count = buffer.capacity
+	}
+	for offset := 0; offset < count; offset++ {
+		index := buffer.next - 1 - offset
+		if index < 0 {
+			index += buffer.capacity
+		}
+		if buffer.values[index].ID == id {
+			buffer.values[index].AIAdviceStatus = status
+			buffer.values[index].AIAdvice = advice
+			buffer.values[index].AIAdviceErrorCode = errorCode
+			return true
+		}
+	}
+	return false
 }
 
 // Filter constrains a bounded recent decision snapshot.

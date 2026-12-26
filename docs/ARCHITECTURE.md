@@ -197,8 +197,8 @@ This is a deployment gate, not a minor implementation detail.
 6. **Detect:** calculate independent signals.
 7. **Evaluate:** apply thresholds, confidence, suppression, and allowlist rules.
 8. **Decide:** observe, allow, or request a temporary block.
-9. **Enrich:** attach bounded, active threat-intelligence matches without changing the decision.
-10. **Persist:** store the decision and audit metadata.
+9. **Enrich:** attach bounded, active threat-intelligence matches without changing the decision. When AI is enabled and a non-allow decision reaches `ai.trigger_score`, a bounded asynchronous worker requests advisory guidance from the configured OpenAI-compatible endpoint and attaches it to the in-memory recent decision; the guidance is informational only, excludes client/peer addresses and raw request data from its prompt, and never changes the decision, policy, mode, authorization, or firewall state.
+10. **Persist:** store the decision and audit metadata. Advisory AI text is held only in the bounded recent-decision ring and is not written to SQLite.
 11. **Enforce:** submit a bounded set update to nftables and record success or failure.
 
 ### Candidate detection signals
@@ -366,7 +366,7 @@ State model:
 - SQLite stores the complete effective configuration (`runtime_configuration`, migration `0008_runtime_configuration`) including sources, topology, policies, protected CIDRs, nftables integration, logging, peer UIDs, and update settings.
 - SQLite also stores policy versions / hashes, the effective operating mode, decisions, active ban records, and audit history.
 - Legacy YAML under `/etc/nginx-guard/` is imported once into `runtime_configuration` on a fresh database, together with any pre-migration `runtime_settings` overrides. After import, SQLite is authoritative; later YAML edits are ignored except the bootstrap database path used to locate the database file in this release. YAML is deprecated for removal in the next release. The running daemon keeps its startup configuration until restarted.
-- The optional OpenAI-compatible AI integration (`ai` section: base URL, model, timeout, token bound, and API key) lives in the same stored configuration. The daemon calls the configured `/chat/completions` endpoint through a bounded standard-library client; the API key is write-only over the control API and WebUI and is never logged, returned, or audited. The AI integration has no policy, mitigation, or firewall authority, and the WebUI process never contacts the AI endpoint itself.
+- The optional OpenAI-compatible AI integration (`ai` section: base URL, model, timeout, token bound, trigger score, and API key) lives in the same stored configuration. The daemon calls the configured `/chat/completions` endpoint through a bounded standard-library client; the API key is write-only over the control API and WebUI and is never logged, returned, or audited. When enabled, a daemon-owned bounded queue and worker request advisory guidance for decisions whose weighted score reaches `ai.trigger_score` (default `70`), rate-limited by the configured `policy.cooldown` per client address; queue-full and cooldown outcomes annotate the decision as failed/skipped without blocking ingestion. The worker prompt contains sanitized decision metadata and signal evidence only — no client or peer address, raw log line, query string, header, cookie, credential, or API key — and the response is bounded display text (at most 600 characters) in the in-memory recent-decision ring. The AI integration has no policy, mitigation, or firewall authority, writes no SQLite state, and the WebUI process never contacts the AI endpoint itself.
 - nftables sets are the live kernel enforcement representation.
 - The daemon reconciler keeps SQLite desired state and nftables state aligned.
 
