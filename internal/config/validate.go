@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
-	"github.com/nginx-guard/nginx-guard/internal/policy"
 )
 
 const (
