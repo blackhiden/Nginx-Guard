@@ -363,6 +363,15 @@ describe("API client", () => {
           recent_events: 25,
         },
         sources: [],
+        ai: {
+          enabled: true,
+          base_url: "https://api.openai.com/v1",
+          model: "gpt-4o-mini",
+          api_key: "",
+          clear_api_key: false,
+          timeout_seconds: 30,
+          max_tokens: 512,
+        },
       }),
     ).resolves.toMatchObject({ settings: { restart_required: true } });
     await expect(api.restartService()).resolves.toEqual({ restarting: true });
@@ -386,6 +395,15 @@ describe("API client", () => {
             recent_events: 25,
           },
           sources: [],
+          ai: {
+            enabled: true,
+            base_url: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            api_key: "",
+            clear_api_key: false,
+            timeout_seconds: 30,
+            max_tokens: 512,
+          },
         }),
       }),
     );
@@ -396,6 +414,31 @@ describe("API client", () => {
         method: "POST",
         body: JSON.stringify({ confirm: true }),
       }),
+    );
+  });
+
+  it("requests the bounded AI connectivity check", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          result: {
+            reachable: true,
+            model: "gpt-4o-mini",
+            latency_ms: 42,
+            reply_preview: "ok",
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.testAI()).resolves.toMatchObject({
+      result: { reachable: true, model: "gpt-4o-mini" },
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/ai/test",
+      expect.objectContaining({ method: "POST" }),
     );
   });
 

@@ -236,12 +236,14 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 ### FR-016: Runtime settings and service restart
 
 - The complete effective configuration is stored in the daemon-owned SQLite row `runtime_configuration` (migration `0008_runtime_configuration`) and is validated with the same rules as `config validate`. On a fresh database the daemon imports the validated legacy YAML configuration plus any pre-migration `runtime_settings` overrides once, stores the complete configuration, and records a `configuration.import` audit entry. After import, SQLite is authoritative and later YAML edits are ignored except the bootstrap database path locator in this release; YAML is deprecated for removal in the next release.
-- `GET /v1/settings` returns the effective stored configuration view and whether a restart is required to apply it; `nftables_source` reports `sqlite`. It is readable by any authenticated role. `POST /v1/settings` edits `nftables.enabled`, the bounded `ingestion` values, and the configured sources within the complete stored configuration, preserving unrelated fields; it requires the `admin` role, CSRF for browser peers, rejects invalid requests without writing, and records a bounded `settings.update` audit entry with the complete configuration stored in one transaction.
+- `GET /v1/settings` returns the effective stored configuration view and whether a restart is required to apply it; `nftables_source` reports `sqlite`. It is readable by any authenticated role. `POST /v1/settings` edits `nftables.enabled`, the bounded `ingestion` values, the configured sources, and the optional `ai` section within the complete stored configuration, preserving unrelated fields; it requires the `admin` role, CSRF for browser peers, rejects invalid requests without writing, and records a bounded `settings.update` audit entry with the complete configuration stored in one transaction.
 - Configuration changes take effect on the next daemon start. The running daemon never mutates its startup configuration, and the settings view reports `restart_required` while the stored configuration differs from the applied one (runtime mode changes continue through the durable `operating_mode`).
 - `POST /v1/system/restart` requires the `admin` role, CSRF for browser peers, and an explicit `confirm: true` body. It records a `system.restart` audit entry and asks the daemon to exit cleanly so the service manager restarts it. The daemon never invokes `systemctl` or a shell, and the WebUI process never gains privilege.
 - Enabling `nftables.enabled` from the WebUI never enables automatic enforcement: the durable operating mode remains authoritative and `enforce` still requires an explicit administrator transition and plan authorization.
 - The WebUI System view shows the typed firewall plan, the preflight state, the plan authorization state, and each conflict, and for administrators a control that creates the owned nftables foundation when the dedicated table is absent and preflight has no error conflicts (`ready` or `review_required`), plus an "Authorize firewall plan" control when the foundation is a verified structural candidate and the current plan is not yet authorized. `POST /v1/firewall/provision` requires the `admin` role, CSRF for browser peers, and the exact current plan fingerprint; the daemon refuses `conflict` and `unavailable` preflights and never modifies existing nftables tables, chains, or rules. `POST /v1/firewall/authorize` requires the `admin` role, CSRF for browser peers, and records a `firewall.authorize` audit entry bound to the exact plan fingerprint. Provisioning failures return stable codes (`firewall_disabled`, `firewall_plan_mismatch`, `firewall_not_provisionable`, `firewall_provision_failed`, `firewall_signature_unconfirmed`) and record the adapter failure detail in the `firewall.provision.failed` audit record.
 - The WebUI System view exposes the settings form and restart control to administrators and a read-only summary to other roles. The server remains authoritative for authorization.
+- The optional `ai` section configures an OpenAI-compatible chat completions endpoint (`base_url`, `api_key`, `model`, `timeout`, `max_tokens`) and is disabled by default. `base_url` is the API root including the version prefix (for example `https://api.openai.com/v1`); the daemon appends `/chat/completions`. It must be HTTPS, or HTTP only when the host is loopback. `timeout` is bounded to `1s..2m` (default `30s`) and `max_tokens` to `1..8192` (default `512`); when enabled, `base_url` and `model` are required. The API key is write-only over the control API and WebUI: `GET /v1/settings` returns only `api_key_set`, an empty `api_key` on update keeps the stored key, and `clear_api_key: true` removes it. The key is never returned to clients, logged, or written to audit records.
+- `POST /v1/ai/test` requires the `admin` role, CSRF for browser peers, and uses the stored AI configuration to send one bounded chat completion request with a fixed prompt. It records an `ai.test` audit entry containing only the outcome, model, and latency, returns a bounded reply preview with latency, and reports stable codes (`ai_disabled`, `ai_request_failed`). It never mutates firewall state, policy, or the stored configuration; the AI integration has no policy, mitigation, or enforcement authority. The WebUI System view lets administrators edit the AI URL, key, model, timeout, and token bound freely and run the saved connection test.
 
 ### M2 policy document
 
@@ -382,6 +384,14 @@ update:
   check_interval: 6h
   public_key: "" # base64 Ed25519 release public key
   allow_prerelease: false
+
+ai:
+  enabled: false
+  base_url: https://api.openai.com/v1
+  api_key: "" # write-only over the control API and WebUI
+  model: gpt-4o-mini
+  timeout: 30s
+  max_tokens: 512
 ```
 
 The example management CIDR is documentation-only and must be replaced. A production config validator should warn if no management network is protected. The selected hook, priority, and topology must be verified against the host's actual firewall before apply.

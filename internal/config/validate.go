@@ -30,6 +30,7 @@ const (
 	maxThreatRecordBytes     = 1 << 20
 	maxUpdateBundleBytes     = 1 << 30
 	maxUpdateManifestBytes   = 16 << 20
+	maxAITokens              = 8192
 )
 
 // Validate checks semantic and safety constraints after YAML decoding.
@@ -54,8 +55,64 @@ func (configuration Config) Validate() error {
 	add(validateMetrics(configuration.Metrics))
 	add(validateThreatIntelligence(configuration.ThreatIntel))
 	add(validateUpdate(configuration.Update))
+	add(validateAI(configuration.AI))
 
 	return errors.Join(validationErrors...)
+}
+
+func validateAI(ai AIConfig) error {
+	var validationErrors []error
+	if ai.Enabled {
+		if ai.BaseURL == "" {
+			validationErrors = append(validationErrors, errors.New("ai.base_url is required when ai.enabled is true"))
+		} else if !validAIBaseURL(ai.BaseURL) {
+			validationErrors = append(validationErrors, errors.New("ai.base_url must be an https URL, or an http URL on a loopback host"))
+		}
+		if strings.TrimSpace(ai.Model) == "" {
+			validationErrors = append(validationErrors, errors.New("ai.model is required when ai.enabled is true"))
+		}
+	} else if ai.BaseURL != "" && !validAIBaseURL(ai.BaseURL) {
+		validationErrors = append(validationErrors, errors.New("ai.base_url must be an https URL, or an http URL on a loopback host"))
+	}
+	if ai.Model != "" && !validAIModel(ai.Model) {
+		validationErrors = append(validationErrors, errors.New("ai.model must be a single-line value of at most 128 characters"))
+	}
+	if len(ai.APIKey) > 4096 || strings.ContainsAny(ai.APIKey, "\r\n") {
+		validationErrors = append(validationErrors, errors.New("ai.api_key must be a single-line value of at most 4096 characters"))
+	}
+	if ai.Timeout < time.Second || ai.Timeout > 2*time.Minute {
+		validationErrors = append(validationErrors, errors.New("ai.timeout must be between 1s and 2m"))
+	}
+	if ai.MaxTokens < 1 || ai.MaxTokens > maxAITokens {
+		validationErrors = append(validationErrors, fmt.Errorf("ai.max_tokens must be between 1 and %d", maxAITokens))
+	}
+	return errors.Join(validationErrors...)
+}
+
+func validAIModel(value string) bool {
+	return len(value) <= 128 && !strings.ContainsAny(value, "\r\n\x00")
+}
+
+// validAIBaseURL accepts an https URL or an http URL on a loopback host so a
+// local OpenAI-compatible runtime can be used without an external TLS terminator.
+func validAIBaseURL(value string) bool {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	switch parsed.Scheme {
+	case "https":
+		return true
+	case "http":
+		host := parsed.Hostname()
+		if strings.EqualFold(host, "localhost") {
+			return true
+		}
+		address, err := netip.ParseAddr(host)
+		return err == nil && address.IsLoopback()
+	default:
+		return false
+	}
 }
 
 func validateIngestion(ingestion IngestionConfig) error {

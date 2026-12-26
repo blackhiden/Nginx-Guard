@@ -12,7 +12,7 @@ import (
 func TestAllowedForwardPathIncludesUpdateRoutes(t *testing.T) {
 	t.Parallel()
 
-	for _, path := range []string{updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback", updatePath + "/auto", updatePath + "/source", settingsPath, systemPath + "/restart", firewallPath + "/provision"} {
+	for _, path := range []string{updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback", updatePath + "/auto", updatePath + "/source", settingsPath, systemPath + "/restart", firewallPath + "/provision", aiPath + "/test"} {
 		if !allowedForwardPath(path) {
 			t.Fatalf("allowedForwardPath(%q) = false, want true", path)
 		}

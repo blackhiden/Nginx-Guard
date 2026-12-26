@@ -1004,6 +1004,7 @@ func (service settingsStubService) RuntimeSettings(context.Context) (app.Runtime
 		NFTablesSource:  "sqlite",
 		Ingestion:       app.IngestionSettingsView{QueueCapacity: 4096, MaxRecordBytes: 65536, PollIntervalMS: 250, RecentEvents: 512},
 		Sources:         []app.SourceSettingsView{{ID: "nginx-main", Path: "/var/log/nginx/nginx-guard.json", Enabled: true, Topology: "direct"}},
+		AI:              app.AISettingsView{Enabled: false, BaseURL: "", Model: "", APIKeySet: false, TimeoutSeconds: 30, MaxTokens: 512},
 	}, nil
 }
 
@@ -1016,9 +1017,24 @@ func (service settingsStubService) UpdateRuntimeSettings(_ context.Context, upda
 		NFTablesSource:  "sqlite",
 		Ingestion:       update.Ingestion,
 		Sources:         update.Sources,
+		AI: app.AISettingsView{
+			Enabled:        update.AI.Enabled,
+			BaseURL:        update.AI.BaseURL,
+			Model:          update.AI.Model,
+			APIKeySet:      update.AI.APIKey != "",
+			TimeoutSeconds: update.AI.TimeoutSeconds,
+			MaxTokens:      update.AI.MaxTokens,
+		},
 		UpdatedBy:       actor.ID,
 		RestartRequired: true,
 	}, nil
+}
+
+func (service settingsStubService) TestAIConnection(_ context.Context, actor mitigation.Actor, _ string) (app.AITestResult, error) {
+	if actor.ID == "" {
+		return app.AITestResult{}, app.ErrAIDisabled
+	}
+	return app.AITestResult{Reachable: true, Model: "gpt-4o-mini", LatencyMS: 7, ReplyPreview: "ok"}, nil
 }
 
 func (service settingsStubService) RequestRestart(_ context.Context, _ mitigation.Actor, _ string, confirm bool) error {
@@ -1155,4 +1171,56 @@ func TestSystemRestartRouteRequiresAdminCSRFAndConfirmation(t *testing.T) {
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+func TestAITestRouteRequiresAdminAndCSRF(t *testing.T) {
+	t.Parallel()
+
+	service := settingsStubService{mutationStubService: &mutationStubService{}}
+	handler := newHandler(service, PeerPolicy{ControlUIDs: []int{1000}, WebUIDs: []int{1001}})
+	browserContext := context.WithValue(context.Background(), peerContextKey{}, peer{UID: 1001, PID: 7})
+
+	request := httptest.NewRequest(http.MethodPost, aiPath+"/test", strings.NewReader(`{}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusUnauthorized, "unauthenticated")
+
+	request = httptest.NewRequest(http.MethodPost, aiPath+"/test", strings.NewReader(`{}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "operator")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "forbidden")
+
+	request = httptest.NewRequest(http.MethodPost, aiPath+"/test", strings.NewReader(`{}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusForbidden, "csrf_invalid")
+
+	request = httptest.NewRequest(http.MethodGet, aiPath+"/test", nil).WithContext(browserContext)
+	request.Header.Set(SessionHeader, "admin")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	assertRecorderErrorCode(t, response, http.StatusMethodNotAllowed, "method_not_allowed")
+
+	request = httptest.NewRequest(http.MethodPost, aiPath+"/test", strings.NewReader(`{}`)).WithContext(browserContext)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(SessionHeader, "admin")
+	request.Header.Set(CSRFHeader, "csrf")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("admin AI test = %d, body=%s", response.Code, response.Body.String())
+	}
+	var payload AITestResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode AI test response: %v", err)
+	}
+	if !payload.Result.Reachable || payload.Result.Model != "gpt-4o-mini" || payload.Result.ReplyPreview != "ok" {
+		t.Fatalf("AI test result = %#v, want bounded reachable result", payload.Result)
+	}
 }

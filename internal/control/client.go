@@ -441,7 +441,7 @@ func allowedForwardPath(path string) bool {
 		firewallPath + "/status", firewallPath + "/plan", firewallPath + "/authorize", firewallPath + "/provision",
 		blocksPath, allowsPath, usersPath, usersPath + "/bootstrap",
 		updatePath, updatePath + "/check", updatePath + "/download", updatePath + "/apply", updatePath + "/rollback", updatePath + "/auto", updatePath + "/source",
-		settingsPath, systemPath + "/restart",
+		settingsPath, systemPath + "/restart", aiPath + "/test",
 		authPath + "/login", authPath + "/session", authPath + "/logout":
 		return true
 	default:

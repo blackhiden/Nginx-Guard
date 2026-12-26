@@ -28,6 +28,7 @@ type Config struct {
 	Metrics     MetricsConfig            `yaml:"metrics" json:"metrics"`
 	ThreatIntel ThreatIntelligenceConfig `yaml:"threat_intelligence" json:"threat_intelligence"`
 	Update      UpdateConfig             `yaml:"update" json:"update"`
+	AI          AIConfig                 `yaml:"ai" json:"ai"`
 }
 
 // RuntimeConfig contains daemon-local paths and safe operating mode.
@@ -129,6 +130,26 @@ type UpdateConfig struct {
 	PublicKey        string            `yaml:"public_key" json:"public_key"`
 	AllowPrerelease  bool              `yaml:"allow_prerelease" json:"allow_prerelease"`
 	SourceBuild      SourceBuildConfig `yaml:"source_build" json:"source_build"`
+}
+
+// DefaultAITimeout bounds one AI chat completion request when ai.timeout is unset.
+const DefaultAITimeout = 30 * time.Second
+
+// DefaultAIMaxTokens bounds one AI completion when ai.max_tokens is unset.
+const DefaultAIMaxTokens = 512
+
+// AIConfig describes the optional OpenAI-compatible AI integration. BaseURL is
+// the API root including the version prefix (for example
+// https://api.openai.com/v1). APIKey is a secret: it is stored durably but is
+// never returned by the control API, logged, or written to audit records. The
+// section is disabled by default and grants no firewall or policy authority.
+type AIConfig struct {
+	Enabled   bool          `yaml:"enabled" json:"enabled"`
+	BaseURL   string        `yaml:"base_url" json:"base_url"`
+	APIKey    string        `yaml:"api_key" json:"api_key"`
+	Model     string        `yaml:"model" json:"model"`
+	Timeout   time.Duration `yaml:"timeout" json:"timeout"`
+	MaxTokens int           `yaml:"max_tokens" json:"max_tokens"`
 }
 
 // SourceBuildConfig describes the optional fetch-and-build update mode.

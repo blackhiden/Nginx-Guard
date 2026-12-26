@@ -205,7 +205,7 @@ func TestAuthenticatedHTTPBridgeForwardsOnlyAfterSessionValidation(t *testing.T)
 func TestWebAPIPathAllowsSettingsAndRestartRoutes(t *testing.T) {
 	t.Parallel()
 
-	for _, path := range []string{"/api/v1/settings", "/api/v1/system/restart", "/api/v1/update/auto", "/api/v1/update/source", "/api/v1/firewall/provision"} {
+	for _, path := range []string{"/api/v1/settings", "/api/v1/system/restart", "/api/v1/update/auto", "/api/v1/update/source", "/api/v1/firewall/provision", "/api/v1/ai/test"} {
 		if _, ok := webAPIPath(path); !ok {
 			t.Fatalf("webAPIPath(%q) = false, want true", path)
 		}

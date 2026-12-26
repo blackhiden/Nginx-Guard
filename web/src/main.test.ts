@@ -187,6 +187,14 @@ const dashboardResponses: Record<string, unknown> = {
           default_vhost: "example.test",
         },
       ],
+      ai: {
+        enabled: false,
+        base_url: "",
+        model: "",
+        api_key_set: false,
+        timeout_seconds: 30,
+        max_tokens: 512,
+      },
       restart_required: false,
     },
   },
@@ -837,6 +845,14 @@ describe("authenticated WebUI", () => {
           default_vhost: "example.test",
         },
       ],
+      ai: {
+        enabled: false,
+        base_url: "",
+        model: "",
+        api_key_set: false,
+        timeout_seconds: 30,
+        max_tokens: 512,
+      },
       restart_required: false,
     };
     const fetchMock = vi.fn((input: string, options?: RequestInit) => {
@@ -856,6 +872,14 @@ describe("authenticated WebUI", () => {
           nftables_enabled: boolean;
           ingestion: typeof savedSettings.ingestion;
           sources: typeof savedSettings.sources;
+          ai: {
+            enabled: boolean;
+            base_url: string;
+            model: string;
+            api_key: string;
+            timeout_seconds: number;
+            max_tokens: number;
+          };
         };
         savedSettings = {
           ...savedSettings,
@@ -863,12 +887,31 @@ describe("authenticated WebUI", () => {
           nftables_source: "sqlite",
           ingestion: body.ingestion,
           sources: body.sources,
+          ai: {
+            enabled: body.ai.enabled,
+            base_url: body.ai.base_url,
+            model: body.ai.model,
+            api_key_set: body.ai.api_key !== "",
+            timeout_seconds: body.ai.timeout_seconds,
+            max_tokens: body.ai.max_tokens,
+          },
           restart_required: true,
         };
         return Promise.resolve(response({ settings: savedSettings }));
       }
       if (input === "/api/v1/settings")
         return Promise.resolve(response({ settings: savedSettings }));
+      if (input === "/api/v1/ai/test")
+        return Promise.resolve(
+          response({
+            result: {
+              reachable: true,
+              model: "gpt-4o-mini",
+              latency_ms: 42,
+              reply_preview: "ok",
+            },
+          }),
+        );
       if (input === "/api/v1/system/restart")
         return Promise.resolve(response({ restarting: true }));
       return Promise.resolve(response(dashboardResponses[input]));
@@ -901,6 +944,24 @@ describe("authenticated WebUI", () => {
     );
     if (!sourcePath) throw new Error("source path input missing");
     sourcePath.value = "/var/log/nginx/fixed.json";
+    const aiEnabled = document.querySelector<HTMLInputElement>(
+      "[name='ai_enabled']",
+    );
+    if (!aiEnabled) throw new Error("AI enable toggle missing");
+    aiEnabled.checked = true;
+    const aiBaseURL = document.querySelector<HTMLInputElement>(
+      "[name='ai_base_url']",
+    );
+    if (!aiBaseURL) throw new Error("AI base URL input missing");
+    aiBaseURL.value = "https://api.openai.com/v1";
+    const aiModel = document.querySelector<HTMLInputElement>("[name='ai_model']");
+    if (!aiModel) throw new Error("AI model input missing");
+    aiModel.value = "gpt-4o-mini";
+    const aiAPIKey = document.querySelector<HTMLInputElement>(
+      "[name='ai_api_key']",
+    );
+    if (!aiAPIKey) throw new Error("AI API key input missing");
+    aiAPIKey.value = "sk-test-key";
 
     const form = document.querySelector<HTMLFormElement>(
       "[data-form='settings']",
@@ -925,7 +986,27 @@ describe("authenticated WebUI", () => {
       nftables_enabled: true,
       ingestion: { queue_capacity: 256 },
       sources: [{ id: "nginx-main", path: "/var/log/nginx/fixed.json" }],
+      ai: {
+        enabled: true,
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        api_key: "sk-test-key",
+      },
     });
+
+    const testAIButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='test-ai']",
+    );
+    if (!testAIButton) throw new Error("AI connectivity test button missing");
+    testAIButton.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/ai/test",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(document.body.textContent).toContain(
+      "Connected to gpt-4o-mini in 42 ms. Reply: ok",
+    );
 
     const restartButton = document.querySelector<HTMLButtonElement>(
       "[data-action='restart-service']",

@@ -130,6 +130,10 @@ type settingsMutationService interface {
 	UpdateRuntimeSettings(context.Context, app.RuntimeSettingsUpdate, mitigation.Actor, string) (app.RuntimeSettingsView, error)
 }
 
+type aiTestService interface {
+	TestAIConnection(context.Context, mitigation.Actor, string) (app.AITestResult, error)
+}
+
 type restartService interface {
 	RequestRestart(context.Context, mitigation.Actor, string, bool) error
 }
@@ -1112,6 +1116,15 @@ func registerSettingsRoutes(mux *http.ServeMux, service ReadService, policy Peer
 					RecentEvents:   body.Ingestion.RecentEvents,
 				},
 				Sources: make([]app.SourceSettingsView, 0, len(body.Sources)),
+				AI: app.AISettingsUpdate{
+					Enabled:        body.AI.Enabled,
+					BaseURL:        body.AI.BaseURL,
+					Model:          body.AI.Model,
+					APIKey:         body.AI.APIKey,
+					ClearAPIKey:    body.AI.ClearAPIKey,
+					TimeoutSeconds: body.AI.TimeoutSeconds,
+					MaxTokens:      body.AI.MaxTokens,
+				},
 			}
 			for _, source := range body.Sources {
 				update.Sources = append(update.Sources, app.SourceSettingsView{
@@ -1131,6 +1144,33 @@ func registerSettingsRoutes(mux *http.ServeMux, service ReadService, policy Peer
 		default:
 			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
 		}
+	})
+	mux.HandleFunc(aiPath+"/test", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writeError(writer, http.StatusMethodNotAllowed, "method_not_allowed", "the request method is not supported")
+			return
+		}
+		tester, ok := service.(aiTestService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		mutation, ok := service.(MutationService)
+		if !ok {
+			writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
+			return
+		}
+		actor, err := authorizeMutation(request, mutation, policy, auth.PermissionManageSettings)
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		result, err := tester.TestAIConnection(request.Context(), actor, requestID(request))
+		if err != nil {
+			writeOperationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, AITestResponse{Result: result})
 	})
 	mux.HandleFunc(systemPath+"/restart", func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodPost {
@@ -1385,6 +1425,10 @@ func writeOperationError(writer http.ResponseWriter, err error) {
 		writeError(writer, http.StatusServiceUnavailable, "firewall_provision_failed", stableMessage("firewall_provision_failed"))
 	case errors.Is(err, app.ErrFirewallSignatureUnconfirmed):
 		writeError(writer, http.StatusConflict, "firewall_signature_unconfirmed", stableMessage("firewall_signature_unconfirmed"))
+	case errors.Is(err, app.ErrAIDisabled):
+		writeError(writer, http.StatusConflict, "ai_disabled", stableMessage("ai_disabled"))
+	case errors.Is(err, app.ErrAIRequestFailed):
+		writeError(writer, http.StatusBadGateway, "ai_request_failed", stableMessage("ai_request_failed"))
 	default:
 		writeError(writer, http.StatusServiceUnavailable, "service_unavailable", stableMessage("service_unavailable"))
 	}
@@ -1422,6 +1466,10 @@ func stableMessage(code string) string {
 		return "no newer release is available"
 	case "restart_unavailable":
 		return "the daemon cannot restart itself in this process"
+	case "ai_disabled":
+		return "the AI integration is not enabled"
+	case "ai_request_failed":
+		return "the configured AI endpoint did not complete the request"
 	case "firewall_disabled":
 		return "nftables mutation is disabled"
 	case "firewall_plan_mismatch":
