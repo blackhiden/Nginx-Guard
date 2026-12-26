@@ -236,12 +236,13 @@ The Unix socket adds `/v1/policy/mode` for server-side mode preview and administ
 ### FR-016: Runtime settings and service restart
 
 - The complete effective configuration is stored in the daemon-owned SQLite row `runtime_configuration` (migration `0008_runtime_configuration`) and is validated with the same rules as `config validate`. On a fresh database the daemon imports the validated legacy YAML configuration plus any pre-migration `runtime_settings` overrides once, stores the complete configuration, and records a `configuration.import` audit entry. After import, SQLite is authoritative and later YAML edits are ignored except the bootstrap database path locator in this release; YAML is deprecated for removal in the next release.
-- `GET /v1/settings` returns the effective stored configuration view and whether a restart is required to apply it; `nftables_source` reports `sqlite`. It is readable by any authenticated role. `POST /v1/settings` edits `nftables.enabled`, the bounded `ingestion` values, the configured sources, and the optional `ai` section within the complete stored configuration, preserving unrelated fields; it requires the `admin` role, CSRF for browser peers, rejects invalid requests without writing, and records a bounded `settings.update` audit entry with the complete configuration stored in one transaction.
+- `GET /v1/settings` returns the effective stored configuration view and whether a restart is required to apply it; `nftables_source` reports `sqlite`. It is readable by any authenticated role. `POST /v1/settings` edits `nftables.enabled`, the bounded `ingestion` values, the configured sources, the optional `ai` section, and the detection policy (`policy`) within the complete stored configuration, preserving unrelated fields; it requires the `admin` role, CSRF for browser peers, rejects invalid requests without writing, and records a bounded `settings.update` audit entry with the complete configuration stored in one transaction.
 - Configuration changes take effect on the next daemon start. The running daemon never mutates its startup configuration, and the settings view reports `restart_required` while the stored configuration differs from the applied one (runtime mode changes continue through the durable `operating_mode`).
+- The `policy` section of `GET /v1/settings` returns the effective detection policy (`id`, `version`, `source` = `sqlite`/`rules_file`/`builtin`, `scope`, `window_seconds`, request-rate/path-diversity/connection-burst thresholds and weights, status ratios, method bursts, `observe_score`, `recommendation_score`, `require_multiple_signals`, `vhost_overrides`) plus mitigation bounds (`minimum_ban_duration_seconds`, `default_ban_duration_seconds`, `maximum_ban_duration_seconds`, `cooldown_seconds`, `maximum_active_bans`). `POST /v1/settings` with a `policy` object replaces the default rules and mitigation bounds, preserves the policy ID, limits, and per-vhost overrides, increments the document `version` only when rules change, stores the document inline as `policy.rules` in `runtime_configuration`, and validates it through the same `policy.Document.Validate()` used for policy files. Omitting `policy` leaves the stored policy unchanged. A count signal with threshold `0` and weight `0` is disabled; status-ratio entries are rejected unless they use 401/403/404/429 with thresholds in `(0,1]`; method bursts require a valid HTTP method. When `policy.rules` is unset the daemon loads `policy.rules_file` or the built-in default as before. Policy changes apply after the next daemon start.
 - `POST /v1/system/restart` requires the `admin` role, CSRF for browser peers, and an explicit `confirm: true` body. It records a `system.restart` audit entry and asks the daemon to exit cleanly so the service manager restarts it. The daemon never invokes `systemctl` or a shell, and the WebUI process never gains privilege.
 - Enabling `nftables.enabled` from the WebUI never enables automatic enforcement: the durable operating mode remains authoritative and `enforce` still requires an explicit administrator transition and plan authorization.
 - The WebUI System view shows the typed firewall plan, the preflight state, the plan authorization state, and each conflict, and for administrators a control that creates the owned nftables foundation when the dedicated table is absent and preflight has no error conflicts (`ready` or `review_required`), plus an "Authorize firewall plan" control when the foundation is a verified structural candidate and the current plan is not yet authorized. `POST /v1/firewall/provision` requires the `admin` role, CSRF for browser peers, and the exact current plan fingerprint; the daemon refuses `conflict` and `unavailable` preflights and never modifies existing nftables tables, chains, or rules. `POST /v1/firewall/authorize` requires the `admin` role, CSRF for browser peers, and records a `firewall.authorize` audit entry bound to the exact plan fingerprint. Provisioning failures return stable codes (`firewall_disabled`, `firewall_plan_mismatch`, `firewall_not_provisionable`, `firewall_provision_failed`, `firewall_signature_unconfirmed`) and record the adapter failure detail in the `firewall.provision.failed` audit record.
-- The WebUI System view exposes the settings form and restart control to administrators and a read-only summary to other roles. The server remains authoritative for authorization.
+- The WebUI System view exposes the settings form and restart control to administrators and a read-only summary to other roles. The administrator form includes a "Detection policy" fieldset for the policy scope, window, count signals, status ratios, method bursts, decision thresholds, and mitigation bounds; the read-only summary reports the effective policy ID/version/source, window, decision scores, ban bounds, cooldown, and maximum active bans. The server remains authoritative for authorization.
 - The optional `ai` section configures an OpenAI-compatible chat completions endpoint (`base_url`, `api_key`, `model`, `timeout`, `max_tokens`, `trigger_score`) and is disabled by default. `base_url` is the API root including the version prefix (for example `https://api.openai.com/v1`) and the daemon appends `/chat/completions`; a URL that already ends in `/chat/completions` is accepted as-is rather than doubled. It must be HTTPS, or HTTP only when the host is loopback. `timeout` is bounded to `1s..2m` (default `30s`), `max_tokens` to `1..8192` (default `512`), and `trigger_score` to `1..1000` (default `70`); when enabled, `base_url` and `model` are required. The API key is write-only over the control API and WebUI: `GET /v1/settings` returns only `api_key_set`, an empty `api_key` on update keeps the stored key, and `clear_api_key: true` removes it. The key is never returned to clients, logged, or written to audit records.
 - `POST /v1/ai/test` requires the `admin` role, CSRF for browser peers, and uses the stored AI configuration to send one bounded chat completion request with a fixed prompt. It records an `ai.test` audit entry containing the outcome, model, and latency — plus `error_code` and a bounded `error_detail` when the attempt fails — returns a bounded reply preview with latency, and reports stable codes. `ai_disabled` (409) means the section is disabled; failure codes are `ai_endpoint_unreachable`, `ai_endpoint_timeout`, `ai_endpoint_unauthorized`, `ai_endpoint_not_found`, `ai_endpoint_rejected`, `ai_endpoint_rate_limited`, `ai_endpoint_error`, `ai_endpoint_invalid_response`, and `ai_invalid_configuration`, returned as `502` with a bounded, key-redacted detail taken from the upstream error message when the endpoint supplied one (`ai_request_failed` remains the fallback). The diagnostic detail never contains the API key, which is replaced with `[redacted]`, and upstream text is capped at 240 characters. The route never mutates firewall state, policy, or the stored configuration; the AI integration has no policy, mitigation, or enforcement authority. The WebUI System view lets administrators edit the AI URL, key, model, timeout, token bound, and trigger score freely and run the saved connection test, showing the failure code and detail when it fails.
 - When the AI integration is enabled, a decision whose weighted `score` is at least `ai.trigger_score` (default `70`, matching the example recommendation score) and whose action is not `allow` receives advisory AI guidance asynchronously. A bounded queue (`64`) and the configured `policy.cooldown` (default `5m`) per client address bound outbound requests; when the queue is full or capacity is reached the decision is annotated as `failed`/`skipped` instead of blocking ingestion. The prompt contains only the policy ID/version, source ID, vhost, scope, action, score, reason code, explanation, and signal evidence — never client or peer addresses, raw log lines, query strings, headers, cookies, credentials, or the API key. Recent decisions expose `ai_advice_status` (`pending`, `ready`, `failed`, `skipped`), a bounded `ai_advice` (at most 600 characters), and `ai_advice_error_code` (`ai_advice_queue_full`, `ai_advice_cooldown`, `ai_advice_capacity`, `ai_invalid_configuration`, or an `ai_endpoint_*`/`ai_endpoint_invalid_response` code). Advice is informational only and is not persisted to SQLite; it never changes the decision action, policy, mode, bans, allowlists, authorization, or firewall state. The decision explorer renders it escaped with an explicit advisory-only note.
@@ -398,46 +399,86 @@ ai:
 
 The example management CIDR is documentation-only and must be replaced. A production config validator should warn if no management network is protected. The selected hook, priority, and topology must be verified against the host's actual firewall before apply.
 
-## 9. Detection policy example
+## 9. Detection policy example and recommended settings
 
-Illustrative policy file:
+The policy document accepted by `policy.LoadFile`, `policy.Document.Validate()`, and the WebUI/API `policy` settings section is:
 
 ```yaml
 id: web-abuse-default
 version: 1
-enabled: true
+
+limits:
+  max_tracked_keys: 100000
+  max_events_per_key: 10000
+  max_paths: 256
+
+rules:
+  scope: host
+  window: 60s
+  signals:
+    request_rate:
+      threshold: 180
+      weight: 30
+    status_ratios:
+      - status: 401
+        threshold: 0.50
+        weight: 25
+      - status: 403
+        threshold: 0.50
+        weight: 25
+      - status: 404
+        threshold: 0.50
+        weight: 25
+      - status: 429
+        threshold: 0.25
+        weight: 10
+    path_diversity:
+      threshold: 25
+      weight: 25
+  decision:
+    observe_score: 25
+    recommendation_score: 70
+    require_multiple_signals: true
+```
+
+Optional per-vhost overrides use an independent vhost aggregation key under `vhosts`. The same document can be edited from the WebUI System view ("Detection policy" fieldset) or `POST /v1/settings`; the daemon stores it inline as `policy.rules` in `runtime_configuration` and applies it after a restart.
+
+### Recommended starting profiles
+
+These values are starting points only. Calibrate them against observe-mode traffic (`nginx-guard policy calibrate`) before enabling automatic enforcement. With `require_multiple_signals: true` and `recommendation_score: 70`, a single signal remains `observe`; a `recommend_block` requires at least two contributing signals whose weights sum to 70 or more.
+
+#### Bot / crawler mitigation (recommended)
+
+Goal: catch aggressive crawlers and scanners that request many distinct paths and produce 404/401/403 noise, without blocking a polite crawler that reads a few pages.
+
+```yaml
 scope: host
-
+window: 60s
 signals:
-  request_rate:
-    window: 60s
-    threshold: 180
-    weight: 30
-  auth_failures:
-    window: 5m
-    statuses: [401, 403]
-    threshold: 30
-    weight: 25
-  path_scan:
-    window: 2m
-    status: 404
-    unique_path_threshold: 25
-    weight: 25
-  rate_limit_hits:
-    window: 2m
-    status: 429
-    threshold: 20
-    weight: 10
-
+  request_rate: {threshold: 120, weight: 35}
+  path_diversity: {threshold: 30, weight: 25}
+  status_ratios:
+    - {status: 404, threshold: 0.40, weight: 25}
+    - {status: 401, threshold: 0.35, weight: 25}
+    - {status: 403, threshold: 0.35, weight: 25}
+    - {status: 429, threshold: 0.20, weight: 10}
 decision:
   observe_score: 25
-  ban_score: 70
-  action: temporary_block
-  duration: 10m
-  maximum_duration: 2h
+  recommendation_score: 70
   require_multiple_signals: true
-  cooldown: 5m
 ```
+
+`policy` configuration mitigation bounds: `minimum_ban_duration: 1m`, `default_ban_duration: 10m`, `maximum_ban_duration: 1h`, `cooldown: 5m`, `maximum_active_bans: 50000` (the WebUI exposes these as seconds).
+
+Why: request rate + path diversity = 60 (observe only); request rate + 404 ratio = 60; path diversity + 404 ratio = 50; all three = 85 (`recommend_block`). A crawler that hits the rate threshold and sprays unique 404 paths is recommended for a 10-minute block, while a polite crawler that stays under 120 requests/min or reads a small path set stays in observe. To act earlier on known-bad crawlers, raise `request_rate.weight` to 45 (rate + path diversity = 70) or lower the thresholds after reviewing observe-mode data.
+
+#### Credential stuffing / auth abuse
+
+Use `request_rate` threshold `90` weight `25`, `path_diversity` threshold `20` weight `15`, `status_ratios` 401/403 threshold `0.30` weight `35`, and `method_bursts` `POST` threshold `40` weight `25`; keep `recommendation_score: 70` and `require_multiple_signals: true`. Auth ratio + POST burst = 60; adding request rate = 85 (`recommend_block`).
+
+#### High-rate flood
+
+Use `request_rate` threshold `60` weight `45`, `connection_burst` threshold `100` weight `25`, and `path_diversity` threshold `20` weight `15`; keep `recommendation_score: 70` and `require_multiple_signals: true`. Rate + connection burst = 70 (`recommend_block`); rate alone = 45 (`observe`).
 
 These thresholds are examples only. They must be calibrated using observe-mode data from the target environment. Policy validation must reject unknown fields, invalid durations, negative thresholds, and rules that could ban protected addresses.
 

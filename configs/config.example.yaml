@@ -52,6 +52,9 @@ policy:
   automatic_queue_capacity: 256
   automatic_batch_size: 32
   # Missing policy files use the built-in observe-only M2 policy.
+  # The WebUI System view can store an inline policy document under `rules:`;
+  # when present it takes precedence over rules_file. See docs/SPECIFICATION.md §9
+  # for the policy schema and recommended starting profiles.
   rules_file: /etc/nginx-guard/policies.d/web-abuse-default.yaml
   recent_decisions: 512
 

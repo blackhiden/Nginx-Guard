@@ -405,7 +405,7 @@ CREATE TABLE runtime_configuration (
 );
 ```
 
-`config_json` stores the complete validated effective configuration (runtime, sources, ingestion, network, aggregation, policy, nftables, metrics, threat intelligence, and update settings) as one bounded JSON document. On a fresh database the daemon validates the legacy YAML bootstrap configuration, applies any legacy `runtime_settings` overrides, validates the result again, stores the complete row, and records a `configuration.import` audit entry. `imported_from_yaml` records that the row originated from the one-time YAML import. After that row exists, all effective configuration comes from SQLite; later YAML edits are ignored except the bootstrap `runtime.database` locator used to open the database file. Operator updates replace the complete validated document in one transaction with a bounded `settings.update` audit entry; `GET /v1/settings` reports `restart_required` while the stored document differs from the running daemon's applied configuration (mode differences are handled by `operating_mode`). The row never stores credentials, session tokens, or raw log lines.
+`config_json` stores the complete validated effective configuration (runtime, sources, ingestion, network, aggregation, policy, nftables, metrics, threat intelligence, and update settings) as one bounded JSON document. On a fresh database the daemon validates the legacy YAML bootstrap configuration, applies any legacy `runtime_settings` overrides, validates the result again, stores the complete row, and records a `configuration.import` audit entry. `imported_from_yaml` records that the row originated from the one-time YAML import. After that row exists, all effective configuration comes from SQLite; later YAML edits are ignored except the bootstrap `runtime.database` locator used to open the database file. Operator updates replace the complete validated document in one transaction with a bounded `settings.update` audit entry; `GET /v1/settings` reports `restart_required` while the stored document differs from the running daemon's applied configuration (mode differences are handled by `operating_mode`). The `policy.rules` field optionally stores the complete detection policy document inline (id, version, limits, default rules, and per-vhost overrides) so the WebUI/API can edit detection thresholds without writing YAML; when present it takes precedence over `policy.rules_file`. The row never stores credentials, session tokens, or raw log lines.
 
 ### Source build migration additions
 
@@ -449,7 +449,7 @@ SQLite `runtime_configuration.config_json` is the operator-facing configuration 
 | `ingestion` | object | No | Bounded tailer, queue, record, and recent-event settings |
 | `network` | object | Yes | Protected networks and proxy trust |
 | `aggregation` | object | Yes | Window and memory bounds |
-| `policy` | object | Yes | Rule directories and ban limits |
+| `policy` | object | Yes | Rule file, optional inline detection policy document, and ban limits |
 | `nftables` | object | Yes | Owned resources and integration mode |
 | `metrics` | object | No | Metrics endpoint and enablement |
 | `update` | object | No | Self-update settings |
@@ -524,7 +524,7 @@ policy:
   recent_decisions: 512
 ```
 
-`recent_decisions` defaults to `512` and is limited to `1..5000`. It sizes an in-memory ring buffer only; no M2 decision is stored in SQLite. The policy file is one strict YAML document with a policy ID, version, aggregation limits, default `host` or `vhost` rules, signal thresholds and weights, decision thresholds, and optional lower-case `vhosts` overrides. A missing configured path uses the conservative built-in observe-only policy for M1 configuration compatibility; a present policy file must parse and validate before daemon startup.
+`recent_decisions` defaults to `512` and is limited to `1..5000`. It sizes an in-memory ring buffer only; no M2 decision is stored in SQLite. The policy file is one strict YAML document with a policy ID, version, aggregation limits, default `host` or `vhost` rules, signal thresholds and weights, decision thresholds, and optional lower-case `vhosts` overrides. A missing configured path uses the conservative built-in observe-only policy for M1 configuration compatibility; a present policy file must parse and validate before daemon startup. The same document can be stored inline under `policy.rules` in `runtime_configuration.config_json` and edited through `POST /v1/settings` or the WebUI System view; inline rules take precedence over `policy.rules_file`, preserve the policy ID, limits, and per-vhost overrides, and increment the document `version` only when the default rules change. The inline document is validated with the same `policy.Document.Validate()` rules as a policy file.
 
 ### M3 nftables foundation record
 

@@ -20,62 +20,62 @@ const (
 
 // Document is one operator-managed policy document.
 type Document struct {
-	ID      string           `yaml:"id"`
-	Version int              `yaml:"version"`
-	Limits  Limits           `yaml:"limits"`
-	Rules   Rules            `yaml:"rules"`
-	VHosts  map[string]Rules `yaml:"vhosts"`
+	ID      string           `yaml:"id" json:"id"`
+	Version int              `yaml:"version" json:"version"`
+	Limits  Limits           `yaml:"limits" json:"limits"`
+	Rules   Rules            `yaml:"rules" json:"rules"`
+	VHosts  map[string]Rules `yaml:"vhosts" json:"vhosts,omitempty"`
 }
 
 // Limits bounds per-policy in-memory aggregation.
 type Limits struct {
-	MaxTrackedKeys  int `yaml:"max_tracked_keys"`
-	MaxEventsPerKey int `yaml:"max_events_per_key"`
-	MaxPaths        int `yaml:"max_paths"`
+	MaxTrackedKeys  int `yaml:"max_tracked_keys" json:"max_tracked_keys"`
+	MaxEventsPerKey int `yaml:"max_events_per_key" json:"max_events_per_key"`
+	MaxPaths        int `yaml:"max_paths" json:"max_paths"`
 }
 
 // Rules configures signals and thresholds for one host or vhost scope.
 type Rules struct {
-	Scope    string        `yaml:"scope"`
-	Window   time.Duration `yaml:"window"`
-	Signals  Signals       `yaml:"signals"`
-	Decision Thresholds    `yaml:"decision"`
+	Scope    string        `yaml:"scope" json:"scope"`
+	Window   time.Duration `yaml:"window" json:"window"`
+	Signals  Signals       `yaml:"signals" json:"signals"`
+	Decision Thresholds    `yaml:"decision" json:"decision"`
 }
 
 // Signals configures the supported M2 detector inputs.
 type Signals struct {
-	RequestRate     *CountSignal   `yaml:"request_rate"`
-	StatusRatios    []StatusSignal `yaml:"status_ratios"`
-	PathDiversity   *CountSignal   `yaml:"path_diversity"`
-	MethodBursts    []MethodSignal `yaml:"method_bursts"`
-	ConnectionBurst *CountSignal   `yaml:"connection_burst"`
+	RequestRate     *CountSignal   `yaml:"request_rate" json:"request_rate,omitempty"`
+	StatusRatios    []StatusSignal `yaml:"status_ratios" json:"status_ratios,omitempty"`
+	PathDiversity   *CountSignal   `yaml:"path_diversity" json:"path_diversity,omitempty"`
+	MethodBursts    []MethodSignal `yaml:"method_bursts" json:"method_bursts,omitempty"`
+	ConnectionBurst *CountSignal   `yaml:"connection_burst" json:"connection_burst,omitempty"`
 }
 
 // CountSignal defines an integer threshold and its weighted contribution.
 type CountSignal struct {
-	Threshold int `yaml:"threshold"`
-	Weight    int `yaml:"weight"`
+	Threshold int `yaml:"threshold" json:"threshold"`
+	Weight    int `yaml:"weight" json:"weight"`
 }
 
 // StatusSignal defines one selected status-code ratio threshold.
 type StatusSignal struct {
-	Status    int     `yaml:"status"`
-	Threshold float64 `yaml:"threshold"`
-	Weight    int     `yaml:"weight"`
+	Status    int     `yaml:"status" json:"status"`
+	Threshold float64 `yaml:"threshold" json:"threshold"`
+	Weight    int     `yaml:"weight" json:"weight"`
 }
 
 // MethodSignal defines a method-specific request-count threshold.
 type MethodSignal struct {
-	Method    string `yaml:"method"`
-	Threshold int    `yaml:"threshold"`
-	Weight    int    `yaml:"weight"`
+	Method    string `yaml:"method" json:"method"`
+	Threshold int    `yaml:"threshold" json:"threshold"`
+	Weight    int    `yaml:"weight" json:"weight"`
 }
 
 // Thresholds converts weighted signals into observe-only actions.
 type Thresholds struct {
-	ObserveScore           int  `yaml:"observe_score"`
-	RecommendationScore    int  `yaml:"recommendation_score"`
-	RequireMultipleSignals bool `yaml:"require_multiple_signals"`
+	ObserveScore           int  `yaml:"observe_score" json:"observe_score"`
+	RecommendationScore    int  `yaml:"recommendation_score" json:"recommendation_score"`
+	RequireMultipleSignals bool `yaml:"require_multiple_signals" json:"require_multiple_signals"`
 }
 
 // DefaultDocument provides conservative M2 observe/recommendation behavior.

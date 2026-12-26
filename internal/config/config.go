@@ -1,7 +1,11 @@
 // Package config loads and validates nginx-guard YAML configuration.
 package config
 
-import "time"
+import (
+	"time"
+
+	"github.com/nginx-guard/nginx-guard/internal/policy"
+)
 
 const (
 	// CurrentVersion is the supported configuration schema version.
@@ -86,7 +90,10 @@ type PolicyConfig struct {
 	AutomaticQueueCapacity int           `yaml:"automatic_queue_capacity" json:"automatic_queue_capacity"`
 	AutomaticBatchSize     int           `yaml:"automatic_batch_size" json:"automatic_batch_size"`
 	RulesFile              string        `yaml:"rules_file" json:"rules_file"`
-	RecentDecisions        int           `yaml:"recent_decisions" json:"recent_decisions"`
+	// Rules optionally stores the detection policy document durably in the
+	// authoritative configuration. When set it takes precedence over RulesFile.
+	Rules           *policy.Document `yaml:"rules,omitempty" json:"rules,omitempty"`
+	RecentDecisions int              `yaml:"recent_decisions" json:"recent_decisions"`
 }
 
 // NFTablesConfig describes owned resources for a future adapter.

@@ -67,6 +67,7 @@ type RuntimeSettingsView struct {
 	Ingestion       IngestionSettingsView `json:"ingestion"`
 	Sources         []SourceSettingsView  `json:"sources"`
 	AI              AISettingsView        `json:"ai"`
+	Policy          PolicySettingsView    `json:"policy"`
 	UpdatedAt       *time.Time            `json:"updated_at,omitempty"`
 	UpdatedBy       string                `json:"updated_by,omitempty"`
 	RestartRequired bool                  `json:"restart_required"`
@@ -91,6 +92,9 @@ type RuntimeSettingsUpdate struct {
 	Ingestion       IngestionSettingsView
 	Sources         []SourceSettingsView
 	AI              AISettingsUpdate
+	// Policy replaces the detection policy and mitigation bounds when non-nil.
+	// A nil value preserves the stored policy for backward-compatible clients.
+	Policy *PolicySettingsUpdate
 }
 
 // RuntimeSettings returns the authoritative SQLite configuration and whether a
@@ -100,6 +104,7 @@ func (daemon *Daemon) RuntimeSettings(ctx context.Context) (RuntimeSettingsView,
 	if err != nil {
 		return RuntimeSettingsView{}, err
 	}
+	policyDocument, policySource := daemon.policyDocumentForSettings(desired)
 	view := RuntimeSettingsView{
 		NFTablesEnabled: desired.NFTables.Enabled,
 		NFTablesSource:  "sqlite",
@@ -119,6 +124,7 @@ func (daemon *Daemon) RuntimeSettings(ctx context.Context) (RuntimeSettingsView,
 			MaxTokens:      desired.AI.MaxTokens,
 			TriggerScore:   desired.AI.TriggerScore,
 		},
+		Policy:          policySettingsView(policyDocument, desired.Policy, policySource),
 		RestartRequired: !configurationEquivalentForApply(desired, daemon.appliedConfiguration),
 	}
 	if !record.UpdatedAt.IsZero() {
@@ -193,6 +199,10 @@ func (daemon *Daemon) UpdateRuntimeSettings(ctx context.Context, update RuntimeS
 	} else if key := strings.TrimSpace(update.AI.APIKey); key != "" {
 		desired.AI.APIKey = key
 	}
+	if update.Policy != nil {
+		policyDocument, _ := daemon.policyDocumentForSettings(previousConfiguration)
+		applyPolicySettingsUpdate(&desired, policyDocument, *update.Policy)
+	}
 	if err := desired.Validate(); err != nil {
 		return RuntimeSettingsView{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
 	}
@@ -220,8 +230,8 @@ func (daemon *Daemon) UpdateRuntimeSettings(ctx context.Context, update RuntimeS
 		TargetType:  "runtime_configuration",
 		TargetID:    "effective",
 		Reason:      "operator updated stored configuration",
-		BeforeJSON:  settingsAuditJSON(previousConfiguration),
-		AfterJSON:   settingsAuditJSON(desired),
+		BeforeJSON:  daemon.settingsAuditJSON(previousConfiguration),
+		AfterJSON:   daemon.settingsAuditJSON(desired),
 		RequestID:   requestID,
 	}
 	if err := daemon.repositories.Configuration.Set(ctx, record, audit); err != nil {
@@ -333,12 +343,14 @@ func overridesFromSettings(settings store.RuntimeSettings) config.Overrides {
 	return overrides
 }
 
-func settingsAuditJSON(configuration config.Config) string {
+func (daemon *Daemon) settingsAuditJSON(configuration config.Config) string {
+	policyDocument, policySource := daemon.policyDocumentForSettings(configuration)
 	payload := struct {
 		NFTablesEnabled bool                  `json:"nftables_enabled"`
 		Ingestion       IngestionSettingsView `json:"ingestion"`
 		Sources         []SourceSettingsView  `json:"sources"`
 		AI              AISettingsView        `json:"ai"`
+		Policy          PolicySettingsView    `json:"policy"`
 	}{
 		NFTablesEnabled: configuration.NFTables.Enabled,
 		Ingestion: IngestionSettingsView{
@@ -357,6 +369,7 @@ func settingsAuditJSON(configuration config.Config) string {
 			MaxTokens:      configuration.AI.MaxTokens,
 			TriggerScore:   configuration.AI.TriggerScore,
 		},
+		Policy: policySettingsView(policyDocument, configuration.Policy, policySource),
 	}
 	for _, source := range configuration.Sources {
 		payload.Sources = append(payload.Sources, SourceSettingsView{

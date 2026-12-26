@@ -315,12 +315,53 @@ type AISettingsRequest struct {
 	TriggerScore   int    `json:"trigger_score"`
 }
 
+// PolicySignalRequest carries one bounded count threshold and weight.
+type PolicySignalRequest struct {
+	Threshold int `json:"threshold"`
+	Weight    int `json:"weight"`
+}
+
+// PolicyStatusRatioRequest carries one status-code ratio threshold and weight.
+type PolicyStatusRatioRequest struct {
+	Status    int     `json:"status"`
+	Threshold float64 `json:"threshold"`
+	Weight    int     `json:"weight"`
+}
+
+// PolicyMethodBurstRequest carries one HTTP method burst threshold and weight.
+type PolicyMethodBurstRequest struct {
+	Method    string `json:"method"`
+	Threshold int    `json:"threshold"`
+	Weight    int    `json:"weight"`
+}
+
+// PolicySettingsRequest replaces the operator-managed detection policy and
+// mitigation bounds. A nil count signal disables that signal.
+type PolicySettingsRequest struct {
+	Scope                     string                      `json:"scope"`
+	WindowSeconds             int64                       `json:"window_seconds"`
+	RequestRate               *PolicySignalRequest        `json:"request_rate,omitempty"`
+	PathDiversity             *PolicySignalRequest        `json:"path_diversity,omitempty"`
+	ConnectionBurst           *PolicySignalRequest        `json:"connection_burst,omitempty"`
+	StatusRatios              []PolicyStatusRatioRequest  `json:"status_ratios"`
+	MethodBursts              []PolicyMethodBurstRequest  `json:"method_bursts"`
+	ObserveScore              int                         `json:"observe_score"`
+	RecommendationScore       int                         `json:"recommendation_score"`
+	RequireMultipleSignals    bool                        `json:"require_multiple_signals"`
+	MinimumBanDurationSeconds int64                       `json:"minimum_ban_duration_seconds"`
+	DefaultBanDurationSeconds int64                       `json:"default_ban_duration_seconds"`
+	MaximumBanDurationSeconds int64                       `json:"maximum_ban_duration_seconds"`
+	CooldownSeconds           int64                       `json:"cooldown_seconds"`
+	MaximumActiveBans         int                         `json:"maximum_active_bans"`
+}
+
 // RuntimeSettingsUpdateRequest replaces the operator-managed runtime settings.
 type RuntimeSettingsUpdateRequest struct {
 	NFTablesEnabled bool                     `json:"nftables_enabled"`
 	Ingestion       IngestionSettingsRequest `json:"ingestion"`
 	Sources         []SourceSettingsRequest  `json:"sources"`
 	AI              AISettingsRequest        `json:"ai"`
+	Policy          *PolicySettingsRequest   `json:"policy,omitempty"`
 }
 
 // AITestResponse returns the bounded result of an operator-requested AI connectivity check.

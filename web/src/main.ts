@@ -8,7 +8,11 @@ import type {
   DiagnosticCheck,
   AuditRecord,
   AutomaticPlan,
+  PolicySettings,
+  PolicySignalSettings,
   PolicyStatus,
+  PolicyStatusRatioSettings,
+  PolicyMethodBurstSettings,
   Principal,
   ReconciliationStatus,
   RuntimeSettings,
@@ -1193,9 +1197,41 @@ function aiSettings(settings: RuntimeSettings): AISettings {
   );
 }
 
+function policySettings(settings: RuntimeSettings): PolicySettings {
+  const policy: PolicySettings | undefined = settings.policy;
+  return (
+    policy ?? {
+      id: "m2-observe-default",
+      version: 1,
+      source: "builtin",
+      scope: "host",
+      window_seconds: 60,
+      request_rate: { threshold: 180, weight: 30 },
+      path_diversity: { threshold: 25, weight: 25 },
+      status_ratios: [
+        { status: 401, threshold: 0.5, weight: 25 },
+        { status: 403, threshold: 0.5, weight: 25 },
+        { status: 404, threshold: 0.5, weight: 25 },
+        { status: 429, threshold: 0.25, weight: 10 },
+      ],
+      method_bursts: [],
+      observe_score: 25,
+      recommendation_score: 70,
+      require_multiple_signals: true,
+      vhost_overrides: 0,
+      minimum_ban_duration_seconds: 60,
+      default_ban_duration_seconds: 600,
+      maximum_ban_duration_seconds: 86400,
+      cooldown_seconds: 300,
+      maximum_active_bans: 50000,
+    }
+  );
+}
+
 function settingsSummary(settings: RuntimeSettings): string {
   const ai = aiSettings(settings);
-  return `<dl class="service-facts"><div><dt>nftables.enabled</dt><dd>${settings.nftables_enabled ? "true" : "false"} (${escapeHTML(settings.nftables_source)})</dd></div><div><dt>Queue capacity</dt><dd>${settings.ingestion.queue_capacity}</dd></div><div><dt>Max record bytes</dt><dd>${settings.ingestion.max_record_bytes}</dd></div><div><dt>Poll interval</dt><dd>${settings.ingestion.poll_interval_ms} ms</dd></div><div><dt>Recent events</dt><dd>${settings.ingestion.recent_events}</dd></div><div><dt>Sources</dt><dd>${settings.sources.length}</dd></div><div><dt>AI integration</dt><dd>${ai.enabled ? "enabled" : "disabled"}</dd></div><div><dt>AI endpoint</dt><dd>${escapeHTML(ai.base_url || "Not configured")}</dd></div><div><dt>AI model</dt><dd>${escapeHTML(ai.model || "Not configured")}</dd></div><div><dt>AI API key</dt><dd>${ai.api_key_set ? "stored" : "not set"}</dd></div><div><dt>AI trigger score</dt><dd>${ai.trigger_score}</dd></div></dl>`;
+  const policy = policySettings(settings);
+  return `<dl class="service-facts"><div><dt>nftables.enabled</dt><dd>${settings.nftables_enabled ? "true" : "false"} (${escapeHTML(settings.nftables_source)})</dd></div><div><dt>Queue capacity</dt><dd>${settings.ingestion.queue_capacity}</dd></div><div><dt>Max record bytes</dt><dd>${settings.ingestion.max_record_bytes}</dd></div><div><dt>Poll interval</dt><dd>${settings.ingestion.poll_interval_ms} ms</dd></div><div><dt>Recent events</dt><dd>${settings.ingestion.recent_events}</dd></div><div><dt>Sources</dt><dd>${settings.sources.length}</dd></div><div><dt>AI integration</dt><dd>${ai.enabled ? "enabled" : "disabled"}</dd></div><div><dt>AI endpoint</dt><dd>${escapeHTML(ai.base_url || "Not configured")}</dd></div><div><dt>AI model</dt><dd>${escapeHTML(ai.model || "Not configured")}</dd></div><div><dt>AI API key</dt><dd>${ai.api_key_set ? "stored" : "not set"}</dd></div><div><dt>AI trigger score</dt><dd>${ai.trigger_score}</dd></div><div><dt>Detection policy</dt><dd>${escapeHTML(policy.id)} v${policy.version} (${escapeHTML(policy.source)})</dd></div><div><dt>Policy window</dt><dd>${policy.window_seconds} s (${escapeHTML(policy.scope)})</dd></div><div><dt>Decision scores</dt><dd>observe ${policy.observe_score} / recommend ${policy.recommendation_score}</dd></div><div><dt>Ban bounds</dt><dd>${policy.minimum_ban_duration_seconds}s / ${policy.default_ban_duration_seconds}s / ${policy.maximum_ban_duration_seconds}s</dd></div><div><dt>Cooldown</dt><dd>${policy.cooldown_seconds} s</dd></div><div><dt>Maximum active bans</dt><dd>${policy.maximum_active_bans}</dd></div></dl>`;
 }
 
 function aiSettingsFieldset(settings: RuntimeSettings): string {
@@ -1206,9 +1242,35 @@ function aiSettingsFieldset(settings: RuntimeSettings): string {
   return `<fieldset class="settings-group"><legend>AI (OpenAI-compatible)</legend><p class="settings-hint">Point the daemon at any OpenAI-compatible chat completions endpoint. Enter the API root including the version prefix, for example <code>https://api.openai.com/v1</code>; the daemon calls <code>/chat/completions</code> on it. A full <code>/chat/completions</code> URL is also accepted. HTTP is accepted only for a loopback host. The API key is stored write-only and is never returned to the browser.</p><label class="checkbox-label"><input type="checkbox" name="ai_enabled"${ai.enabled ? " checked" : ""}> Enable the AI integration</label><div class="settings-grid"><label>Base URL<input name="ai_base_url" type="url" maxlength="512" value="${escapeAttribute(ai.base_url)}" placeholder="https://api.openai.com/v1"></label><label>Model<input name="ai_model" maxlength="128" value="${escapeAttribute(ai.model)}" placeholder="gpt-4o-mini"></label><label>API key<input name="ai_api_key" type="password" maxlength="4096" autocomplete="new-password" placeholder="${escapeAttribute(keyPlaceholder)}"></label><label>Timeout (s)<input name="ai_timeout_seconds" type="number" min="1" max="120" value="${ai.timeout_seconds}" required></label><label>Max tokens<input name="ai_max_tokens" type="number" min="1" max="8192" value="${ai.max_tokens}" required></label><label>AI trigger score<input name="ai_trigger_score" type="number" min="1" max="1000" value="${ai.trigger_score}" required></label></div><p class="settings-hint">AI advisory guidance is requested for decisions whose weighted score reaches the AI trigger score (default 70). Advice is informational only and never changes policy, mode, bans, or firewall state.</p><label class="checkbox-label"><input type="checkbox" name="ai_clear_api_key"> Clear the stored API key</label><div class="update-action-row"><button class="secondary-button" type="button" data-action="test-ai">Test saved AI connection</button></div><p class="settings-hint" data-ai-test-result aria-live="polite"></p></fieldset>`;
 }
 
+function policyMethodRow(burst: PolicyMethodBurstSettings): string {
+  return `<div class="source-edit-row" data-policy-method-row><label>HTTP method<input name="policy_method_name" value="${escapeAttribute(burst.method)}" maxlength="16" placeholder="POST"></label><label>Threshold<input name="policy_method_threshold" type="number" min="0" max="1000000" value="${burst.threshold}"></label><label>Weight<input name="policy_method_weight" type="number" min="0" max="100" value="${burst.weight}"></label><button class="secondary-button" type="button" data-action="remove-policy-method">Remove</button></div>`;
+}
+
+function policySettingsFieldset(settings: RuntimeSettings): string {
+  const policy = policySettings(settings);
+  const requestRate = policy.request_rate ?? { threshold: 0, weight: 0 };
+  const pathDiversity = policy.path_diversity ?? { threshold: 0, weight: 0 };
+  const connectionBurst = policy.connection_burst ?? { threshold: 0, weight: 0 };
+  const ratioFor = (status: number): PolicyStatusRatioSettings =>
+    policy.status_ratios.find((ratio) => ratio.status === status) ?? {
+      status,
+      threshold: 0,
+      weight: 0,
+    };
+  const ratioRows = [401, 403, 404, 429]
+    .map((status) => {
+      const ratio = ratioFor(status);
+      return `<label>${status} threshold<input name="policy_status_${status}_threshold" type="number" min="0" max="1" step="0.05" value="${ratio.threshold}"></label><label>${status} weight<input name="policy_status_${status}_weight" type="number" min="0" max="100" value="${ratio.weight}"></label>`;
+    })
+    .join("");
+  const methodRows = policy.method_bursts.map(policyMethodRow).join("");
+  return `<fieldset class="settings-group"><legend>Detection policy</legend><p class="settings-hint">The daemon validates these values against the policy schema, stores the document in SQLite, and increments the policy version when rules change. A count signal with threshold 0 and weight 0 is disabled. Changes apply after the daemon restarts.</p><div class="settings-grid"><label>Policy ID<input value="${escapeAttribute(policy.id)}" disabled></label><label>Version<input value="${policy.version}" disabled></label><label>Source<input value="${escapeAttribute(policy.source)}" disabled></label><label>Scope<select name="policy_scope"><option value="host"${policy.scope === "host" ? " selected" : ""}>host</option><option value="vhost"${policy.scope === "vhost" ? " selected" : ""}>vhost</option></select></label><label>Window (s)<input name="policy_window_seconds" type="number" min="1" max="3600" value="${policy.window_seconds}" required></label><label>Request rate threshold<input name="policy_request_rate_threshold" type="number" min="0" max="1000000" value="${requestRate.threshold}"></label><label>Request rate weight<input name="policy_request_rate_weight" type="number" min="0" max="100" value="${requestRate.weight}"></label><label>Path diversity threshold<input name="policy_path_diversity_threshold" type="number" min="0" max="1000000" value="${pathDiversity.threshold}"></label><label>Path diversity weight<input name="policy_path_diversity_weight" type="number" min="0" max="100" value="${pathDiversity.weight}"></label><label>Connection burst threshold<input name="policy_connection_burst_threshold" type="number" min="0" max="1000000" value="${connectionBurst.threshold}"></label><label>Connection burst weight<input name="policy_connection_burst_weight" type="number" min="0" max="100" value="${connectionBurst.weight}"></label></div><h3>Status ratios</h3><div class="settings-grid">${ratioRows}</div><h3>Method bursts</h3><div class="source-edit-list" data-policy-method-list>${methodRows}</div><button class="secondary-button" type="button" data-action="add-policy-method">Add method burst</button>
+<template data-policy-method-template>${policyMethodRow({ method: "", threshold: 0, weight: 0 })}</template><h3>Decision thresholds</h3><div class="settings-grid"><label>Observe score<input name="policy_observe_score" type="number" min="1" max="1000" value="${policy.observe_score}" required></label><label>Recommendation score<input name="policy_recommendation_score" type="number" min="1" max="1000" value="${policy.recommendation_score}" required></label><label class="checkbox-label"><input type="checkbox" name="policy_require_multiple_signals"${policy.require_multiple_signals ? " checked" : ""}> Require multiple signals</label></div><h3>Mitigation bounds</h3><div class="settings-grid"><label>Minimum ban (s)<input name="policy_minimum_ban_duration_seconds" type="number" min="1" max="2592000" value="${policy.minimum_ban_duration_seconds}" required></label><label>Default ban (s)<input name="policy_default_ban_duration_seconds" type="number" min="1" max="2592000" value="${policy.default_ban_duration_seconds}" required></label><label>Maximum ban (s)<input name="policy_maximum_ban_duration_seconds" type="number" min="1" max="2592000" value="${policy.maximum_ban_duration_seconds}" required></label><label>Cooldown (s)<input name="policy_cooldown_seconds" type="number" min="0" max="86400" value="${policy.cooldown_seconds}" required></label><label>Maximum active bans<input name="policy_maximum_active_bans" type="number" min="1" max="100000" value="${policy.maximum_active_bans}" required></label></div></fieldset>`;
+}
+
 function settingsForm(settings: RuntimeSettings): string {
   const ingestion = settings.ingestion;
-  return `<form data-form="settings"><fieldset class="settings-group"><legend>Firewall</legend><label class="checkbox-label"><input type="checkbox" name="nftables_enabled"${settings.nftables_enabled ? " checked" : ""}> Enable nftables inspection and planning</label><p class="settings-hint">Enabling nftables lets the daemon inspect and plan its owned table. Enforcement still requires an explicit operating-mode transition and plan authorization.</p></fieldset><fieldset class="settings-group"><legend>Ingestion</legend><div class="settings-grid"><label>Queue capacity<input name="queue_capacity" type="number" min="1" max="65536" value="${ingestion.queue_capacity}" required></label><label>Max record bytes<input name="max_record_bytes" type="number" min="1024" max="1048576" value="${ingestion.max_record_bytes}" required></label><label>Poll interval (ms)<input name="poll_interval_ms" type="number" min="10" max="10000" value="${ingestion.poll_interval_ms}" required></label><label>Recent events<input name="recent_events" type="number" min="1" max="5000" value="${ingestion.recent_events}" required></label></div></fieldset><fieldset class="settings-group"><legend>Sources</legend><div class="source-edit-list" data-source-list>${settings.sources.map(sourceEditRow).join("")}</div><button class="secondary-button" type="button" data-action="add-source">Add source</button><template data-source-template>${sourceEditRow({ id: "", path: "", enabled: true, topology: "observe_only", default_vhost: "" })}</template></fieldset>${aiSettingsFieldset(settings)}<p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Save configuration</button></form>`;
+  return `<form data-form="settings"><fieldset class="settings-group"><legend>Firewall</legend><label class="checkbox-label"><input type="checkbox" name="nftables_enabled"${settings.nftables_enabled ? " checked" : ""}> Enable nftables inspection and planning</label><p class="settings-hint">Enabling nftables lets the daemon inspect and plan its owned table. Enforcement still requires an explicit operating-mode transition and plan authorization.</p></fieldset><fieldset class="settings-group"><legend>Ingestion</legend><div class="settings-grid"><label>Queue capacity<input name="queue_capacity" type="number" min="1" max="65536" value="${ingestion.queue_capacity}" required></label><label>Max record bytes<input name="max_record_bytes" type="number" min="1024" max="1048576" value="${ingestion.max_record_bytes}" required></label><label>Poll interval (ms)<input name="poll_interval_ms" type="number" min="10" max="10000" value="${ingestion.poll_interval_ms}" required></label><label>Recent events<input name="recent_events" type="number" min="1" max="5000" value="${ingestion.recent_events}" required></label></div></fieldset><fieldset class="settings-group"><legend>Sources</legend><div class="source-edit-list" data-source-list>${settings.sources.map(sourceEditRow).join("")}</div><button class="secondary-button" type="button" data-action="add-source">Add source</button><template data-source-template>${sourceEditRow({ id: "", path: "", enabled: true, topology: "observe_only", default_vhost: "" })}</template></fieldset>${policySettingsFieldset(settings)}${aiSettingsFieldset(settings)}<p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Save configuration</button></form>`;
 }
 
 function sourceEditRow(source: SourceSettings): string {
@@ -1489,6 +1551,16 @@ function bindInteractions(): void {
       }),
     );
   document
+    .querySelector<HTMLButtonElement>("[data-action='add-policy-method']")
+    ?.addEventListener("click", () => addPolicyMethodRow());
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-action='remove-policy-method']")
+    .forEach((button) =>
+      button.addEventListener("click", () => {
+        button.closest("[data-policy-method-row]")?.remove();
+      }),
+    );
+  document
     .querySelector<HTMLButtonElement>("[data-action='restart-service']")
     ?.addEventListener("click", () => void restartService());
   document
@@ -1566,6 +1638,16 @@ async function changeMode(form: HTMLFormElement): Promise<void> {
   }
 }
 
+function policySignalFromForm(
+  formData: FormData,
+  prefix: string,
+): PolicySignalSettings | undefined {
+  const threshold = Number(formData.get(`${prefix}_threshold`) || 0);
+  const weight = Number(formData.get(`${prefix}_weight`) || 0);
+  if (threshold <= 0 && weight <= 0) return undefined;
+  return { threshold, weight };
+}
+
 async function saveSettings(form: HTMLFormElement): Promise<void> {
   const formData = new FormData(form);
   const sources: SourceSettings[] = [];
@@ -1595,6 +1677,35 @@ async function saveSettings(form: HTMLFormElement): Promise<void> {
       default_vhost: defaultVHost,
     });
   });
+  const statusRatios: PolicyStatusRatioSettings[] = [];
+  for (const status of [401, 403, 404, 429]) {
+    const threshold = Number(
+      formData.get(`policy_status_${status}_threshold`) || 0,
+    );
+    const weight = Number(formData.get(`policy_status_${status}_weight`) || 0);
+    if (threshold <= 0 && weight <= 0) continue;
+    statusRatios.push({ status, threshold, weight });
+  }
+  const methodBursts: PolicyMethodBurstSettings[] = [];
+  form
+    .querySelectorAll<HTMLElement>("[data-policy-method-row]")
+    .forEach((row) => {
+      const method =
+        row
+          .querySelector<HTMLInputElement>("[name='policy_method_name']")
+          ?.value.trim()
+          .toUpperCase() || "";
+      const threshold = Number(
+        row.querySelector<HTMLInputElement>("[name='policy_method_threshold']")
+          ?.value || 0,
+      );
+      const weight = Number(
+        row.querySelector<HTMLInputElement>("[name='policy_method_weight']")
+          ?.value || 0,
+      );
+      if (method && (threshold > 0 || weight > 0))
+        methodBursts.push({ method, threshold, weight });
+    });
   const request: RuntimeSettingsUpdateRequest = {
     nftables_enabled: formData.get("nftables_enabled") === "on",
     ingestion: {
@@ -1613,6 +1724,37 @@ async function saveSettings(form: HTMLFormElement): Promise<void> {
       timeout_seconds: Number(formData.get("ai_timeout_seconds") || 0),
       max_tokens: Number(formData.get("ai_max_tokens") || 0),
       trigger_score: Number(formData.get("ai_trigger_score") || 0),
+    },
+    policy: {
+      scope: (String(formData.get("policy_scope") || "host") as "host" | "vhost"),
+      window_seconds: Number(formData.get("policy_window_seconds") || 0),
+      request_rate: policySignalFromForm(formData, "policy_request_rate"),
+      path_diversity: policySignalFromForm(formData, "policy_path_diversity"),
+      connection_burst: policySignalFromForm(
+        formData,
+        "policy_connection_burst",
+      ),
+      status_ratios: statusRatios,
+      method_bursts: methodBursts,
+      observe_score: Number(formData.get("policy_observe_score") || 0),
+      recommendation_score: Number(
+        formData.get("policy_recommendation_score") || 0,
+      ),
+      require_multiple_signals:
+        formData.get("policy_require_multiple_signals") === "on",
+      minimum_ban_duration_seconds: Number(
+        formData.get("policy_minimum_ban_duration_seconds") || 0,
+      ),
+      default_ban_duration_seconds: Number(
+        formData.get("policy_default_ban_duration_seconds") || 0,
+      ),
+      maximum_ban_duration_seconds: Number(
+        formData.get("policy_maximum_ban_duration_seconds") || 0,
+      ),
+      cooldown_seconds: Number(formData.get("policy_cooldown_seconds") || 0),
+      maximum_active_bans: Number(
+        formData.get("policy_maximum_active_bans") || 0,
+      ),
     },
   };
   const errorElement = form.querySelector<HTMLElement>("[data-form-error]");
@@ -1723,6 +1865,20 @@ function addSourceRow(): void {
   const added = rows[rows.length - 1];
   added
     ?.querySelector<HTMLButtonElement>("[data-action='remove-source']")
+    ?.addEventListener("click", () => added.remove());
+}
+
+function addPolicyMethodRow(): void {
+  const template = document.querySelector<HTMLTemplateElement>(
+    "[data-policy-method-template]",
+  );
+  const list = document.querySelector<HTMLElement>("[data-policy-method-list]");
+  if (!template || !list) return;
+  list.appendChild(template.content.cloneNode(true));
+  const rows = list.querySelectorAll<HTMLElement>("[data-policy-method-row]");
+  const added = rows[rows.length - 1];
+  added
+    ?.querySelector<HTMLButtonElement>("[data-action='remove-policy-method']")
     ?.addEventListener("click", () => added.remove());
 }
 
