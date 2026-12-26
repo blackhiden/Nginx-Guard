@@ -102,3 +102,17 @@ update:
     repository_url: https://github.com/blackhiden/Nginx-Guard.git
     branch: main
     build_timeout: 30m
+
+# Optional OpenAI-compatible AI integration. Disabled by default. base_url is
+# the API root including the version prefix, for example
+# https://api.openai.com/v1; http is accepted only for a loopback host. The
+# api_key is write-only over the control API and WebUI: it is stored in SQLite,
+# never returned to clients, and never written to audit records. The AI
+# integration has no policy, mitigation, or firewall authority.
+ai:
+  enabled: false
+  base_url: https://api.openai.com/v1
+  api_key: ""
+  model: gpt-4o-mini
+  timeout: 30s
+  max_tokens: 512

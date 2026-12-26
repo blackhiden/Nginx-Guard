@@ -373,11 +373,42 @@ export interface SourceSettings {
   default_vhost?: string;
 }
 
+export interface AISettings {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  api_key_set: boolean;
+  timeout_seconds: number;
+  max_tokens: number;
+}
+
+export interface AISettingsUpdate {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  api_key: string;
+  clear_api_key: boolean;
+  timeout_seconds: number;
+  max_tokens: number;
+}
+
+export interface AITestResult {
+  reachable: boolean;
+  model: string;
+  latency_ms: number;
+  reply_preview: string;
+}
+
+export interface AITestResponse {
+  result: AITestResult;
+}
+
 export interface RuntimeSettings {
   nftables_enabled: boolean;
   nftables_source: "sqlite";
   ingestion: IngestionSettings;
   sources: SourceSettings[];
+  ai: AISettings;
   updated_at?: string;
   updated_by?: string;
   restart_required: boolean;
@@ -391,6 +422,7 @@ export interface RuntimeSettingsUpdateRequest {
   nftables_enabled: boolean;
   ingestion: IngestionSettings;
   sources: SourceSettings[];
+  ai: AISettingsUpdate;
 }
 
 export interface SystemRestartResponse {

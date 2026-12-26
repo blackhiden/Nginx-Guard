@@ -452,6 +452,8 @@ SQLite `runtime_configuration.config_json` is the operator-facing configuration 
 | `policy` | object | Yes | Rule directories and ban limits |
 | `nftables` | object | Yes | Owned resources and integration mode |
 | `metrics` | object | No | Metrics endpoint and enablement |
+| `update` | object | No | Self-update settings |
+| `ai` | object | No | OpenAI-compatible AI endpoint settings |
 
 ### Runtime peer authorization
 
@@ -563,6 +565,20 @@ update:
 ```
 
 `enabled` defaults to `false`. When enabled, `manifest_url` must be an HTTPS URL or an absolute local path, `public_key` must be a base64 Ed25519 key, `staging_dir` must be absolute, `max_bundle_bytes` must be positive and at most 1 GiB, `max_manifest_bytes` must be positive and at most 16 MiB (default 1 MiB), and `check_interval` must be within `1m..24h`. `channel` is `stable` or `prerelease`; `pinned_version` is an optional semantic version. When `source_build.enabled` is true, `manifest_url` and `public_key` may be omitted (source-only mode); when either is present, both are validated. `source_build.repository_url` must be an HTTPS URL without embedded credentials, `source_build.branch` must be a safe branch name, and `source_build.build_timeout` must be within `1m..2h`. The manifest URL and raw artifact bytes are never persisted. The daemon-owned `update_state` row stores the staged version, staging path, and staged SHA-256 so the daemon can re-verify the staged bundle before an apply or rollback; the control API never returns the manifest URL, staging path, or artifact bytes. The source-build manifest and artifact checksums live only in the staged bundle under `update.staging_dir/versions/<version>`.
+
+### OpenAI-compatible AI configuration record
+
+```yaml
+ai:
+  enabled: false
+  base_url: https://api.openai.com/v1
+  api_key: ""
+  model: gpt-4o-mini
+  timeout: 30s
+  max_tokens: 512
+```
+
+`enabled` defaults to `false`. `base_url` is the API root including the version prefix; the daemon appends `/chat/completions`. It must be an HTTPS URL without embedded credentials, query, or fragment, or an HTTP URL only when the host is `localhost` or a loopback address. `timeout` defaults to `30s` and must be within `1s..2m`; `max_tokens` defaults to `512` and must be within `1..8192`. When `enabled` is true, `base_url` and `model` are required; `model` is a single-line value of at most 128 characters and `api_key` a single-line value of at most 4096 characters. The API key is a secret stored inside the same `runtime_configuration.config_json` document: the control API and WebUI never return it (`GET /v1/settings` reports only `api_key_set`), audit records store only `api_key_set`, and it is never logged. The AI section grants no policy, mitigation, firewall, or authorization authority.
 
 ## 6. Nginx normalized event schema
 

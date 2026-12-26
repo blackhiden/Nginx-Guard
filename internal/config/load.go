@@ -145,4 +145,10 @@ func (configuration *Config) applyDefaults() {
 	if configuration.Update.MaxManifestBytes == 0 {
 		configuration.Update.MaxManifestBytes = 1 << 20
 	}
+	if configuration.AI.Timeout == 0 {
+		configuration.AI.Timeout = DefaultAITimeout
+	}
+	if configuration.AI.MaxTokens == 0 {
+		configuration.AI.MaxTokens = DefaultAIMaxTokens
+	}
 }

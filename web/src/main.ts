@@ -1,5 +1,6 @@
 import { APIError, api } from "./api";
 import type {
+  AISettings,
   AllowEntry,
   Block,
   DaemonStatus,
@@ -1165,13 +1166,36 @@ function settingsPanel(): string {
   return `<section class="operation-form">${description}${settingsForm(settings)}</section>`;
 }
 
+function aiSettings(settings: RuntimeSettings): AISettings {
+  const ai: AISettings | undefined = settings.ai;
+  return (
+    ai ?? {
+      enabled: false,
+      base_url: "",
+      model: "",
+      api_key_set: false,
+      timeout_seconds: 30,
+      max_tokens: 512,
+    }
+  );
+}
+
 function settingsSummary(settings: RuntimeSettings): string {
-  return `<dl class="service-facts"><div><dt>nftables.enabled</dt><dd>${settings.nftables_enabled ? "true" : "false"} (${escapeHTML(settings.nftables_source)})</dd></div><div><dt>Queue capacity</dt><dd>${settings.ingestion.queue_capacity}</dd></div><div><dt>Max record bytes</dt><dd>${settings.ingestion.max_record_bytes}</dd></div><div><dt>Poll interval</dt><dd>${settings.ingestion.poll_interval_ms} ms</dd></div><div><dt>Recent events</dt><dd>${settings.ingestion.recent_events}</dd></div><div><dt>Sources</dt><dd>${settings.sources.length}</dd></div></dl>`;
+  const ai = aiSettings(settings);
+  return `<dl class="service-facts"><div><dt>nftables.enabled</dt><dd>${settings.nftables_enabled ? "true" : "false"} (${escapeHTML(settings.nftables_source)})</dd></div><div><dt>Queue capacity</dt><dd>${settings.ingestion.queue_capacity}</dd></div><div><dt>Max record bytes</dt><dd>${settings.ingestion.max_record_bytes}</dd></div><div><dt>Poll interval</dt><dd>${settings.ingestion.poll_interval_ms} ms</dd></div><div><dt>Recent events</dt><dd>${settings.ingestion.recent_events}</dd></div><div><dt>Sources</dt><dd>${settings.sources.length}</dd></div><div><dt>AI integration</dt><dd>${ai.enabled ? "enabled" : "disabled"}</dd></div><div><dt>AI endpoint</dt><dd>${escapeHTML(ai.base_url || "Not configured")}</dd></div><div><dt>AI model</dt><dd>${escapeHTML(ai.model || "Not configured")}</dd></div><div><dt>AI API key</dt><dd>${ai.api_key_set ? "stored" : "not set"}</dd></div></dl>`;
+}
+
+function aiSettingsFieldset(settings: RuntimeSettings): string {
+  const ai = aiSettings(settings);
+  const keyPlaceholder = ai.api_key_set
+    ? "Stored. Enter a new key to replace it."
+    : "Enter the API key for the endpoint";
+  return `<fieldset class="settings-group"><legend>AI (OpenAI-compatible)</legend><p class="settings-hint">Point the daemon at any OpenAI-compatible chat completions endpoint. The base URL includes the version prefix, for example <code>https://api.openai.com/v1</code>. HTTP is accepted only for a loopback host. The API key is stored write-only and is never returned to the browser.</p><label class="checkbox-label"><input type="checkbox" name="ai_enabled"${ai.enabled ? " checked" : ""}> Enable the AI integration</label><div class="settings-grid"><label>Base URL<input name="ai_base_url" type="url" maxlength="512" value="${escapeAttribute(ai.base_url)}" placeholder="https://api.openai.com/v1"></label><label>Model<input name="ai_model" maxlength="128" value="${escapeAttribute(ai.model)}" placeholder="gpt-4o-mini"></label><label>API key<input name="ai_api_key" type="password" maxlength="4096" autocomplete="new-password" placeholder="${escapeAttribute(keyPlaceholder)}"></label><label>Timeout (s)<input name="ai_timeout_seconds" type="number" min="1" max="120" value="${ai.timeout_seconds}" required></label><label>Max tokens<input name="ai_max_tokens" type="number" min="1" max="8192" value="${ai.max_tokens}" required></label></div><label class="checkbox-label"><input type="checkbox" name="ai_clear_api_key"> Clear the stored API key</label><div class="update-action-row"><button class="secondary-button" type="button" data-action="test-ai">Test saved AI connection</button></div><p class="settings-hint" data-ai-test-result aria-live="polite"></p></fieldset>`;
 }
 
 function settingsForm(settings: RuntimeSettings): string {
   const ingestion = settings.ingestion;
-  return `<form data-form="settings"><fieldset class="settings-group"><legend>Firewall</legend><label class="checkbox-label"><input type="checkbox" name="nftables_enabled"${settings.nftables_enabled ? " checked" : ""}> Enable nftables inspection and planning</label><p class="settings-hint">Enabling nftables lets the daemon inspect and plan its owned table. Enforcement still requires an explicit operating-mode transition and plan authorization.</p></fieldset><fieldset class="settings-group"><legend>Ingestion</legend><div class="settings-grid"><label>Queue capacity<input name="queue_capacity" type="number" min="1" max="65536" value="${ingestion.queue_capacity}" required></label><label>Max record bytes<input name="max_record_bytes" type="number" min="1024" max="1048576" value="${ingestion.max_record_bytes}" required></label><label>Poll interval (ms)<input name="poll_interval_ms" type="number" min="10" max="10000" value="${ingestion.poll_interval_ms}" required></label><label>Recent events<input name="recent_events" type="number" min="1" max="5000" value="${ingestion.recent_events}" required></label></div></fieldset><fieldset class="settings-group"><legend>Sources</legend><div class="source-edit-list" data-source-list>${settings.sources.map(sourceEditRow).join("")}</div><button class="secondary-button" type="button" data-action="add-source">Add source</button><template data-source-template>${sourceEditRow({ id: "", path: "", enabled: true, topology: "observe_only", default_vhost: "" })}</template></fieldset><p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Save configuration</button></form>`;
+  return `<form data-form="settings"><fieldset class="settings-group"><legend>Firewall</legend><label class="checkbox-label"><input type="checkbox" name="nftables_enabled"${settings.nftables_enabled ? " checked" : ""}> Enable nftables inspection and planning</label><p class="settings-hint">Enabling nftables lets the daemon inspect and plan its owned table. Enforcement still requires an explicit operating-mode transition and plan authorization.</p></fieldset><fieldset class="settings-group"><legend>Ingestion</legend><div class="settings-grid"><label>Queue capacity<input name="queue_capacity" type="number" min="1" max="65536" value="${ingestion.queue_capacity}" required></label><label>Max record bytes<input name="max_record_bytes" type="number" min="1024" max="1048576" value="${ingestion.max_record_bytes}" required></label><label>Poll interval (ms)<input name="poll_interval_ms" type="number" min="10" max="10000" value="${ingestion.poll_interval_ms}" required></label><label>Recent events<input name="recent_events" type="number" min="1" max="5000" value="${ingestion.recent_events}" required></label></div></fieldset><fieldset class="settings-group"><legend>Sources</legend><div class="source-edit-list" data-source-list>${settings.sources.map(sourceEditRow).join("")}</div><button class="secondary-button" type="button" data-action="add-source">Add source</button><template data-source-template>${sourceEditRow({ id: "", path: "", enabled: true, topology: "observe_only", default_vhost: "" })}</template></fieldset>${aiSettingsFieldset(settings)}<p class="form-error" data-form-error aria-live="polite"></p><button class="primary-button" type="submit">Save configuration</button></form>`;
 }
 
 function sourceEditRow(source: SourceSettings): string {
@@ -1455,6 +1479,9 @@ function bindInteractions(): void {
     .querySelector<HTMLButtonElement>("[data-action='restart-service']")
     ?.addEventListener("click", () => void restartService());
   document
+    .querySelector<HTMLButtonElement>("[data-action='test-ai']")
+    ?.addEventListener("click", () => void testAIConnection());
+  document
     .querySelector<HTMLButtonElement>("[data-action='auto-update']")
     ?.addEventListener("click", () => void autoUpdate());
   document
@@ -1564,6 +1591,15 @@ async function saveSettings(form: HTMLFormElement): Promise<void> {
       recent_events: Number(formData.get("recent_events") || 0),
     },
     sources,
+    ai: {
+      enabled: formData.get("ai_enabled") === "on",
+      base_url: String(formData.get("ai_base_url") || "").trim(),
+      model: String(formData.get("ai_model") || "").trim(),
+      api_key: String(formData.get("ai_api_key") || "").trim(),
+      clear_api_key: formData.get("ai_clear_api_key") === "on",
+      timeout_seconds: Number(formData.get("ai_timeout_seconds") || 0),
+      max_tokens: Number(formData.get("ai_max_tokens") || 0),
+    },
   };
   const errorElement = form.querySelector<HTMLElement>("[data-form-error]");
   const submit = form.querySelector<HTMLButtonElement>("button[type='submit']");
@@ -1611,6 +1647,32 @@ async function restartService(): Promise<void> {
         error,
         "The restart request could not be completed.",
       );
+  }
+}
+
+async function testAIConnection(): Promise<void> {
+  if (principal?.role !== "admin") return;
+  const resultElement = document.querySelector<HTMLElement>(
+    "[data-ai-test-result]",
+  );
+  const button = document.querySelector<HTMLButtonElement>(
+    "[data-action='test-ai']",
+  );
+  if (resultElement) resultElement.textContent = "";
+  if (button) button.disabled = true;
+  try {
+    const response = await api.testAI();
+    const reply = response.result.reply_preview || "(empty reply)";
+    if (resultElement)
+      resultElement.textContent = `Connected to ${response.result.model} in ${response.result.latency_ms} ms. Reply: ${reply}`;
+  } catch (error) {
+    if (resultElement)
+      resultElement.textContent = apiMessage(
+        error,
+        "The AI connection test could not be completed.",
+      );
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 

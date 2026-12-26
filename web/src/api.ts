@@ -1,4 +1,5 @@
 import type {
+  AITestResponse,
   AllowResponse,
   AutomaticPlanResponse,
   AllowsResponse,
@@ -245,6 +246,7 @@ export const api = {
     get<RuntimeSettingsResponse>("/api/v1/settings", signal),
   updateSettings: (requestBody: RuntimeSettingsUpdateRequest) =>
     request<RuntimeSettingsResponse>("POST", "/api/v1/settings", requestBody),
+  testAI: () => request<AITestResponse>("POST", "/api/v1/ai/test", {}),
   restartService: () =>
     request<SystemRestartResponse>("POST", "/api/v1/system/restart", {
       confirm: true,

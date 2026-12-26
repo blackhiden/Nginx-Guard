@@ -251,6 +251,12 @@ If the daemon is unavailable while automatic enforcement is active, do not modif
 - `GET /v1/automatic` returns a bounded server-side automatic plan with eligibility explanations and no side effects. `GET /v1/firewall/reconcile` returns the cached reconciliation state; `POST /v1/firewall/reconcile` requires administrator firewall authorization and performs a fresh inspection. `POST /v1/automatic/rollback` is administrator-only and audited.
 - `configs/web-abuse-default.example.yaml` is a complete M2 policy example. The default configuration names its intended installed location; until that file exists, the daemon uses the equivalent conservative built-in observe-only policy.
 
+### OpenAI-compatible AI integration
+
+- The optional `ai` configuration section points the daemon at any OpenAI-compatible chat completions endpoint: `base_url` (the API root including the version prefix, for example `https://api.openai.com/v1`), `api_key`, `model`, `timeout` (`1s..2m`, default `30s`), and `max_tokens` (`1..8192`, default `512`). It is disabled by default, and `base_url` must be HTTPS or HTTP on a loopback host.
+- Administrators edit the URL, API key, model, timeout, and token bound freely from the WebUI System view. The API key is write-only: the WebUI shows only whether a key is stored, an empty field keeps the stored key, and a checkbox clears it. Audit records store only the key-set flag.
+- `POST /v1/ai/test` (admin, CSRF for browser peers) sends one bounded fixed-prompt request with the stored settings, records an `ai.test` audit entry, and returns a bounded reply preview with latency. It never mutates firewall state, policy, or stored configuration, and the AI integration has no policy, mitigation, or enforcement authority.
+
 ## M1 ingestion behavior retained
 
 - One polling tailer runs for each enabled file source.

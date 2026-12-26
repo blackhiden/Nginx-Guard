@@ -48,15 +48,39 @@ type SourceSettingsView struct {
 	DefaultVHost string `json:"default_vhost,omitempty"`
 }
 
+// AISettingsView is the transport-safe AI configuration view. The API key is
+// never returned; APIKeySet reports whether a key is stored.
+type AISettingsView struct {
+	Enabled        bool   `json:"enabled"`
+	BaseURL        string `json:"base_url"`
+	Model          string `json:"model"`
+	APIKeySet      bool   `json:"api_key_set"`
+	TimeoutSeconds int64  `json:"timeout_seconds"`
+	MaxTokens      int    `json:"max_tokens"`
+}
+
 // RuntimeSettingsView is the desired operator-managed configuration view.
 type RuntimeSettingsView struct {
 	NFTablesEnabled bool                  `json:"nftables_enabled"`
 	NFTablesSource  string                `json:"nftables_source"`
 	Ingestion       IngestionSettingsView `json:"ingestion"`
 	Sources         []SourceSettingsView  `json:"sources"`
+	AI              AISettingsView        `json:"ai"`
 	UpdatedAt       *time.Time            `json:"updated_at,omitempty"`
 	UpdatedBy       string                `json:"updated_by,omitempty"`
 	RestartRequired bool                  `json:"restart_required"`
+}
+
+// AISettingsUpdate replaces the operator-managed AI settings. An empty APIKey
+// keeps the stored key; ClearAPIKey removes it.
+type AISettingsUpdate struct {
+	Enabled        bool
+	BaseURL        string
+	Model          string
+	APIKey         string
+	ClearAPIKey    bool
+	TimeoutSeconds int64
+	MaxTokens      int
 }
 
 // RuntimeSettingsUpdate is the transport-safe request to replace operator-managed settings.
@@ -64,6 +88,7 @@ type RuntimeSettingsUpdate struct {
 	NFTablesEnabled bool
 	Ingestion       IngestionSettingsView
 	Sources         []SourceSettingsView
+	AI              AISettingsUpdate
 }
 
 // RuntimeSettings returns the authoritative SQLite configuration and whether a
@@ -83,6 +108,14 @@ func (daemon *Daemon) RuntimeSettings(ctx context.Context) (RuntimeSettingsView,
 			RecentEvents:   desired.Ingestion.RecentEvents,
 		},
 		Sources:         make([]SourceSettingsView, 0, len(desired.Sources)),
+		AI: AISettingsView{
+			Enabled:        desired.AI.Enabled,
+			BaseURL:        desired.AI.BaseURL,
+			Model:          desired.AI.Model,
+			APIKeySet:      desired.AI.APIKey != "",
+			TimeoutSeconds: int64(desired.AI.Timeout.Seconds()),
+			MaxTokens:      desired.AI.MaxTokens,
+		},
 		RestartRequired: !configurationEquivalentForApply(desired, daemon.appliedConfiguration),
 	}
 	if !record.UpdatedAt.IsZero() {
@@ -133,6 +166,25 @@ func (daemon *Daemon) UpdateRuntimeSettings(ctx context.Context, update RuntimeS
 			Enabled:      source.Enabled,
 			DefaultVHost: source.DefaultVHost,
 		})
+	}
+	desired.AI = config.AIConfig{
+		Enabled:   update.AI.Enabled,
+		BaseURL:   strings.TrimSpace(update.AI.BaseURL),
+		APIKey:    previousConfiguration.AI.APIKey,
+		Model:     strings.TrimSpace(update.AI.Model),
+		Timeout:   time.Duration(update.AI.TimeoutSeconds) * time.Second,
+		MaxTokens: update.AI.MaxTokens,
+	}
+	if update.AI.TimeoutSeconds == 0 {
+		desired.AI.Timeout = config.DefaultAITimeout
+	}
+	if update.AI.MaxTokens == 0 {
+		desired.AI.MaxTokens = config.DefaultAIMaxTokens
+	}
+	if update.AI.ClearAPIKey {
+		desired.AI.APIKey = ""
+	} else if key := strings.TrimSpace(update.AI.APIKey); key != "" {
+		desired.AI.APIKey = key
 	}
 	if err := desired.Validate(); err != nil {
 		return RuntimeSettingsView{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
@@ -279,6 +331,7 @@ func settingsAuditJSON(configuration config.Config) string {
 		NFTablesEnabled bool                  `json:"nftables_enabled"`
 		Ingestion       IngestionSettingsView `json:"ingestion"`
 		Sources         []SourceSettingsView  `json:"sources"`
+		AI              AISettingsView        `json:"ai"`
 	}{
 		NFTablesEnabled: configuration.NFTables.Enabled,
 		Ingestion: IngestionSettingsView{
@@ -288,6 +341,14 @@ func settingsAuditJSON(configuration config.Config) string {
 			RecentEvents:   configuration.Ingestion.RecentEvents,
 		},
 		Sources: make([]SourceSettingsView, 0, len(configuration.Sources)),
+		AI: AISettingsView{
+			Enabled:        configuration.AI.Enabled,
+			BaseURL:        configuration.AI.BaseURL,
+			Model:          configuration.AI.Model,
+			APIKeySet:      configuration.AI.APIKey != "",
+			TimeoutSeconds: int64(configuration.AI.Timeout.Seconds()),
+			MaxTokens:      configuration.AI.MaxTokens,
+		},
 	}
 	for _, source := range configuration.Sources {
 		payload.Sources = append(payload.Sources, SourceSettingsView{

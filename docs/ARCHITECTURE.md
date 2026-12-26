@@ -366,6 +366,7 @@ State model:
 - SQLite stores the complete effective configuration (`runtime_configuration`, migration `0008_runtime_configuration`) including sources, topology, policies, protected CIDRs, nftables integration, logging, peer UIDs, and update settings.
 - SQLite also stores policy versions / hashes, the effective operating mode, decisions, active ban records, and audit history.
 - Legacy YAML under `/etc/nginx-guard/` is imported once into `runtime_configuration` on a fresh database, together with any pre-migration `runtime_settings` overrides. After import, SQLite is authoritative; later YAML edits are ignored except the bootstrap database path used to locate the database file in this release. YAML is deprecated for removal in the next release. The running daemon keeps its startup configuration until restarted.
+- The optional OpenAI-compatible AI integration (`ai` section: base URL, model, timeout, token bound, and API key) lives in the same stored configuration. The daemon calls the configured `/chat/completions` endpoint through a bounded standard-library client; the API key is write-only over the control API and WebUI and is never logged, returned, or audited. The AI integration has no policy, mitigation, or firewall authority, and the WebUI process never contacts the AI endpoint itself.
 - nftables sets are the live kernel enforcement representation.
 - The daemon reconciler keeps SQLite desired state and nftables state aligned.
 

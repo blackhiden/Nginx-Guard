@@ -31,6 +31,7 @@ const (
 	updatePath    = "/v1/update"
 	settingsPath  = "/v1/settings"
 	systemPath    = "/v1/system"
+	aiPath        = "/v1/ai"
 )
 
 const (
@@ -300,11 +301,30 @@ type SourceSettingsRequest struct {
 	DefaultVHost string `json:"default_vhost"`
 }
 
+// AISettingsRequest carries operator-managed OpenAI-compatible AI settings. The
+// API key is write-only: an empty value keeps the stored key and ClearAPIKey
+// removes it.
+type AISettingsRequest struct {
+	Enabled        bool   `json:"enabled"`
+	BaseURL        string `json:"base_url"`
+	Model          string `json:"model"`
+	APIKey         string `json:"api_key"`
+	ClearAPIKey    bool   `json:"clear_api_key"`
+	TimeoutSeconds int64  `json:"timeout_seconds"`
+	MaxTokens      int    `json:"max_tokens"`
+}
+
 // RuntimeSettingsUpdateRequest replaces the operator-managed runtime settings.
 type RuntimeSettingsUpdateRequest struct {
 	NFTablesEnabled bool                     `json:"nftables_enabled"`
 	Ingestion       IngestionSettingsRequest `json:"ingestion"`
 	Sources         []SourceSettingsRequest  `json:"sources"`
+	AI              AISettingsRequest        `json:"ai"`
+}
+
+// AITestResponse returns the bounded result of an operator-requested AI connectivity check.
+type AITestResponse struct {
+	Result app.AITestResult `json:"result"`
 }
 
 // SystemRestartRequest requests an explicit administrator-confirmed daemon restart.
