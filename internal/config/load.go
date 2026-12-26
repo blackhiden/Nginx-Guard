@@ -151,4 +151,7 @@ func (configuration *Config) applyDefaults() {
 	if configuration.AI.MaxTokens == 0 {
 		configuration.AI.MaxTokens = DefaultAIMaxTokens
 	}
+	if configuration.AI.TriggerScore == 0 {
+		configuration.AI.TriggerScore = DefaultAITriggerScore
+	}
 }

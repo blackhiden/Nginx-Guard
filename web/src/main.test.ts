@@ -194,6 +194,7 @@ const dashboardResponses: Record<string, unknown> = {
         api_key_set: false,
         timeout_seconds: 30,
         max_tokens: 512,
+        trigger_score: 70,
       },
       restart_required: false,
     },
@@ -444,6 +445,8 @@ describe("authenticated WebUI", () => {
             reason_code: "no_policy_threshold_met",
             explanation: "No threshold was met.",
             signals: [],
+            ai_advice_status: "ready",
+            ai_advice: "Check the authentication logs and observe before blocking.",
             threat_matches: [
               {
                 source: "reviewed-feed",
@@ -484,6 +487,13 @@ describe("authenticated WebUI", () => {
     expect(document.body.textContent).toContain("reviewed-feed");
     expect(document.body.textContent).toContain(
       "do not change score, action, eligibility, or firewall state",
+    );
+    expect(document.body.textContent).toContain("AI advisory guidance");
+    expect(document.body.textContent).toContain(
+      "Check the authentication logs and observe before blocking.",
+    );
+    expect(document.body.textContent).toContain(
+      "Advisory only. It does not change policy, mode, bans, or firewall state",
     );
   });
 
@@ -852,6 +862,7 @@ describe("authenticated WebUI", () => {
         api_key_set: false,
         timeout_seconds: 30,
         max_tokens: 512,
+        trigger_score: 70,
       },
       restart_required: false,
     };
@@ -879,6 +890,7 @@ describe("authenticated WebUI", () => {
             api_key: string;
             timeout_seconds: number;
             max_tokens: number;
+            trigger_score: number;
           };
         };
         savedSettings = {
@@ -894,6 +906,7 @@ describe("authenticated WebUI", () => {
             api_key_set: body.ai.api_key !== "",
             timeout_seconds: body.ai.timeout_seconds,
             max_tokens: body.ai.max_tokens,
+            trigger_score: body.ai.trigger_score,
           },
           restart_required: true,
         };
@@ -962,6 +975,11 @@ describe("authenticated WebUI", () => {
     );
     if (!aiAPIKey) throw new Error("AI API key input missing");
     aiAPIKey.value = "sk-test-key";
+    const aiTriggerScore = document.querySelector<HTMLInputElement>(
+      "[name='ai_trigger_score']",
+    );
+    if (!aiTriggerScore) throw new Error("AI trigger score input missing");
+    aiTriggerScore.value = "55";
 
     const form = document.querySelector<HTMLFormElement>(
       "[data-form='settings']",
@@ -991,6 +1009,7 @@ describe("authenticated WebUI", () => {
         base_url: "https://api.openai.com/v1",
         model: "gpt-4o-mini",
         api_key: "sk-test-key",
+        trigger_score: 55,
       },
     });
 

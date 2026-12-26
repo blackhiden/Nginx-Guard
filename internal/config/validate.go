@@ -31,6 +31,7 @@ const (
 	maxUpdateBundleBytes     = 1 << 30
 	maxUpdateManifestBytes   = 16 << 20
 	maxAITokens              = 8192
+	maxAITriggerScore        = 1000
 )
 
 // Validate checks semantic and safety constraints after YAML decoding.
@@ -85,6 +86,9 @@ func validateAI(ai AIConfig) error {
 	}
 	if ai.MaxTokens < 1 || ai.MaxTokens > maxAITokens {
 		validationErrors = append(validationErrors, fmt.Errorf("ai.max_tokens must be between 1 and %d", maxAITokens))
+	}
+	if ai.TriggerScore < 0 || ai.TriggerScore > maxAITriggerScore {
+		validationErrors = append(validationErrors, fmt.Errorf("ai.trigger_score must be between 1 and %d", maxAITriggerScore))
 	}
 	return errors.Join(validationErrors...)
 }

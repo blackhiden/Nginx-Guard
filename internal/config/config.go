@@ -138,18 +138,26 @@ const DefaultAITimeout = 30 * time.Second
 // DefaultAIMaxTokens bounds one AI completion when ai.max_tokens is unset.
 const DefaultAIMaxTokens = 512
 
+// DefaultAITriggerScore is the decision score at which advisory AI advice is
+// requested when ai.trigger_score is unset. It matches the default policy
+// recommendation score so advice starts when a block would be recommended.
+const DefaultAITriggerScore = 70
+
 // AIConfig describes the optional OpenAI-compatible AI integration. BaseURL is
 // the API root including the version prefix (for example
 // https://api.openai.com/v1). APIKey is a secret: it is stored durably but is
-// never returned by the control API, logged, or written to audit records. The
-// section is disabled by default and grants no firewall or policy authority.
+// never returned by the control API, logged, or written to audit records.
+// TriggerScore is the minimum weighted decision score that requests advisory
+// AI guidance for a decision. The section is disabled by default and grants no
+// firewall or policy authority; AI advice is informational only.
 type AIConfig struct {
-	Enabled   bool          `yaml:"enabled" json:"enabled"`
-	BaseURL   string        `yaml:"base_url" json:"base_url"`
-	APIKey    string        `yaml:"api_key" json:"api_key"`
-	Model     string        `yaml:"model" json:"model"`
-	Timeout   time.Duration `yaml:"timeout" json:"timeout"`
-	MaxTokens int           `yaml:"max_tokens" json:"max_tokens"`
+	Enabled      bool          `yaml:"enabled" json:"enabled"`
+	BaseURL      string        `yaml:"base_url" json:"base_url"`
+	APIKey       string        `yaml:"api_key" json:"api_key"`
+	Model        string        `yaml:"model" json:"model"`
+	Timeout      time.Duration `yaml:"timeout" json:"timeout"`
+	MaxTokens    int           `yaml:"max_tokens" json:"max_tokens"`
+	TriggerScore int           `yaml:"trigger_score" json:"trigger_score"`
 }
 
 // SourceBuildConfig describes the optional fetch-and-build update mode.

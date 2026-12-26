@@ -210,21 +210,24 @@ type PolicyStatus struct {
 
 // DecisionSummary is a privacy-preserving, transport-safe policy outcome.
 type DecisionSummary struct {
-	ID            string          `json:"id,omitempty"`
-	OccurredAt    time.Time       `json:"occurred_at"`
-	PolicyID      string          `json:"policy_id"`
-	PolicyVersion int             `json:"policy_version"`
-	SourceID      string          `json:"source_id"`
-	VHost         string          `json:"vhost,omitempty"`
-	Scope         string          `json:"scope"`
-	ClientIP      string          `json:"client_ip"`
-	PeerIP        string          `json:"peer_ip,omitempty"`
-	Action        string          `json:"action"`
-	Score         int             `json:"score"`
-	ReasonCode    string          `json:"reason_code"`
-	Explanation   string          `json:"explanation"`
-	Signals       []SignalSummary `json:"signals"`
-	ThreatMatches []ThreatMatch   `json:"threat_matches,omitempty"`
+	ID                string          `json:"id,omitempty"`
+	OccurredAt        time.Time       `json:"occurred_at"`
+	PolicyID          string          `json:"policy_id"`
+	PolicyVersion     int             `json:"policy_version"`
+	SourceID          string          `json:"source_id"`
+	VHost             string          `json:"vhost,omitempty"`
+	Scope             string          `json:"scope"`
+	ClientIP          string          `json:"client_ip"`
+	PeerIP            string          `json:"peer_ip,omitempty"`
+	Action            string          `json:"action"`
+	Score             int             `json:"score"`
+	ReasonCode        string          `json:"reason_code"`
+	Explanation       string          `json:"explanation"`
+	Signals           []SignalSummary `json:"signals"`
+	ThreatMatches     []ThreatMatch   `json:"threat_matches,omitempty"`
+	AIAdviceStatus    string          `json:"ai_advice_status,omitempty"`
+	AIAdvice          string          `json:"ai_advice,omitempty"`
+	AIAdviceErrorCode string          `json:"ai_advice_error_code,omitempty"`
 }
 
 // ThreatMatch is a transport-safe informational feed match.

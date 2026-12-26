@@ -56,6 +56,8 @@ type Daemon struct {
 	threatIntel          *threatintel.Store
 	decisions            *policy.Buffer
 	decisionWrites       chan policy.Decision
+	aiAdviceQueue        chan policy.Decision
+	aiAdviceLast         map[string]time.Time
 	automaticQueue       chan automaticWork
 	automaticBatch       int
 	firewallPlan         firewall.Plan
@@ -245,6 +247,8 @@ func openDaemon(ctx context.Context, bootstrap config.Config, logger *slog.Logge
 		threatIntel:          threatIntel,
 		decisions:            policy.NewBuffer(decisionCapacity),
 		decisionWrites:       make(chan policy.Decision, decisionCapacity),
+		aiAdviceQueue:        make(chan policy.Decision, aiAdviceQueueCapacity),
+		aiAdviceLast:         make(map[string]time.Time),
 		automaticQueue:       make(chan automaticWork, automaticQueueCapacity),
 		automaticBatch:       automaticBatch,
 		firewallPlan:         firewallPlan,
@@ -558,6 +562,10 @@ func (daemon *Daemon) Start(parent context.Context) error {
 	go daemon.persistDecisions(context)
 	daemon.workers.Add(1)
 	go daemon.processAutomatic(context)
+	if daemon.configuration.AI.Enabled {
+		daemon.workers.Add(1)
+		go daemon.processAIAdvice(context)
+	}
 	daemon.workers.Add(1)
 	go daemon.expirePolicyState(context)
 	if daemon.configuration.ThreatIntel.Enabled {
@@ -1074,21 +1082,24 @@ func (daemon *Daemon) Decisions(_ context.Context, filter DecisionFilter) ([]Dec
 			})
 		}
 		summaries = append(summaries, DecisionSummary{
-			ID:            value.ID,
-			OccurredAt:    value.OccurredAt,
-			PolicyID:      value.PolicyID,
-			PolicyVersion: value.PolicyVersion,
-			SourceID:      value.SourceID,
-			VHost:         value.VHost,
-			Scope:         value.Scope,
-			ClientIP:      value.ClientIP,
-			PeerIP:        value.PeerIP,
-			Action:        value.Action,
-			Score:         value.Score,
-			ReasonCode:    value.ReasonCode,
-			Explanation:   value.Explanation,
-			Signals:       signals,
-			ThreatMatches: threatMatchSummaries(value.ThreatMatches),
+			ID:                value.ID,
+			OccurredAt:        value.OccurredAt,
+			PolicyID:          value.PolicyID,
+			PolicyVersion:     value.PolicyVersion,
+			SourceID:          value.SourceID,
+			VHost:             value.VHost,
+			Scope:             value.Scope,
+			ClientIP:          value.ClientIP,
+			PeerIP:            value.PeerIP,
+			Action:            value.Action,
+			Score:             value.Score,
+			ReasonCode:        value.ReasonCode,
+			Explanation:       value.Explanation,
+			Signals:           signals,
+			ThreatMatches:     threatMatchSummaries(value.ThreatMatches),
+			AIAdviceStatus:    value.AIAdviceStatus,
+			AIAdvice:          value.AIAdvice,
+			AIAdviceErrorCode: value.AIAdviceErrorCode,
 		})
 	}
 	return summaries, nil
@@ -1171,8 +1182,12 @@ func (daemon *Daemon) consume(runContext context.Context, parsers map[string]*ng
 			}
 			decision.ID = uuid.NewString()
 			decision.Mode = daemon.currentMode()
+			if daemon.aiAdviceEligible(decision) {
+				decision.AIAdviceStatus = AIAdviceStatusPending
+			}
 			daemon.decisions.Add(decision)
 			daemon.recordDecision(parsed.SourceID, decision.Action)
+			daemon.enqueueAIAdvice(parsed.SourceID, decision)
 			daemon.recordDecisionMetrics(decision)
 			daemon.logger.Debug("decision_evaluated",
 				slog.String("source_id", parsed.SourceID),

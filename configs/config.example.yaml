@@ -116,3 +116,4 @@ ai:
   model: gpt-4o-mini
   timeout: 30s
   max_tokens: 512
+  trigger_score: 70

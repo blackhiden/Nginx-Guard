@@ -167,6 +167,9 @@ export interface DecisionSummary {
   explanation: string;
   signals: SignalSummary[];
   threat_matches?: ThreatMatch[];
+  ai_advice_status?: "pending" | "ready" | "failed" | "skipped";
+  ai_advice?: string;
+  ai_advice_error_code?: string;
 }
 
 export interface ThreatMatch {
@@ -380,6 +383,7 @@ export interface AISettings {
   api_key_set: boolean;
   timeout_seconds: number;
   max_tokens: number;
+  trigger_score: number;
 }
 
 export interface AISettingsUpdate {
@@ -390,6 +394,7 @@ export interface AISettingsUpdate {
   clear_api_key: boolean;
   timeout_seconds: number;
   max_tokens: number;
+  trigger_score: number;
 }
 
 export interface AITestResult {

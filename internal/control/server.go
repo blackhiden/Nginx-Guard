@@ -1124,6 +1124,7 @@ func registerSettingsRoutes(mux *http.ServeMux, service ReadService, policy Peer
 					ClearAPIKey:    body.AI.ClearAPIKey,
 					TimeoutSeconds: body.AI.TimeoutSeconds,
 					MaxTokens:      body.AI.MaxTokens,
+					TriggerScore:   body.AI.TriggerScore,
 				},
 			}
 			for _, source := range body.Sources {

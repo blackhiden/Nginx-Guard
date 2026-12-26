@@ -16,8 +16,8 @@ func TestParseAIAppliesDefaultsWhenUnset(t *testing.T) {
 	if configuration.AI.Enabled {
 		t.Fatalf("AI.Enabled = true, want disabled by default")
 	}
-	if configuration.AI.Timeout != DefaultAITimeout || configuration.AI.MaxTokens != DefaultAIMaxTokens {
-		t.Fatalf("AI defaults = %#v, want %s and %d tokens", configuration.AI, DefaultAITimeout, DefaultAIMaxTokens)
+	if configuration.AI.Timeout != DefaultAITimeout || configuration.AI.MaxTokens != DefaultAIMaxTokens || configuration.AI.TriggerScore != DefaultAITriggerScore {
+		t.Fatalf("AI defaults = %#v, want %s, %d tokens, and trigger score %d", configuration.AI, DefaultAITimeout, DefaultAIMaxTokens, DefaultAITriggerScore)
 	}
 }
 
@@ -32,6 +32,7 @@ ai:
   model: gpt-4o-mini
   timeout: 10s
   max_tokens: 256
+  trigger_score: 55
 `))
 	if err != nil {
 		t.Fatalf("Parse() returned an error: %v", err)
@@ -39,8 +40,8 @@ ai:
 	if !configuration.AI.Enabled || configuration.AI.BaseURL != "https://api.openai.com/v1" || configuration.AI.Model != "gpt-4o-mini" {
 		t.Fatalf("AI configuration = %#v, want enabled OpenAI-compatible endpoint", configuration.AI)
 	}
-	if configuration.AI.Timeout != 10*time.Second || configuration.AI.MaxTokens != 256 {
-		t.Fatalf("AI bounds = %#v, want 10s and 256 tokens", configuration.AI)
+	if configuration.AI.Timeout != 10*time.Second || configuration.AI.MaxTokens != 256 || configuration.AI.TriggerScore != 55 {
+		t.Fatalf("AI bounds = %#v, want 10s, 256 tokens, and trigger score 55", configuration.AI)
 	}
 	if configuration.AI.APIKey != "sk-test-key" {
 		t.Fatalf("AI.APIKey was not decoded from YAML")
@@ -89,6 +90,16 @@ func TestParseAIRejectsUnsafeConfiguration(t *testing.T) {
 			name:    "token bound exceeded",
 			ai:      "  enabled: true\n  base_url: https://api.openai.com/v1\n  model: gpt-4o-mini\n  timeout: 10s\n  max_tokens: 9000\n",
 			wantErr: "ai.max_tokens must be between 1 and 8192",
+		},
+		{
+			name:    "trigger score bound exceeded",
+			ai:      "  enabled: true\n  base_url: https://api.openai.com/v1\n  model: gpt-4o-mini\n  timeout: 10s\n  max_tokens: 256\n  trigger_score: 1001\n",
+			wantErr: "ai.trigger_score must be between 1 and 1000",
+		},
+		{
+			name:    "negative trigger score",
+			ai:      "  enabled: true\n  base_url: https://api.openai.com/v1\n  model: gpt-4o-mini\n  timeout: 10s\n  max_tokens: 256\n  trigger_score: -1\n",
+			wantErr: "ai.trigger_score must be between 1 and 1000",
 		},
 	}
 	for _, testCase := range cases {

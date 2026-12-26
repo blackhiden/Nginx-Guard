@@ -865,7 +865,19 @@ function decisionRow(decision: DecisionSummary): string {
     threatMatches.length === 0
       ? ""
       : `<section class="decision-enrichment" aria-label="Threat-intelligence matches"><strong>Informational threat-intelligence matches</strong><ul>${threatMatches.map((match) => `<li><code>${escapeHTML(match.indicator)}</code><span>${escapeHTML(match.source)}, expires ${escapeHTML(formatTimestamp(match.expires_at))}</span></li>`).join("")}</ul><p>Feed matches do not change score, action, eligibility, or firewall state.</p></section>`;
-  return `<article class="decision-row"><header><div><p class="decision-time">${escapeHTML(formatTimestamp(decision.occurred_at))}</p><h2>${escapeHTML(decision.client_ip)}</h2><p>${escapeHTML(decision.vhost || "No vhost")}, ${escapeHTML(decision.source_id)}</p></div><div class="decision-state"><span class="status-label state-${escapeHTML(decision.action)}">${escapeHTML(decision.action.replace("_", " "))}</span><strong>${decision.score}</strong><span>score</span></div></header><p class="decision-explanation"><code>${escapeHTML(decision.reason_code)}</code> ${escapeHTML(decision.explanation)}</p>${enrichment}${signals}</article>`;
+  return `<article class="decision-row"><header><div><p class="decision-time">${escapeHTML(formatTimestamp(decision.occurred_at))}</p><h2>${escapeHTML(decision.client_ip)}</h2><p>${escapeHTML(decision.vhost || "No vhost")}, ${escapeHTML(decision.source_id)}</p></div><div class="decision-state"><span class="status-label state-${escapeHTML(decision.action)}">${escapeHTML(decision.action.replace("_", " "))}</span><strong>${decision.score}</strong><span>score</span></div></header><p class="decision-explanation"><code>${escapeHTML(decision.reason_code)}</code> ${escapeHTML(decision.explanation)}</p>${enrichment}${decisionAIAdvice(decision)}${signals}</article>`;
+}
+
+function decisionAIAdvice(decision: DecisionSummary): string {
+  const status = decision.ai_advice_status;
+  if (!status) return "";
+  if (status === "ready" && decision.ai_advice)
+    return `<section class="decision-enrichment" aria-label="AI advisory guidance"><strong>AI advisory guidance</strong><p>${escapeHTML(decision.ai_advice)}</p><p>Advisory only. It does not change policy, mode, bans, or firewall state; an operator decides the next step.</p></section>`;
+  if (status === "pending")
+    return `<section class="decision-enrichment" aria-label="AI advisory guidance"><strong>AI advisory guidance</strong><p>Generating advisory guidance for this decision. Refresh shortly.</p></section>`;
+  if (status === "skipped")
+    return `<section class="decision-enrichment" aria-label="AI advisory guidance"><strong>AI advisory guidance</strong><p>Advisory guidance was skipped (${escapeHTML(decision.ai_advice_error_code || "skipped")}).</p></section>`;
+  return `<section class="decision-enrichment" aria-label="AI advisory guidance"><strong>AI advisory guidance</strong><p>Advisory guidance failed (${escapeHTML(decision.ai_advice_error_code || "ai_advice_failed")}).</p></section>`;
 }
 
 function blocksView(): string {
@@ -1176,13 +1188,14 @@ function aiSettings(settings: RuntimeSettings): AISettings {
       api_key_set: false,
       timeout_seconds: 30,
       max_tokens: 512,
+      trigger_score: 70,
     }
   );
 }
 
 function settingsSummary(settings: RuntimeSettings): string {
   const ai = aiSettings(settings);
-  return `<dl class="service-facts"><div><dt>nftables.enabled</dt><dd>${settings.nftables_enabled ? "true" : "false"} (${escapeHTML(settings.nftables_source)})</dd></div><div><dt>Queue capacity</dt><dd>${settings.ingestion.queue_capacity}</dd></div><div><dt>Max record bytes</dt><dd>${settings.ingestion.max_record_bytes}</dd></div><div><dt>Poll interval</dt><dd>${settings.ingestion.poll_interval_ms} ms</dd></div><div><dt>Recent events</dt><dd>${settings.ingestion.recent_events}</dd></div><div><dt>Sources</dt><dd>${settings.sources.length}</dd></div><div><dt>AI integration</dt><dd>${ai.enabled ? "enabled" : "disabled"}</dd></div><div><dt>AI endpoint</dt><dd>${escapeHTML(ai.base_url || "Not configured")}</dd></div><div><dt>AI model</dt><dd>${escapeHTML(ai.model || "Not configured")}</dd></div><div><dt>AI API key</dt><dd>${ai.api_key_set ? "stored" : "not set"}</dd></div></dl>`;
+  return `<dl class="service-facts"><div><dt>nftables.enabled</dt><dd>${settings.nftables_enabled ? "true" : "false"} (${escapeHTML(settings.nftables_source)})</dd></div><div><dt>Queue capacity</dt><dd>${settings.ingestion.queue_capacity}</dd></div><div><dt>Max record bytes</dt><dd>${settings.ingestion.max_record_bytes}</dd></div><div><dt>Poll interval</dt><dd>${settings.ingestion.poll_interval_ms} ms</dd></div><div><dt>Recent events</dt><dd>${settings.ingestion.recent_events}</dd></div><div><dt>Sources</dt><dd>${settings.sources.length}</dd></div><div><dt>AI integration</dt><dd>${ai.enabled ? "enabled" : "disabled"}</dd></div><div><dt>AI endpoint</dt><dd>${escapeHTML(ai.base_url || "Not configured")}</dd></div><div><dt>AI model</dt><dd>${escapeHTML(ai.model || "Not configured")}</dd></div><div><dt>AI API key</dt><dd>${ai.api_key_set ? "stored" : "not set"}</dd></div><div><dt>AI trigger score</dt><dd>${ai.trigger_score}</dd></div></dl>`;
 }
 
 function aiSettingsFieldset(settings: RuntimeSettings): string {
@@ -1190,7 +1203,7 @@ function aiSettingsFieldset(settings: RuntimeSettings): string {
   const keyPlaceholder = ai.api_key_set
     ? "Stored. Enter a new key to replace it."
     : "Enter the API key for the endpoint";
-  return `<fieldset class="settings-group"><legend>AI (OpenAI-compatible)</legend><p class="settings-hint">Point the daemon at any OpenAI-compatible chat completions endpoint. Enter the API root including the version prefix, for example <code>https://api.openai.com/v1</code>; the daemon calls <code>/chat/completions</code> on it. A full <code>/chat/completions</code> URL is also accepted. HTTP is accepted only for a loopback host. The API key is stored write-only and is never returned to the browser.</p><label class="checkbox-label"><input type="checkbox" name="ai_enabled"${ai.enabled ? " checked" : ""}> Enable the AI integration</label><div class="settings-grid"><label>Base URL<input name="ai_base_url" type="url" maxlength="512" value="${escapeAttribute(ai.base_url)}" placeholder="https://api.openai.com/v1"></label><label>Model<input name="ai_model" maxlength="128" value="${escapeAttribute(ai.model)}" placeholder="gpt-4o-mini"></label><label>API key<input name="ai_api_key" type="password" maxlength="4096" autocomplete="new-password" placeholder="${escapeAttribute(keyPlaceholder)}"></label><label>Timeout (s)<input name="ai_timeout_seconds" type="number" min="1" max="120" value="${ai.timeout_seconds}" required></label><label>Max tokens<input name="ai_max_tokens" type="number" min="1" max="8192" value="${ai.max_tokens}" required></label></div><label class="checkbox-label"><input type="checkbox" name="ai_clear_api_key"> Clear the stored API key</label><div class="update-action-row"><button class="secondary-button" type="button" data-action="test-ai">Test saved AI connection</button></div><p class="settings-hint" data-ai-test-result aria-live="polite"></p></fieldset>`;
+  return `<fieldset class="settings-group"><legend>AI (OpenAI-compatible)</legend><p class="settings-hint">Point the daemon at any OpenAI-compatible chat completions endpoint. Enter the API root including the version prefix, for example <code>https://api.openai.com/v1</code>; the daemon calls <code>/chat/completions</code> on it. A full <code>/chat/completions</code> URL is also accepted. HTTP is accepted only for a loopback host. The API key is stored write-only and is never returned to the browser.</p><label class="checkbox-label"><input type="checkbox" name="ai_enabled"${ai.enabled ? " checked" : ""}> Enable the AI integration</label><div class="settings-grid"><label>Base URL<input name="ai_base_url" type="url" maxlength="512" value="${escapeAttribute(ai.base_url)}" placeholder="https://api.openai.com/v1"></label><label>Model<input name="ai_model" maxlength="128" value="${escapeAttribute(ai.model)}" placeholder="gpt-4o-mini"></label><label>API key<input name="ai_api_key" type="password" maxlength="4096" autocomplete="new-password" placeholder="${escapeAttribute(keyPlaceholder)}"></label><label>Timeout (s)<input name="ai_timeout_seconds" type="number" min="1" max="120" value="${ai.timeout_seconds}" required></label><label>Max tokens<input name="ai_max_tokens" type="number" min="1" max="8192" value="${ai.max_tokens}" required></label><label>AI trigger score<input name="ai_trigger_score" type="number" min="1" max="1000" value="${ai.trigger_score}" required></label></div><p class="settings-hint">AI advisory guidance is requested for decisions whose weighted score reaches the AI trigger score (default 70). Advice is informational only and never changes policy, mode, bans, or firewall state.</p><label class="checkbox-label"><input type="checkbox" name="ai_clear_api_key"> Clear the stored API key</label><div class="update-action-row"><button class="secondary-button" type="button" data-action="test-ai">Test saved AI connection</button></div><p class="settings-hint" data-ai-test-result aria-live="polite"></p></fieldset>`;
 }
 
 function settingsForm(settings: RuntimeSettings): string {
@@ -1599,6 +1612,7 @@ async function saveSettings(form: HTMLFormElement): Promise<void> {
       clear_api_key: formData.get("ai_clear_api_key") === "on",
       timeout_seconds: Number(formData.get("ai_timeout_seconds") || 0),
       max_tokens: Number(formData.get("ai_max_tokens") || 0),
+      trigger_score: Number(formData.get("ai_trigger_score") || 0),
     },
   };
   const errorElement = form.querySelector<HTMLElement>("[data-form-error]");

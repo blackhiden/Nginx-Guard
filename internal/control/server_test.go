@@ -1004,7 +1004,7 @@ func (service settingsStubService) RuntimeSettings(context.Context) (app.Runtime
 		NFTablesSource:  "sqlite",
 		Ingestion:       app.IngestionSettingsView{QueueCapacity: 4096, MaxRecordBytes: 65536, PollIntervalMS: 250, RecentEvents: 512},
 		Sources:         []app.SourceSettingsView{{ID: "nginx-main", Path: "/var/log/nginx/nginx-guard.json", Enabled: true, Topology: "direct"}},
-		AI:              app.AISettingsView{Enabled: false, BaseURL: "", Model: "", APIKeySet: false, TimeoutSeconds: 30, MaxTokens: 512},
+		AI:              app.AISettingsView{Enabled: false, BaseURL: "", Model: "", APIKeySet: false, TimeoutSeconds: 30, MaxTokens: 512, TriggerScore: 70},
 	}, nil
 }
 
@@ -1024,6 +1024,7 @@ func (service settingsStubService) UpdateRuntimeSettings(_ context.Context, upda
 			APIKeySet:      update.AI.APIKey != "",
 			TimeoutSeconds: update.AI.TimeoutSeconds,
 			MaxTokens:      update.AI.MaxTokens,
+			TriggerScore:   update.AI.TriggerScore,
 		},
 		UpdatedBy:       actor.ID,
 		RestartRequired: true,
