@@ -1126,6 +1126,7 @@ func registerSettingsRoutes(mux *http.ServeMux, service ReadService, policy Peer
 					MaxTokens:      body.AI.MaxTokens,
 					TriggerScore:   body.AI.TriggerScore,
 				},
+				Policy: policySettingsUpdateFromRequest(body.Policy),
 			}
 			for _, source := range body.Sources {
 				update.Sources = append(update.Sources, app.SourceSettingsView{
@@ -1343,6 +1344,48 @@ func peerForConnection(connection net.Conn) (peer, error) {
 		return peer{}, errors.New("read Unix peer credentials")
 	}
 	return peer{UID: int(credentials.Uid), PID: int(credentials.Pid)}, nil
+}
+
+func policySettingsUpdateFromRequest(request *PolicySettingsRequest) *app.PolicySettingsUpdate {
+	if request == nil {
+		return nil
+	}
+	update := &app.PolicySettingsUpdate{
+		Scope:                     request.Scope,
+		WindowSeconds:             request.WindowSeconds,
+		ObserveScore:              request.ObserveScore,
+		RecommendationScore:       request.RecommendationScore,
+		RequireMultipleSignals:    request.RequireMultipleSignals,
+		MinimumBanDurationSeconds: request.MinimumBanDurationSeconds,
+		DefaultBanDurationSeconds: request.DefaultBanDurationSeconds,
+		MaximumBanDurationSeconds: request.MaximumBanDurationSeconds,
+		CooldownSeconds:           request.CooldownSeconds,
+		MaximumActiveBans:         request.MaximumActiveBans,
+	}
+	if request.RequestRate != nil {
+		update.RequestRate = &app.PolicySignalSettingsView{Threshold: request.RequestRate.Threshold, Weight: request.RequestRate.Weight}
+	}
+	if request.PathDiversity != nil {
+		update.PathDiversity = &app.PolicySignalSettingsView{Threshold: request.PathDiversity.Threshold, Weight: request.PathDiversity.Weight}
+	}
+	if request.ConnectionBurst != nil {
+		update.ConnectionBurst = &app.PolicySignalSettingsView{Threshold: request.ConnectionBurst.Threshold, Weight: request.ConnectionBurst.Weight}
+	}
+	for _, signal := range request.StatusRatios {
+		update.StatusRatios = append(update.StatusRatios, app.PolicyStatusRatioSettingsView{
+			Status:    signal.Status,
+			Threshold: signal.Threshold,
+			Weight:    signal.Weight,
+		})
+	}
+	for _, signal := range request.MethodBursts {
+		update.MethodBursts = append(update.MethodBursts, app.PolicyMethodBurstSettingsView{
+			Method:    signal.Method,
+			Threshold: signal.Threshold,
+			Weight:    signal.Weight,
+		})
+	}
+	return update
 }
 
 func decodeJSON(request *http.Request, destination any) error {

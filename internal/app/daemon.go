@@ -48,6 +48,7 @@ type Daemon struct {
 	authentication       *auth.Service
 	mitigation           *mitigation.Service
 	policySnapshotID     string
+	policySource         string
 	recoveryError        string
 	startedAt            time.Time
 	queue                *pipeline.Queue
@@ -152,7 +153,7 @@ func openDaemon(ctx context.Context, bootstrap config.Config, logger *slog.Logge
 	}
 	logger.Debug("firewall_plan_built", firewallPlanLogArgs(firewallPlan)...)
 
-	document, err := loadPolicy(configuration.Policy.RulesFile)
+	document, policySource, err := loadPolicy(configuration.Policy)
 	if err != nil {
 		database.Close()
 		return nil, err
@@ -240,6 +241,7 @@ func openDaemon(ctx context.Context, bootstrap config.Config, logger *slog.Logge
 		authentication:       authentication,
 		mitigation:           mitigationService,
 		policySnapshotID:     policySnapshot.ID,
+		policySource:         policySource,
 		startedAt:            time.Now().UTC(),
 		queue:                pipeline.NewQueue(configuration.Ingestion.QueueCapacity),
 		events:               event.NewBuffer(configuration.Ingestion.RecentEvents),
@@ -1455,17 +1457,24 @@ func (daemon *Daemon) hasRecoveryError() bool {
 	return daemon.recoveryError != ""
 }
 
-func loadPolicy(path string) (policy.Document, error) {
-	if _, err := os.Stat(path); err == nil {
-		document, loadErr := policy.LoadFile(path)
-		if loadErr != nil {
-			return policy.Document{}, fmt.Errorf("load policy: %w", loadErr)
+func loadPolicy(policyConfiguration config.PolicyConfig) (policy.Document, string, error) {
+	if policyConfiguration.Rules != nil {
+		document := *policyConfiguration.Rules
+		if err := document.Validate(); err != nil {
+			return policy.Document{}, "", fmt.Errorf("validate stored policy: %w", err)
 		}
-		return document, nil
-	} else if !os.IsNotExist(err) {
-		return policy.Document{}, fmt.Errorf("inspect policy path: %w", err)
+		return document, "sqlite", nil
 	}
-	return policy.DefaultDocument(), nil
+	if _, err := os.Stat(policyConfiguration.RulesFile); err == nil {
+		document, loadErr := policy.LoadFile(policyConfiguration.RulesFile)
+		if loadErr != nil {
+			return policy.Document{}, "", fmt.Errorf("load policy: %w", loadErr)
+		}
+		return document, "rules_file", nil
+	} else if !os.IsNotExist(err) {
+		return policy.Document{}, "", fmt.Errorf("inspect policy path: %w", err)
+	}
+	return policy.DefaultDocument(), "builtin", nil
 }
 
 func (daemon *Daemon) updateSourceHealth(health source.Health) {

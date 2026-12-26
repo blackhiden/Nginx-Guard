@@ -261,3 +261,87 @@ func TestConfigurationEquivalentForApplyIgnoresModeOnly(t *testing.T) {
 		t.Fatal("configurationEquivalentForApply() = true, want false when stored configuration differs")
 	}
 }
+
+func TestUpdateRuntimeSettingsPersistsDetectionPolicyAndBumpsVersion(t *testing.T) {
+	t.Parallel()
+
+	daemon, err := New(context.Background(), validSettingsTestConfiguration(t))
+	if err != nil {
+		t.Fatalf("New() returned an error: %v", err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+
+	initial, err := daemon.RuntimeSettings(context.Background())
+	if err != nil {
+		t.Fatalf("RuntimeSettings() returned an error: %v", err)
+	}
+	if initial.Policy.Source != "builtin" || initial.Policy.ID != "m2-observe-default" || initial.Policy.Version != 1 {
+		t.Fatalf("initial policy settings = %#v, want builtin default document", initial.Policy)
+	}
+
+	policyUpdate := PolicySettingsUpdate{
+		Scope:                     "host",
+		WindowSeconds:             60,
+		RequestRate:               &PolicySignalSettingsView{Threshold: 90, Weight: 30},
+		PathDiversity:             &PolicySignalSettingsView{Threshold: 15, Weight: 25},
+		StatusRatios:              []PolicyStatusRatioSettingsView{{Status: 404, Threshold: 0.4, Weight: 30}},
+		ObserveScore:              25,
+		RecommendationScore:       70,
+		RequireMultipleSignals:    true,
+		MinimumBanDurationSeconds: 120,
+		DefaultBanDurationSeconds: 600,
+		MaximumBanDurationSeconds: 3600,
+		CooldownSeconds:           300,
+		MaximumActiveBans:         500,
+	}
+	baseUpdate := RuntimeSettingsUpdate{
+		Ingestion: IngestionSettingsView{QueueCapacity: 128, MaxRecordBytes: 65536, PollIntervalMS: 100, RecentEvents: 50},
+		Sources:   []SourceSettingsView{{ID: "nginx-main", Path: "/tmp/nginx-guard/access.json", Enabled: true, Topology: "direct"}},
+		Policy:    &policyUpdate,
+	}
+	updated, err := daemon.UpdateRuntimeSettings(context.Background(), baseUpdate, mitigation.Actor{ID: "user:admin"}, "request-policy-1")
+	if err != nil {
+		t.Fatalf("UpdateRuntimeSettings() returned an error: %v", err)
+	}
+	if updated.Policy.Source != "sqlite" || updated.Policy.Version != 2 || updated.Policy.WindowSeconds != 60 {
+		t.Fatalf("updated policy settings = %#v, want sqlite policy version 2", updated.Policy)
+	}
+	if updated.Policy.RequestRate == nil || updated.Policy.RequestRate.Threshold != 90 || len(updated.Policy.StatusRatios) != 1 || updated.Policy.StatusRatios[0].Status != 404 {
+		t.Fatalf("updated policy signals = %#v, want persisted signals", updated.Policy)
+	}
+	if updated.Policy.DefaultBanDurationSeconds != 600 || updated.Policy.CooldownSeconds != 300 || updated.Policy.MaximumActiveBans != 500 {
+		t.Fatalf("updated mitigation bounds = %#v, want persisted bounds", updated.Policy)
+	}
+	if !updated.RestartRequired {
+		t.Fatal("updated settings did not report restart_required")
+	}
+
+	// Repeating the same policy keeps the version stable.
+	unchanged, err := daemon.UpdateRuntimeSettings(context.Background(), baseUpdate, mitigation.Actor{ID: "user:admin"}, "request-policy-2")
+	if err != nil {
+		t.Fatalf("UpdateRuntimeSettings(repeat) returned an error: %v", err)
+	}
+	if unchanged.Policy.Version != 2 {
+		t.Fatalf("unchanged policy version = %d, want 2", unchanged.Policy.Version)
+	}
+
+	// An invalid policy is rejected and leaves the stored document unchanged.
+	invalidPolicy := policyUpdate
+	invalidPolicy.WindowSeconds = 0
+	invalidUpdate := baseUpdate
+	invalidUpdate.Policy = &invalidPolicy
+	if _, err := daemon.UpdateRuntimeSettings(context.Background(), invalidUpdate, mitigation.Actor{ID: "user:admin"}, "request-policy-3"); !errors.Is(err, ErrInvalidSettings) {
+		t.Fatalf("UpdateRuntimeSettings(invalid policy) error = %v, want ErrInvalidSettings", err)
+	}
+	storedRecord, err := daemon.repositories.Configuration.Get(context.Background())
+	if err != nil {
+		t.Fatalf("Configuration.Get() returned an error: %v", err)
+	}
+	stored, err := config.UnmarshalStorage([]byte(storedRecord.ConfigJSON))
+	if err != nil {
+		t.Fatalf("UnmarshalStorage() returned an error: %v", err)
+	}
+	if stored.Policy.Rules == nil || stored.Policy.Rules.Version != 2 {
+		t.Fatalf("stored policy rules = %#v, want persisted version 2", stored.Policy.Rules)
+	}
+}

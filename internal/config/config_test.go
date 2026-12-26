@@ -125,6 +125,70 @@ func TestParseRejectsUnsafeRecentDecisionBound(t *testing.T) {
 	}
 }
 
+func TestParseAcceptsInlineDetectionPolicyDocument(t *testing.T) {
+	t.Parallel()
+
+	inlineRules := `  rules:
+    id: inline-test
+    version: 1
+    limits:
+      max_tracked_keys: 100
+      max_events_per_key: 1000
+      max_paths: 128
+    rules:
+      scope: host
+      window: 60s
+      signals:
+        request_rate:
+          threshold: 60
+          weight: 30
+        status_ratios:
+          - status: 404
+            threshold: 0.5
+            weight: 25
+      decision:
+        observe_score: 25
+        recommendation_score: 70
+        require_multiple_signals: true
+`
+	input := strings.Replace(validConfiguration, "  rules_file: /tmp/nginx-guard/policies.d\n", "  rules_file: /tmp/nginx-guard/policies.d\n"+inlineRules, 1)
+	configuration, err := Parse([]byte(input))
+	if err != nil {
+		t.Fatalf("Parse() returned an error: %v", err)
+	}
+	if configuration.Policy.Rules == nil || configuration.Policy.Rules.ID != "inline-test" || configuration.Policy.Rules.Rules.Signals.RequestRate == nil {
+		t.Fatalf("Policy.Rules = %#v, want inline policy document", configuration.Policy.Rules)
+	}
+}
+
+func TestParseRejectsInvalidInlineDetectionPolicyDocument(t *testing.T) {
+	t.Parallel()
+
+	inlineRules := `  rules:
+    id: inline-test
+    version: 1
+    limits:
+      max_tracked_keys: 100
+      max_events_per_key: 1000
+      max_paths: 128
+    rules:
+      scope: host
+      window: 60s
+      signals:
+        request_rate:
+          threshold: 0
+          weight: 30
+      decision:
+        observe_score: 25
+        recommendation_score: 70
+        require_multiple_signals: true
+`
+	input := strings.Replace(validConfiguration, "  rules_file: /tmp/nginx-guard/policies.d\n", "  rules_file: /tmp/nginx-guard/policies.d\n"+inlineRules, 1)
+	if _, err := Parse([]byte(input)); err == nil || !strings.Contains(err.Error(), "policy.rules") {
+		t.Fatalf("Parse() error = %v, want policy.rules validation error", err)
+	}
+}
+
 func TestParseAcceptsBoundedThreatIntelligenceConfiguration(t *testing.T) {
 	t.Parallel()
 

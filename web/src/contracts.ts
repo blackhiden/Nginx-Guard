@@ -408,12 +408,70 @@ export interface AITestResponse {
   result: AITestResult;
 }
 
+export interface PolicySignalSettings {
+  threshold: number;
+  weight: number;
+}
+
+export interface PolicyStatusRatioSettings {
+  status: number;
+  threshold: number;
+  weight: number;
+}
+
+export interface PolicyMethodBurstSettings {
+  method: string;
+  threshold: number;
+  weight: number;
+}
+
+export interface PolicySettings {
+  id: string;
+  version: number;
+  source: "sqlite" | "rules_file" | "builtin";
+  scope: "host" | "vhost";
+  window_seconds: number;
+  request_rate?: PolicySignalSettings;
+  path_diversity?: PolicySignalSettings;
+  connection_burst?: PolicySignalSettings;
+  status_ratios: PolicyStatusRatioSettings[];
+  method_bursts: PolicyMethodBurstSettings[];
+  observe_score: number;
+  recommendation_score: number;
+  require_multiple_signals: boolean;
+  vhost_overrides: number;
+  minimum_ban_duration_seconds: number;
+  default_ban_duration_seconds: number;
+  maximum_ban_duration_seconds: number;
+  cooldown_seconds: number;
+  maximum_active_bans: number;
+}
+
+export interface PolicySettingsUpdate {
+  scope: "host" | "vhost";
+  window_seconds: number;
+  request_rate?: PolicySignalSettings;
+  path_diversity?: PolicySignalSettings;
+  connection_burst?: PolicySignalSettings;
+  status_ratios: PolicyStatusRatioSettings[];
+  method_bursts: PolicyMethodBurstSettings[];
+  observe_score: number;
+  recommendation_score: number;
+  require_multiple_signals: boolean;
+  minimum_ban_duration_seconds: number;
+  default_ban_duration_seconds: number;
+  maximum_ban_duration_seconds: number;
+  cooldown_seconds: number;
+  maximum_active_bans: number;
+}
+
 export interface RuntimeSettings {
   nftables_enabled: boolean;
   nftables_source: "sqlite";
   ingestion: IngestionSettings;
   sources: SourceSettings[];
   ai: AISettings;
+  policy?: PolicySettings;
   updated_at?: string;
   updated_by?: string;
   restart_required: boolean;
@@ -428,6 +486,7 @@ export interface RuntimeSettingsUpdateRequest {
   ingestion: IngestionSettings;
   sources: SourceSettings[];
   ai: AISettingsUpdate;
+  policy: PolicySettingsUpdate;
 }
 
 export interface SystemRestartResponse {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nginx-guard/nginx-guard/internal/firewall"
+	"github.com/nginx-guard/nginx-guard/internal/policy"
 )
 
 const (
@@ -264,36 +265,41 @@ func validateAggregation(aggregation AggregationConfig) error {
 	return errors.Join(validationErrors...)
 }
 
-func validatePolicy(policy PolicyConfig) error {
+func validatePolicy(policyConfiguration PolicyConfig) error {
 	var validationErrors []error
-	if policy.DefaultAction != ModeObserve {
+	if policyConfiguration.DefaultAction != ModeObserve {
 		validationErrors = append(validationErrors, errors.New("policy.default_action must be observe"))
 	}
-	if policy.MinimumBanDuration <= 0 {
+	if policyConfiguration.MinimumBanDuration <= 0 {
 		validationErrors = append(validationErrors, errors.New("policy.minimum_ban_duration must be positive"))
 	}
-	if policy.DefaultBanDuration < policy.MinimumBanDuration {
+	if policyConfiguration.DefaultBanDuration < policyConfiguration.MinimumBanDuration {
 		validationErrors = append(validationErrors, errors.New("policy.default_ban_duration must not be less than policy.minimum_ban_duration"))
 	}
-	if policy.MaximumBanDuration < policy.DefaultBanDuration || policy.MaximumBanDuration > maxBanDuration {
+	if policyConfiguration.MaximumBanDuration < policyConfiguration.DefaultBanDuration || policyConfiguration.MaximumBanDuration > maxBanDuration {
 		validationErrors = append(validationErrors, fmt.Errorf("policy.maximum_ban_duration must be at least policy.default_ban_duration and at most %s", maxBanDuration))
 	}
-	if policy.MaximumActiveBans <= 0 || policy.MaximumActiveBans > maxActiveBans {
+	if policyConfiguration.MaximumActiveBans <= 0 || policyConfiguration.MaximumActiveBans > maxActiveBans {
 		validationErrors = append(validationErrors, fmt.Errorf("policy.maximum_active_bans must be between 1 and %d", maxActiveBans))
 	}
-	if policy.Cooldown < 0 {
+	if policyConfiguration.Cooldown < 0 {
 		validationErrors = append(validationErrors, errors.New("policy.cooldown must not be negative"))
 	}
-	if policy.AutomaticQueueCapacity <= 0 || policy.AutomaticQueueCapacity > maxAutomaticQueue {
+	if policyConfiguration.AutomaticQueueCapacity <= 0 || policyConfiguration.AutomaticQueueCapacity > maxAutomaticQueue {
 		validationErrors = append(validationErrors, fmt.Errorf("policy.automatic_queue_capacity must be between 1 and %d", maxAutomaticQueue))
 	}
-	if policy.AutomaticBatchSize <= 0 || policy.AutomaticBatchSize > maxAutomaticBatch || policy.AutomaticBatchSize > policy.AutomaticQueueCapacity {
+	if policyConfiguration.AutomaticBatchSize <= 0 || policyConfiguration.AutomaticBatchSize > maxAutomaticBatch || policyConfiguration.AutomaticBatchSize > policyConfiguration.AutomaticQueueCapacity {
 		validationErrors = append(validationErrors, fmt.Errorf("policy.automatic_batch_size must be between 1 and %d and no greater than automatic_queue_capacity", maxAutomaticBatch))
 	}
-	if !filepath.IsAbs(policy.RulesFile) {
+	if !filepath.IsAbs(policyConfiguration.RulesFile) {
 		validationErrors = append(validationErrors, errors.New("policy.rules_file must be an absolute path"))
 	}
-	if policy.RecentDecisions <= 0 || policy.RecentDecisions > maxRecentDecisions {
+	if policyConfiguration.Rules != nil {
+		if err := policyConfiguration.Rules.Validate(); err != nil {
+			validationErrors = append(validationErrors, fmt.Errorf("policy.rules: %w", err))
+		}
+	}
+	if policyConfiguration.RecentDecisions <= 0 || policyConfiguration.RecentDecisions > maxRecentDecisions {
 		validationErrors = append(validationErrors, fmt.Errorf("policy.recent_decisions must be between 1 and %d", maxRecentDecisions))
 	}
 	return errors.Join(validationErrors...)

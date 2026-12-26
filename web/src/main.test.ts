@@ -196,6 +196,31 @@ const dashboardResponses: Record<string, unknown> = {
         max_tokens: 512,
         trigger_score: 70,
       },
+      policy: {
+        id: "m2-observe-default",
+        version: 1,
+        source: "builtin",
+        scope: "host",
+        window_seconds: 60,
+        request_rate: { threshold: 180, weight: 30 },
+        path_diversity: { threshold: 25, weight: 25 },
+        status_ratios: [
+          { status: 401, threshold: 0.5, weight: 25 },
+          { status: 403, threshold: 0.5, weight: 25 },
+          { status: 404, threshold: 0.5, weight: 25 },
+          { status: 429, threshold: 0.25, weight: 10 },
+        ],
+        method_bursts: [],
+        observe_score: 25,
+        recommendation_score: 70,
+        require_multiple_signals: true,
+        vhost_overrides: 0,
+        minimum_ban_duration_seconds: 60,
+        default_ban_duration_seconds: 600,
+        maximum_ban_duration_seconds: 86400,
+        cooldown_seconds: 300,
+        maximum_active_bans: 500,
+      },
       restart_required: false,
     },
   },
@@ -864,6 +889,31 @@ describe("authenticated WebUI", () => {
         max_tokens: 512,
         trigger_score: 70,
       },
+      policy: {
+        id: "m2-observe-default",
+        version: 1,
+        source: "builtin",
+        scope: "host",
+        window_seconds: 60,
+        request_rate: { threshold: 180, weight: 30 },
+        path_diversity: { threshold: 25, weight: 25 },
+        status_ratios: [
+          { status: 401, threshold: 0.5, weight: 25 },
+          { status: 403, threshold: 0.5, weight: 25 },
+          { status: 404, threshold: 0.5, weight: 25 },
+          { status: 429, threshold: 0.25, weight: 10 },
+        ],
+        method_bursts: [],
+        observe_score: 25,
+        recommendation_score: 70,
+        require_multiple_signals: true,
+        vhost_overrides: 0,
+        minimum_ban_duration_seconds: 60,
+        default_ban_duration_seconds: 600,
+        maximum_ban_duration_seconds: 86400,
+        cooldown_seconds: 300,
+        maximum_active_bans: 500,
+      },
       restart_required: false,
     };
     const fetchMock = vi.fn((input: string, options?: RequestInit) => {
@@ -892,6 +942,10 @@ describe("authenticated WebUI", () => {
             max_tokens: number;
             trigger_score: number;
           };
+          policy: Omit<
+            typeof savedSettings.policy,
+            "id" | "version" | "source" | "vhost_overrides"
+          >;
         };
         savedSettings = {
           ...savedSettings,
@@ -907,6 +961,12 @@ describe("authenticated WebUI", () => {
             timeout_seconds: body.ai.timeout_seconds,
             max_tokens: body.ai.max_tokens,
             trigger_score: body.ai.trigger_score,
+          },
+          policy: {
+            ...savedSettings.policy,
+            ...body.policy,
+            version: savedSettings.policy.version + 1,
+            source: "sqlite",
           },
           restart_required: true,
         };
@@ -980,6 +1040,17 @@ describe("authenticated WebUI", () => {
     );
     if (!aiTriggerScore) throw new Error("AI trigger score input missing");
     aiTriggerScore.value = "55";
+    const policyWindow = document.querySelector<HTMLInputElement>(
+      "[name='policy_window_seconds']",
+    );
+    if (!policyWindow) throw new Error("policy window input missing");
+    policyWindow.value = "120";
+    const policyRequestRate = document.querySelector<HTMLInputElement>(
+      "[name='policy_request_rate_threshold']",
+    );
+    if (!policyRequestRate)
+      throw new Error("policy request rate input missing");
+    policyRequestRate.value = "90";
 
     const form = document.querySelector<HTMLFormElement>(
       "[data-form='settings']",
@@ -1010,6 +1081,19 @@ describe("authenticated WebUI", () => {
         model: "gpt-4o-mini",
         api_key: "sk-test-key",
         trigger_score: 55,
+      },
+      policy: {
+        scope: "host",
+        window_seconds: 120,
+        request_rate: { threshold: 90, weight: 30 },
+        observe_score: 25,
+        recommendation_score: 70,
+        require_multiple_signals: true,
+        minimum_ban_duration_seconds: 60,
+        default_ban_duration_seconds: 600,
+        maximum_ban_duration_seconds: 86400,
+        cooldown_seconds: 300,
+        maximum_active_bans: 500,
       },
     });
 
@@ -1074,6 +1158,7 @@ describe("authenticated WebUI", () => {
       ),
     );
     expect(document.querySelector("[data-form='settings']")).toBeNull();
+    expect(document.body.textContent).toContain("Detection policy");
     expect(
       document.querySelector("[data-action='restart-service']"),
     ).toBeNull();

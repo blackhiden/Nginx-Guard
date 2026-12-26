@@ -77,6 +77,7 @@ nginx-guard/
 │   ├── app/
 │   │   ├── daemon.go               # Lifecycle and dependency wiring
 │   │   ├── health.go               # Readiness / liveness status
+│   │   ├── policy_settings.go      # Detection policy and mitigation-bound settings view/update
 │   │   └── settings.go             # Durable runtime settings and restart requests
 │   ├── config/
 │   │   ├── config.go               # Typed config model
