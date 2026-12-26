@@ -16,6 +16,7 @@ All notable changes to this project are recorded in this file.
 
 ### Fixed
 
+- AI connectivity failures are now diagnosable instead of returning one opaque `ai_request_failed` message. A `base_url` that already ends in `/chat/completions` was previously doubled to `/chat/completions/chat/completions` (404) and is now used as-is. `internal/ai` returns a typed `*ai.RequestError` with a stable code (`ai_endpoint_unreachable`, `ai_endpoint_timeout`, `ai_endpoint_unauthorized`, `ai_endpoint_not_found`, `ai_endpoint_rejected`, `ai_endpoint_rate_limited`, `ai_endpoint_error`, `ai_endpoint_invalid_response`) plus a bounded, key-redacted detail that includes the upstream `error.message` when present. `internal/app` wraps it in `AIRequestError`, records `error_code` and `error_detail` in the `ai.test` audit entry (still without the API key), and the control API returns the specific code with the detail as the message (`502`, `ai_invalid_configuration` for invalid stored settings). The WebUI shows `<code>: <detail>` under the AI settings form, and the fieldset hint now explains that either the API root or a full `/chat/completions` URL is accepted. `docs/SPECIFICATION.md`, `docs/SCHEMA.md`, `docs/CODE_GRAPH.md`, `README.md`, and `session.md` are synchronized.
 - Release publishing now checks out the triggering tag in the publish job so `gh release create --verify-tag` runs inside a Git repository.
 
 ### Security

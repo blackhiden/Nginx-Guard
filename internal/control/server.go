@@ -1380,6 +1380,15 @@ func writeOperationError(writer http.ResponseWriter, err error) {
 		writeError(writer, http.StatusBadRequest, "invalid_request", stableMessage("invalid_request"))
 		return
 	}
+	var aiRequestError *app.AIRequestError
+	if errors.As(err, &aiRequestError) {
+		message := aiRequestError.Detail
+		if message == "" {
+			message = stableMessage("ai_request_failed")
+		}
+		writeError(writer, http.StatusBadGateway, aiRequestError.Code, message)
+		return
+	}
 	switch {
 	case errors.Is(err, auth.ErrInvalidCredentials):
 		writeError(writer, http.StatusUnauthorized, "invalid_credentials", stableMessage("invalid_credentials"))
@@ -1470,6 +1479,22 @@ func stableMessage(code string) string {
 		return "the AI integration is not enabled"
 	case "ai_request_failed":
 		return "the configured AI endpoint did not complete the request"
+	case "ai_endpoint_unreachable":
+		return "the configured AI endpoint could not be reached"
+	case "ai_endpoint_timeout":
+		return "the configured AI endpoint did not answer within the timeout"
+	case "ai_endpoint_unauthorized":
+		return "the configured AI endpoint rejected the API key"
+	case "ai_endpoint_not_found":
+		return "the configured AI endpoint path or model was not found"
+	case "ai_endpoint_rejected":
+		return "the configured AI endpoint rejected the request"
+	case "ai_endpoint_rate_limited":
+		return "the configured AI endpoint is rate limiting the request"
+	case "ai_endpoint_invalid_response":
+		return "the configured AI endpoint did not return a chat completion payload"
+	case "ai_invalid_configuration":
+		return "the stored AI configuration is not valid"
 	case "firewall_disabled":
 		return "nftables mutation is disabled"
 	case "firewall_plan_mismatch":
