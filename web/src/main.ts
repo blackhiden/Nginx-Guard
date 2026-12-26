@@ -1190,7 +1190,7 @@ function aiSettingsFieldset(settings: RuntimeSettings): string {
   const keyPlaceholder = ai.api_key_set
     ? "Stored. Enter a new key to replace it."
     : "Enter the API key for the endpoint";
-  return `<fieldset class="settings-group"><legend>AI (OpenAI-compatible)</legend><p class="settings-hint">Point the daemon at any OpenAI-compatible chat completions endpoint. The base URL includes the version prefix, for example <code>https://api.openai.com/v1</code>. HTTP is accepted only for a loopback host. The API key is stored write-only and is never returned to the browser.</p><label class="checkbox-label"><input type="checkbox" name="ai_enabled"${ai.enabled ? " checked" : ""}> Enable the AI integration</label><div class="settings-grid"><label>Base URL<input name="ai_base_url" type="url" maxlength="512" value="${escapeAttribute(ai.base_url)}" placeholder="https://api.openai.com/v1"></label><label>Model<input name="ai_model" maxlength="128" value="${escapeAttribute(ai.model)}" placeholder="gpt-4o-mini"></label><label>API key<input name="ai_api_key" type="password" maxlength="4096" autocomplete="new-password" placeholder="${escapeAttribute(keyPlaceholder)}"></label><label>Timeout (s)<input name="ai_timeout_seconds" type="number" min="1" max="120" value="${ai.timeout_seconds}" required></label><label>Max tokens<input name="ai_max_tokens" type="number" min="1" max="8192" value="${ai.max_tokens}" required></label></div><label class="checkbox-label"><input type="checkbox" name="ai_clear_api_key"> Clear the stored API key</label><div class="update-action-row"><button class="secondary-button" type="button" data-action="test-ai">Test saved AI connection</button></div><p class="settings-hint" data-ai-test-result aria-live="polite"></p></fieldset>`;
+  return `<fieldset class="settings-group"><legend>AI (OpenAI-compatible)</legend><p class="settings-hint">Point the daemon at any OpenAI-compatible chat completions endpoint. Enter the API root including the version prefix, for example <code>https://api.openai.com/v1</code>; the daemon calls <code>/chat/completions</code> on it. A full <code>/chat/completions</code> URL is also accepted. HTTP is accepted only for a loopback host. The API key is stored write-only and is never returned to the browser.</p><label class="checkbox-label"><input type="checkbox" name="ai_enabled"${ai.enabled ? " checked" : ""}> Enable the AI integration</label><div class="settings-grid"><label>Base URL<input name="ai_base_url" type="url" maxlength="512" value="${escapeAttribute(ai.base_url)}" placeholder="https://api.openai.com/v1"></label><label>Model<input name="ai_model" maxlength="128" value="${escapeAttribute(ai.model)}" placeholder="gpt-4o-mini"></label><label>API key<input name="ai_api_key" type="password" maxlength="4096" autocomplete="new-password" placeholder="${escapeAttribute(keyPlaceholder)}"></label><label>Timeout (s)<input name="ai_timeout_seconds" type="number" min="1" max="120" value="${ai.timeout_seconds}" required></label><label>Max tokens<input name="ai_max_tokens" type="number" min="1" max="8192" value="${ai.max_tokens}" required></label></div><label class="checkbox-label"><input type="checkbox" name="ai_clear_api_key"> Clear the stored API key</label><div class="update-action-row"><button class="secondary-button" type="button" data-action="test-ai">Test saved AI connection</button></div><p class="settings-hint" data-ai-test-result aria-live="polite"></p></fieldset>`;
 }
 
 function settingsForm(settings: RuntimeSettings): string {
@@ -1667,10 +1667,13 @@ async function testAIConnection(): Promise<void> {
       resultElement.textContent = `Connected to ${response.result.model} in ${response.result.latency_ms} ms. Reply: ${reply}`;
   } catch (error) {
     if (resultElement)
-      resultElement.textContent = apiMessage(
-        error,
-        "The AI connection test could not be completed.",
-      );
+      resultElement.textContent =
+        error instanceof APIError && error.code
+          ? `${error.code}: ${apiMessage(error, error.message)}`
+          : apiMessage(
+              error,
+              "The AI connection test could not be completed.",
+            );
   } finally {
     if (button) button.disabled = false;
   }

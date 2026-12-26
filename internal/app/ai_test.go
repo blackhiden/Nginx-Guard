@@ -136,3 +136,64 @@ func TestTestAIConnectionReturnsBoundedResultAndAuditsOutcome(t *testing.T) {
 		t.Fatalf("ai.test audit leaked the API key: %q", auditRecords[0].AfterJSON)
 	}
 }
+
+func TestTestAIConnectionReportsEndpointFailureCodeAndDetail(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusNotFound)
+		_, _ = writer.Write([]byte(`{"error":{"message":"Invalid URL (POST /v1/v1/chat/completions)"}}`))
+	}))
+	defer server.Close()
+
+	daemon, err := New(context.Background(), validSettingsTestConfiguration(t))
+	if err != nil {
+		t.Fatalf("New() returned an error: %v", err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+
+	update := RuntimeSettingsUpdate{
+		Ingestion: IngestionSettingsView{QueueCapacity: 128, MaxRecordBytes: 65536, PollIntervalMS: 100, RecentEvents: 50},
+		Sources:   []SourceSettingsView{{ID: "nginx-main", Path: "/tmp/nginx-guard/access.json", Enabled: true, Topology: "direct"}},
+		AI: AISettingsUpdate{
+			Enabled:        true,
+			BaseURL:        server.URL + "/v1",
+			Model:          "gpt-4o-mini",
+			APIKey:         "sk-secret-value",
+			TimeoutSeconds: 10,
+			MaxTokens:      32,
+		},
+	}
+	if _, err := daemon.UpdateRuntimeSettings(context.Background(), update, mitigation.Actor{ID: "user:admin"}, "request-ai-7"); err != nil {
+		t.Fatalf("UpdateRuntimeSettings() returned an error: %v", err)
+	}
+	_, err = daemon.TestAIConnection(context.Background(), mitigation.Actor{ID: "user:admin"}, "request-ai-8")
+	var requestError *AIRequestError
+	if !errors.As(err, &requestError) {
+		t.Fatalf("TestAIConnection() error = %v, want *AIRequestError", err)
+	}
+	if requestError.Code != "ai_endpoint_not_found" {
+		t.Fatalf("TestAIConnection() code = %q, want ai_endpoint_not_found", requestError.Code)
+	}
+	if !strings.Contains(requestError.Detail, "Invalid URL") {
+		t.Fatalf("TestAIConnection() detail = %q, want the upstream hint", requestError.Detail)
+	}
+	if !errors.Is(err, ErrAIRequestFailed) {
+		t.Fatalf("TestAIConnection() error = %v, want it to unwrap to ErrAIRequestFailed", err)
+	}
+
+	auditRecords, err := daemon.repositories.Audit.List(context.Background(), store.AuditFilter{Operation: "ai.test", Limit: 10})
+	if err != nil || len(auditRecords) != 1 {
+		t.Fatalf("stored audit records = %#v, %v, want one ai.test record", auditRecords, err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(auditRecords[0].AfterJSON), &payload); err != nil {
+		t.Fatalf("decode ai.test audit payload: %v", err)
+	}
+	if payload["outcome"] != "failed" || payload["error_code"] != "ai_endpoint_not_found" {
+		t.Fatalf("ai.test audit payload = %#v, want failed outcome and endpoint code", payload)
+	}
+	if strings.Contains(auditRecords[0].AfterJSON, "sk-secret-value") {
+		t.Fatalf("ai.test audit leaked the API key: %q", auditRecords[0].AfterJSON)
+	}
+}

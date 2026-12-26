@@ -95,6 +95,7 @@ func validAIModel(value string) bool {
 
 // validAIBaseURL accepts an https URL or an http URL on a loopback host so a
 // local OpenAI-compatible runtime can be used without an external TLS terminator.
+// The URL may be the API root or the complete /chat/completions endpoint.
 func validAIBaseURL(value string) bool {
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {

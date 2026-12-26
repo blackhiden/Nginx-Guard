@@ -29,6 +29,8 @@ const (
 	maxMessages = 64
 	// maxMessageCharacters bounds one chat message.
 	maxMessageCharacters = 8 << 10
+	// maxDetailCharacters bounds the operator-facing failure hint.
+	maxDetailCharacters = 240
 )
 
 // ErrInvalidConfiguration indicates the supplied client configuration is unsafe or incomplete.
@@ -37,9 +39,48 @@ var ErrInvalidConfiguration = errors.New("ai configuration is invalid")
 // ErrUnexpectedStatus indicates the upstream endpoint returned a non-success status.
 var ErrUnexpectedStatus = errors.New("ai endpoint returned an unexpected status")
 
+// Stable failure codes reported to operators. They are fixed strings so the
+// WebUI and audit trail can branch on them without parsing text.
+const (
+	CodeEndpointUnreachable     = "ai_endpoint_unreachable"
+	CodeEndpointTimeout         = "ai_endpoint_timeout"
+	CodeEndpointUnauthorized    = "ai_endpoint_unauthorized"
+	CodeEndpointNotFound        = "ai_endpoint_not_found"
+	CodeEndpointRejected        = "ai_endpoint_rejected"
+	CodeEndpointRateLimited     = "ai_endpoint_rate_limited"
+	CodeEndpointError           = "ai_endpoint_error"
+	CodeEndpointInvalidResponse = "ai_endpoint_invalid_response"
+)
+
+// RequestError is a failed chat completion attempt. Detail is an operator-facing
+// hint with the API key redacted; Error() carries only the code and status so
+// logs never repeat upstream text.
+type RequestError struct {
+	Code   string
+	Status int
+	Detail string
+}
+
+// Error reports the stable code and HTTP status without upstream text.
+func (err *RequestError) Error() string {
+	if err.Status != 0 {
+		return fmt.Sprintf("%s: status %d", err.Code, err.Status)
+	}
+	return err.Code
+}
+
+// Unwrap keeps errors.Is(err, ErrUnexpectedStatus) working for HTTP failures.
+func (err *RequestError) Unwrap() error {
+	if err.Status != 0 {
+		return ErrUnexpectedStatus
+	}
+	return nil
+}
+
 // Config is the validated OpenAI-compatible client configuration. BaseURL is
 // the API root including the version prefix (for example
-// https://api.openai.com/v1); the client appends /chat/completions.
+// https://api.openai.com/v1). The client appends /chat/completions, and accepts
+// a BaseURL that already ends with it.
 type Config struct {
 	BaseURL   string
 	APIKey    string
@@ -157,18 +198,18 @@ func (client *Client) Chat(ctx context.Context, messages []Message) (Result, err
 	}
 	response, err := client.httpClient.Do(request)
 	if err != nil {
-		return Result{}, fmt.Errorf("call ai endpoint: %w", err)
+		return Result{}, transportRequestError(err)
 	}
 	defer response.Body.Close()
 	contents, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
-		return Result{}, fmt.Errorf("read ai response: %w", err)
+		return Result{}, &RequestError{Code: CodeEndpointUnreachable, Detail: "the endpoint response could not be read"}
 	}
 	if len(contents) > maxResponseBytes {
-		return Result{}, errors.New("ai response exceeds the configured limit")
+		return Result{}, &RequestError{Code: CodeEndpointInvalidResponse, Detail: "the endpoint response exceeded the size limit"}
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return Result{}, fmt.Errorf("%w: status %d", ErrUnexpectedStatus, response.StatusCode)
+		return Result{}, statusRequestError(response.StatusCode, contents, client.apiKey)
 	}
 	var decoded struct {
 		Model   string `json:"model"`
@@ -180,16 +221,100 @@ func (client *Client) Chat(ctx context.Context, messages []Message) (Result, err
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(contents, &decoded); err != nil {
-		return Result{}, fmt.Errorf("decode ai response: %w", err)
+		return Result{}, &RequestError{Code: CodeEndpointInvalidResponse, Detail: "the endpoint did not return a chat completion payload; check the base URL path prefix"}
 	}
 	if len(decoded.Choices) == 0 {
-		return Result{}, errors.New("ai response contained no choices")
+		return Result{}, &RequestError{Code: CodeEndpointInvalidResponse, Detail: "the endpoint response contained no choices"}
 	}
 	model := decoded.Model
 	if model == "" {
 		model = client.model
 	}
 	return Result{Content: decoded.Choices[0].Message.Content, Model: model, Usage: decoded.Usage}, nil
+}
+
+func transportRequestError(err error) *RequestError {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return &RequestError{Code: CodeEndpointTimeout, Detail: "the endpoint did not answer within the configured timeout"}
+	}
+	var urlError *url.Error
+	if errors.As(err, &urlError) && urlError.Timeout() {
+		return &RequestError{Code: CodeEndpointTimeout, Detail: "the endpoint did not answer within the configured timeout"}
+	}
+	return &RequestError{Code: CodeEndpointUnreachable, Detail: "the endpoint could not be reached; check DNS, network egress, and transport security of the base URL"}
+}
+
+func statusRequestError(status int, body []byte, apiKey string) *RequestError {
+	code := CodeEndpointError
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		code = CodeEndpointUnauthorized
+	case status == http.StatusNotFound:
+		code = CodeEndpointNotFound
+	case status == http.StatusTooManyRequests:
+		code = CodeEndpointRateLimited
+	case status >= 400 && status < 500:
+		code = CodeEndpointRejected
+	}
+	detail := boundedDetail(upstreamMessage(body))
+	if detail != "" && apiKey != "" {
+		detail = strings.ReplaceAll(detail, apiKey, "[redacted]")
+	}
+	if detail == "" {
+		detail = defaultFailureDetail(code)
+	}
+	return &RequestError{Code: code, Status: status, Detail: detail}
+}
+
+func defaultFailureDetail(code string) string {
+	switch code {
+	case CodeEndpointUnauthorized:
+		return "the endpoint rejected the API key; check the stored key and its permissions"
+	case CodeEndpointNotFound:
+		return "the endpoint path or model was not found; check the base URL path prefix and the model name"
+	case CodeEndpointRateLimited:
+		return "the endpoint is rate limiting the request or the account has no remaining quota"
+	case CodeEndpointRejected:
+		return "the endpoint rejected the request; check the model name and token limit"
+	default:
+		return "the endpoint returned an error response"
+	}
+}
+
+func upstreamMessage(body []byte) string {
+	var payload struct {
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+		Detail  string          `json:"detail"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	if len(payload.Error) > 0 {
+		var object struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(payload.Error, &object); err == nil && object.Message != "" {
+			return object.Message
+		}
+		var text string
+		if err := json.Unmarshal(payload.Error, &text); err == nil && text != "" {
+			return text
+		}
+	}
+	if payload.Message != "" {
+		return payload.Message
+	}
+	return payload.Detail
+}
+
+func boundedDetail(value string) string {
+	collapsed := strings.Join(strings.Fields(value), " ")
+	runes := []rune(collapsed)
+	if len(runes) > maxDetailCharacters {
+		return string(runes[:maxDetailCharacters]) + "…"
+	}
+	return collapsed
 }
 
 func validRole(role string) bool {
@@ -219,7 +344,13 @@ func chatCompletionsEndpoint(baseURL string) (string, error) {
 	default:
 		return "", fmt.Errorf("%w: base url must use https", ErrInvalidConfiguration)
 	}
-	return strings.TrimRight(parsed.String(), "/") + "/chat/completions", nil
+	trimmedPath := strings.TrimRight(parsed.Path, "/")
+	if strings.HasSuffix(trimmedPath, "/chat/completions") {
+		parsed.Path = trimmedPath
+	} else {
+		parsed.Path = trimmedPath + "/chat/completions"
+	}
+	return parsed.String(), nil
 }
 
 func loopbackHost(host string) bool {

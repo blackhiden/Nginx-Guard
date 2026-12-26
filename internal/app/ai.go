@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -22,6 +21,22 @@ var ErrAIDisabled = errors.New("ai integration is disabled")
 
 // ErrAIRequestFailed indicates the configured AI endpoint did not complete a bounded request.
 var ErrAIRequestFailed = errors.New("ai request failed")
+
+// CodeAIInvalidConfiguration reports stored AI settings that fail client validation.
+const CodeAIInvalidConfiguration = "ai_invalid_configuration"
+
+// AIRequestError is a failed AI endpoint request with a stable code and a
+// bounded, key-redacted detail for the operator. It unwraps to ErrAIRequestFailed.
+type AIRequestError struct {
+	Code   string
+	Detail string
+}
+
+// Error reports the stable code and the operator-facing detail.
+func (err *AIRequestError) Error() string { return err.Code + ": " + err.Detail }
+
+// Unwrap keeps errors.Is(err, ErrAIRequestFailed) working.
+func (err *AIRequestError) Unwrap() error { return ErrAIRequestFailed }
 
 // AITestResult is the bounded, non-sensitive result of an operator-requested
 // AI connectivity check. It never contains the API key or a raw upstream body.
@@ -54,7 +69,7 @@ func (daemon *Daemon) TestAIConnection(ctx context.Context, actor mitigation.Act
 		MaxTokens: stored.AI.MaxTokens,
 	})
 	if err != nil {
-		return AITestResult{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+		return AITestResult{}, &AIRequestError{Code: CodeAIInvalidConfiguration, Detail: boundedReplyPreview(err.Error())}
 	}
 	started := time.Now()
 	result, chatErr := client.Chat(ctx, []ai.Message{
@@ -63,14 +78,25 @@ func (daemon *Daemon) TestAIConnection(ctx context.Context, actor mitigation.Act
 	})
 	latency := time.Since(started).Milliseconds()
 	outcome := "reachable"
+	failureCode := ""
+	failureDetail := ""
 	if chatErr != nil {
 		outcome = "failed"
+		failureCode = ai.CodeEndpointError
+		failureDetail = "the endpoint request failed"
+		var requestError *ai.RequestError
+		if errors.As(chatErr, &requestError) {
+			failureCode = requestError.Code
+			failureDetail = requestError.Detail
+		}
 	}
 	afterJSON, _ := json.Marshal(struct {
-		Outcome   string `json:"outcome"`
-		Model     string `json:"model"`
-		LatencyMS int64  `json:"latency_ms"`
-	}{Outcome: outcome, Model: stored.AI.Model, LatencyMS: latency})
+		Outcome     string `json:"outcome"`
+		Model       string `json:"model"`
+		LatencyMS   int64  `json:"latency_ms"`
+		ErrorCode   string `json:"error_code,omitempty"`
+		ErrorDetail string `json:"error_detail,omitempty"`
+	}{Outcome: outcome, Model: stored.AI.Model, LatencyMS: latency, ErrorCode: failureCode, ErrorDetail: failureDetail})
 	audit := store.AuditRecord{
 		ID:          uuid.NewString(),
 		OccurredAt:  time.Now().UTC(),
@@ -88,8 +114,8 @@ func (daemon *Daemon) TestAIConnection(ctx context.Context, actor mitigation.Act
 		return AITestResult{}, auditErr
 	}
 	if chatErr != nil {
-		daemon.logger.Debug("ai_connection_test_failed", "actor", actor.ID, "outcome", outcome)
-		return AITestResult{}, fmt.Errorf("%w: %v", ErrAIRequestFailed, chatErr)
+		daemon.logger.Debug("ai_connection_test_failed", "actor", actor.ID, "outcome", outcome, "error_code", failureCode)
+		return AITestResult{}, &AIRequestError{Code: failureCode, Detail: failureDetail}
 	}
 	daemon.logger.Debug("ai_connection_test_succeeded",
 		"actor", actor.ID,

@@ -113,6 +113,156 @@ func TestChatReportsUnexpectedStatusWithoutLeakingBody(t *testing.T) {
 	}
 }
 
+func TestNewClientAcceptsAPIrootAndFullEndpoint(t *testing.T) {
+	t.Parallel()
+
+	cases := []string{
+		"https://api.openai.com/v1",
+		"https://api.openai.com/v1/",
+		"https://api.openai.com/v1/chat/completions",
+		"https://api.openai.com/v1/chat/completions/",
+	}
+	for _, baseURL := range cases {
+		client, err := NewClient(Config{BaseURL: baseURL, Model: "gpt-4o-mini"})
+		if err != nil {
+			t.Fatalf("NewClient(%q) returned an error: %v", baseURL, err)
+		}
+		if client.endpoint != "https://api.openai.com/v1/chat/completions" {
+			t.Fatalf("NewClient(%q) endpoint = %q, want the chat completions URL", baseURL, client.endpoint)
+		}
+	}
+}
+
+func TestChatClassifiesEndpointFailures(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		status       int
+		body         string
+		wantCode     string
+		wantDetail   string
+	}{
+		{
+			name:       "unauthorized",
+			status:     http.StatusUnauthorized,
+			body:       `{"error":{"message":"Incorrect API key provided"}}`,
+			wantCode:   CodeEndpointUnauthorized,
+			wantDetail: "Incorrect API key provided",
+		},
+		{
+			name:       "wrong path",
+			status:     http.StatusNotFound,
+			body:       `{"error":{"message":"Invalid URL (POST /v1/chat/completions)"}}`,
+			wantCode:   CodeEndpointNotFound,
+			wantDetail: "Invalid URL",
+		},
+		{
+			name:       "rejected model",
+			status:     http.StatusBadRequest,
+			body:       `{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model."}}`,
+			wantCode:   CodeEndpointRejected,
+			wantDetail: "Unsupported parameter",
+		},
+		{
+			name:       "quota",
+			status:     http.StatusTooManyRequests,
+			body:       `{"error":{"message":"Rate limit reached"}}`,
+			wantCode:   CodeEndpointRateLimited,
+			wantDetail: "Rate limit reached",
+		},
+		{
+			name:       "server error without body",
+			status:     http.StatusInternalServerError,
+			body:       `upstream unavailable`,
+			wantCode:   CodeEndpointError,
+			wantDetail: "the endpoint returned an error response",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				writer.WriteHeader(testCase.status)
+				_, _ = writer.Write([]byte(testCase.body))
+			}))
+			defer server.Close()
+
+			client, err := NewClient(Config{BaseURL: server.URL + "/v1", APIKey: "sk-test", Model: "gpt-4o-mini"})
+			if err != nil {
+				t.Fatalf("NewClient() returned an error: %v", err)
+			}
+			_, err = client.Chat(context.Background(), []Message{{Role: "user", Content: "ping"}})
+			var requestError *RequestError
+			if !errors.As(err, &requestError) {
+				t.Fatalf("Chat() error = %v, want *RequestError", err)
+			}
+			if requestError.Code != testCase.wantCode {
+				t.Fatalf("Chat() code = %q, want %q", requestError.Code, testCase.wantCode)
+			}
+			if requestError.Status != testCase.status {
+				t.Fatalf("Chat() status = %d, want %d", requestError.Status, testCase.status)
+			}
+			if !strings.Contains(requestError.Detail, testCase.wantDetail) {
+				t.Fatalf("Chat() detail = %q, want %q", requestError.Detail, testCase.wantDetail)
+			}
+		})
+	}
+}
+
+func TestChatRedactsAPIKeyFromFailureDetail(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusUnauthorized)
+		_, _ = writer.Write([]byte(`{"error":{"message":"key sk-secret-value is not valid"}}`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(Config{BaseURL: server.URL + "/v1", APIKey: "sk-secret-value", Model: "gpt-4o-mini"})
+	if err != nil {
+		t.Fatalf("NewClient() returned an error: %v", err)
+	}
+	_, err = client.Chat(context.Background(), []Message{{Role: "user", Content: "ping"}})
+	var requestError *RequestError
+	if !errors.As(err, &requestError) {
+		t.Fatalf("Chat() error = %v, want *RequestError", err)
+	}
+	if strings.Contains(requestError.Detail, "sk-secret-value") {
+		t.Fatalf("Chat() detail leaked the API key: %q", requestError.Detail)
+	}
+	if !strings.Contains(requestError.Detail, "[redacted]") {
+		t.Fatalf("Chat() detail = %q, want redacted key", requestError.Detail)
+	}
+}
+
+func TestChatReportsTimeout(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		<-release
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	client, err := NewClient(Config{BaseURL: server.URL + "/v1", Model: "gpt-4o-mini", Timeout: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewClient() returned an error: %v", err)
+	}
+	_, err = client.Chat(context.Background(), []Message{{Role: "user", Content: "ping"}})
+	var requestError *RequestError
+	if !errors.As(err, &requestError) {
+		t.Fatalf("Chat() error = %v, want *RequestError", err)
+	}
+	if requestError.Code != CodeEndpointTimeout {
+		t.Fatalf("Chat() code = %q, want %q", requestError.Code, CodeEndpointTimeout)
+	}
+}
+
 func TestChatRejectsInvalidMessages(t *testing.T) {
 	t.Parallel()
 
